@@ -1371,6 +1371,9 @@
         method: 'POST',
         body: JSON.stringify({ field }),
       });
+      if (res.clipboardValue && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(res.clipboardValue).catch(() => {});
+      }
       if (btn) reportCopyButton(btn, true);
       startClipboardCountdown(30);
       showToast(res.message, 'success');
@@ -2501,6 +2504,9 @@
     }
     try {
       const res = await apiFetch('/api/generate', { method: 'POST', body: JSON.stringify(payload) });
+      if (res.clipboardValue && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(res.clipboardValue).catch(() => {});
+      }
       els.genDialog.close();
       startClipboardCountdown(30);
       showToast(res.message, 'success');

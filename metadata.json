@@ -1,0 +1,5 @@
+{
+  "name": "Lockfast",
+  "description": "Zero-latency encrypted password vault with Watchtower security audit, live 2FA TOTP, CSPRNG generator, Shamir recovery kits, and import/export.",
+  "requestFramePermissions": []
+}
