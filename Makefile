@@ -1,5 +1,6 @@
 CC          ?= gcc
 AR          ?= ar
+BUN         ?= $(shell command -v bun 2>/dev/null || ([ -x "$(HOME)/.bun/bin/bun" ] && echo "$(HOME)/.bun/bin/bun"))
 LTO         ?= 1
 NATIVE      ?= 0
 STATIC      ?= 0
@@ -130,7 +131,7 @@ FUZZ_LIB_DEPS   := $(FUZZ_LIB_OBJS:.o=.d)
 FUZZ_TARGET_SRCS := fuzz/fuzz_totp.c fuzz/fuzz_tui.c fuzz/fuzz_bw_json.c fuzz/fuzz_csv.c fuzz/fuzz_lockfast_backup.c fuzz/fuzz_bw_enc.c fuzz/fuzz_proton.c fuzz/fuzz_pgp.c fuzz/fuzz_sss.c
 FUZZ_TARGETS    := $(patsubst fuzz/%.c,build/fuzz/%,$(FUZZ_TARGET_SRCS))
 
-.PHONY: all lib debug test test-tui test-agent test-bw-crypto test-proton-crypto test-pgp-sym test-sss tui tui-debug agent agent-debug web fuzz fuzz-smoke install install-tui install-agent uninstall clean
+.PHONY: all lib debug test test-tui test-agent test-bw-crypto test-proton-crypto test-pgp-sym test-sss tui tui-debug agent agent-debug web web-ui fuzz fuzz-smoke install install-tui install-agent uninstall clean
 
 all: $(TARGET)
 
@@ -289,6 +290,11 @@ build/debug/agent/agent_main.o: $(AGENT_SRC)
 	$(CC) $(DBG_CFLAGS) -c $< -o $@
 
 web: $(WEB_BRIDGE_TARGET)
+
+web-ui:
+	@test -n "$(BUN)" || { echo "bun is required to bundle web/public assets"; exit 1; }
+	$(BUN) build web/public/src/app.js --outfile=web/public/app.js --target=browser
+	$(BUN) build web/public/styles/main.css --outfile=web/public/styles.css
 
 $(WEB_BRIDGE_TARGET): $(WEB_BRIDGE_OBJ) $(LIB_TARGET)
 	$(CC) -o $@ $(WEB_BRIDGE_OBJ) $(LIB_TARGET) $(REL_LDFLAGS)

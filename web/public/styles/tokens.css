@@ -1,0 +1,313 @@
+@layer reset, tokens, base, layout, components, utilities;
+
+@property --value {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 0;
+}
+
+@layer reset {
+  html {
+    box-sizing: border-box;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  *,
+  *::before,
+  *::after {
+    box-sizing: inherit;
+  }
+
+  body,
+  h1,
+  h2,
+  h3,
+  p,
+  figure,
+  blockquote,
+  dl,
+  dd {
+    margin: 0;
+  }
+
+  ul,
+  ol {
+    margin: 0;
+    padding: 0;
+  }
+
+  img,
+  svg {
+    display: block;
+    max-inline-size: 100%;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  [hidden] {
+    display: none;
+  }
+}
+
+@layer tokens {
+  :root,
+  :root[data-theme="light"] {
+    /* 1Password 8 Light Palette */
+    --bg-sidebar: #F3F4F6;
+    --bg-list: #FFFFFF;
+    --bg-canvas: #FFFFFF;
+    --bg-card: #F9FAFB;
+    --bg-hover: #F3F4F6;
+    --border-subtle: #E5E7EB;
+    --border-strong: #D1D5DB;
+
+    --text-primary: #101828;
+    --text-secondary: #526075;
+
+    --accent: #0572EC;
+    --accent-hover: #0460C9;
+    --accent-soft: #E7F1FE;
+    --accent-ink: #0456B8;
+    --accent-text: #FFFFFF;
+
+    --danger: #B91C1C;
+    --danger-soft: #FEF2F2;
+    --warning: #B45309;
+    --warning-soft: #FFFBEB;
+    --success: #15803D;
+    --success-soft: #ECFDF5;
+
+    /* Syntax-colored password tokens */
+    --pw-letter: #101828;
+    --pw-digit: #0284C7;
+    --pw-symbol: #C2410C;
+
+    /* 1Password 8 Sidebar Tokens */
+    --sidebar-surface: var(--bg-sidebar);
+    --sidebar-hover: color-mix(in oklab, var(--text-primary) 5.5%, transparent);
+    --sidebar-border: var(--border-subtle);
+    --sidebar-text: var(--text-primary);
+    --sidebar-muted: var(--text-secondary);
+    --nav-active-bg: var(--accent-soft);
+    --nav-active-text: var(--accent-ink);
+    --nav-active-icon: var(--accent);
+    --nav-active-ring: color-mix(in oklab, var(--accent) 16%, transparent);
+
+    /* Typography, Radii, Elevation & Transitions */
+    --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    --font-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --radius-squircle: 22%;
+
+    --shadow-sm: 0 1px 3px rgb(0 0 0 / 0.1);
+    --shadow-md: 0 12px 32px rgb(0 0 0 / 0.22);
+    --shadow-lg: 0 24px 60px rgb(0 0 0 / 0.14);
+    --shadow-modal: 0 28px 70px rgb(0 0 0 / 0.35);
+
+    --ease-fast: 120ms ease-out;
+
+    /* Semantic Component Aliases */
+    --bg: var(--bg-sidebar);
+    --list-bg: var(--bg-list);
+    --detail-bg: var(--bg-canvas);
+    --card-bg: var(--bg-card);
+    --surface-hover: var(--bg-hover);
+    --border: var(--border-subtle);
+    --text: var(--text-primary);
+    --muted: var(--text-secondary);
+    --brand: var(--accent);
+    --brand-hover: var(--accent-hover);
+    --brand-soft: var(--accent-soft);
+    --brand-text: var(--accent-text);
+    --ok: var(--success);
+    --ok-soft: var(--success-soft);
+    --warn: var(--warning);
+    --warn-soft: var(--warning-soft);
+    --pw-let: var(--pw-letter);
+    --pw-dig: var(--pw-digit);
+    --pw-sym: var(--pw-symbol);
+
+    --scrollbar-thumb: var(--border-strong);
+    --scrollbar-track: transparent;
+
+    color-scheme: light dark;
+    accent-color: var(--accent);
+    scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  }
+
+  :root[data-theme="light"] {
+    color-scheme: light;
+  }
+
+  :root:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+
+  :root:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  :root[data-theme="dark"] {
+    --bg-sidebar: #16181D;
+    --bg-list: #1C1F26;
+    --bg-canvas: #1F232B;
+    --bg-card: #262B35;
+    --bg-hover: #2A303C;
+    --border-subtle: #2E3440;
+    --border-strong: #3B4252;
+
+    --text-primary: #EEF2F8;
+    --text-secondary: #94A3B8;
+
+    --accent: #3B82F6;
+    --accent-hover: #60A5FA;
+    --accent-soft: #172744;
+    --accent-ink: #93C5FD;
+
+    --danger: #F87171;
+    --danger-soft: #2D1418;
+    --warning: #FBBF24;
+    --warning-soft: #2B2110;
+    --success: #34D399;
+    --success-soft: #0F2920;
+
+    --pw-letter: #F1F5F9;
+    --pw-digit: #38BDF8;
+    --pw-symbol: #FB923C;
+
+    --sidebar-surface: var(--bg-sidebar);
+    --sidebar-hover: color-mix(in oklab, var(--text-primary) 7%, transparent);
+    --sidebar-border: var(--border-subtle);
+    --sidebar-text: var(--text-primary);
+    --sidebar-muted: var(--text-secondary);
+    --nav-active-bg: var(--bg-hover);
+    --nav-active-text: var(--text-primary);
+    --nav-active-icon: var(--accent-hover);
+    --nav-active-ring: color-mix(in oklab, var(--border-strong) 80%, transparent);
+
+    color-scheme: dark;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg-sidebar: #16181D;
+      --bg-list: #1C1F26;
+      --bg-canvas: #1F232B;
+      --bg-card: #262B35;
+      --bg-hover: #2A303C;
+      --border-subtle: #2E3440;
+      --border-strong: #3B4252;
+
+      --text-primary: #EEF2F8;
+      --text-secondary: #94A3B8;
+
+      --accent: #3B82F6;
+      --accent-hover: #60A5FA;
+      --accent-soft: #172744;
+      --accent-ink: #93C5FD;
+
+      --danger: #F87171;
+      --danger-soft: #2D1418;
+      --warning: #FBBF24;
+      --warning-soft: #2B2110;
+      --success: #34D399;
+      --success-soft: #0F2920;
+
+      --pw-letter: #F1F5F9;
+      --pw-digit: #38BDF8;
+      --pw-symbol: #FB923C;
+
+      --sidebar-surface: var(--bg-sidebar);
+      --sidebar-hover: color-mix(in oklab, var(--text-primary) 7%, transparent);
+      --sidebar-border: var(--border-subtle);
+      --sidebar-text: var(--text-primary);
+      --sidebar-muted: var(--text-secondary);
+      --nav-active-bg: var(--bg-hover);
+      --nav-active-text: var(--text-primary);
+      --nav-active-icon: var(--accent-hover);
+      --nav-active-ring: color-mix(in oklab, var(--border-strong) 80%, transparent);
+    }
+  }
+}
+
+@layer base {
+  :root {
+    interpolate-size: allow-keywords;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+    min-block-size: 100dvb;
+  }
+
+  code,
+  .mono-text {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.1rem 0.38rem;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 0.72rem;
+    line-height: 1.1;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--card-bg);
+    color: var(--muted);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--brand);
+    outline-offset: 2px;
+  }
+
+  input[type="text"],
+  input[type="password"],
+  input[type="search"],
+  input[type="number"],
+  input[type="file"],
+  select,
+  textarea {
+    inline-size: 100%;
+    min-block-size: 2.5rem;
+    padding: 0.48rem 0.72rem;
+    font-size: max(1rem, 0.92rem);
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--detail-bg);
+    color: var(--text);
+  }
+
+  textarea {
+    resize: vertical;
+    min-block-size: 5.5rem;
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  input:user-invalid,
+  textarea:user-invalid {
+    border-color: var(--danger);
+  }
+
+  input:user-valid {
+    border-color: var(--border-strong);
+  }
+}

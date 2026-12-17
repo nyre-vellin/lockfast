@@ -121,6 +121,7 @@ void clipboard_reap_cleaner(bool kill_existing) {
         return;
     }
     if (kill_existing) {
+        (void)kill(-g_clip_cleaner_pid, SIGTERM);
         (void)kill(g_clip_cleaner_pid, SIGTERM);
         while (waitpid(g_clip_cleaner_pid, NULL, 0) < 0 && errno == EINTR) {
         }
@@ -175,8 +176,13 @@ bool clipboard_copy_secret(const char *secret) {
         close_fds_from(STDERR_FILENO + 1);
 
         if (backend == CLIP_WL_COPY) {
-            char *argv[] = {"wl-copy", NULL};
-            execvp(argv[0], argv);
+            if (secret[0] == '\0') {
+                char *argv[] = {"wl-copy", "--clear", NULL};
+                execvp(argv[0], argv);
+            } else {
+                char *argv[] = {"wl-copy", NULL};
+                execvp(argv[0], argv);
+            }
         } else {
             char *argv[] = {"xclip", "-selection", "clipboard", "-in", NULL};
             execvp(argv[0], argv);
@@ -198,6 +204,10 @@ bool clipboard_copy_secret(const char *secret) {
         return false;
     }
 
+    if (secret[0] == '\0') {
+        return true;
+    }
+
     pid_t cleaner = fork();
     if (cleaner == 0) {
         reset_child_signals();
@@ -213,10 +223,18 @@ bool clipboard_copy_secret(const char *secret) {
         }
         close_fds_from(STDERR_FILENO + 1);
 
-        const char *clear_cmd = (backend == CLIP_WL_COPY)
-            ? "sleep 30 && wl-copy --clear >/dev/null 2>&1"
-            : "sleep 30 && xclip -selection clipboard -in </dev/null >/dev/null 2>&1";
-        execl("/bin/sh", "sh", "-c", clear_cmd, (char *)NULL);
+        unsigned int rem = 30U;
+        while (rem > 0U) {
+            rem = sleep(rem);
+        }
+
+        if (backend == CLIP_WL_COPY) {
+            char *argv[] = {"wl-copy", "--clear", NULL};
+            execvp(argv[0], argv);
+        } else {
+            char *argv[] = {"xclip", "-selection", "clipboard", "-in", NULL};
+            execvp(argv[0], argv);
+        }
         _exit(127);
     }
 

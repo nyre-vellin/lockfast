@@ -1,0 +1,8 @@
+{
+  "name": "lockfast-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build public/src/app.js --outfile=public/app.js --target=browser && bun build public/styles/main.css --outfile=public/styles.css"
+  }
+}
