@@ -30,6 +30,9 @@ jobs:
       - name: Build agent release binary
         run: make agent
 
+      - name: Build Web C11 bridge binary
+        run: make web
+
       - name: Build debug binary
         run: make debug
 

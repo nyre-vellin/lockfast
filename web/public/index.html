@@ -1,0 +1,1190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script src="/theme-init.js"></script>
+  <title>Lockfast — Zero-Latency C11 Password Vault</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- SVG Symbol Sprite (CSP-safe, offline, crisp 1.75px strokes) -->
+  <svg hidden aria-hidden="true">
+    <symbol id="ico-lock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="11" width="16" height="10" rx="2.5"/>
+      <path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+      <circle cx="12" cy="16" r="1.2" fill="currentColor"/>
+    </symbol>
+    <symbol id="ico-unlock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="11" width="16" height="10" rx="2.5"/>
+      <path d="M8 11V7a4 4 0 0 1 7.6-1.7"/>
+    </symbol>
+    <symbol id="ico-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="11" cy="11" r="7"/>
+      <path d="m20 20-3.5-3.5"/>
+    </symbol>
+    <symbol id="ico-vault" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="3" y="4" width="18" height="16" rx="3"/>
+      <circle cx="12" cy="12" r="3.5"/>
+      <path d="M12 8.5V7m0 10v-1.5M8.5 12H7m10 0h-1.5"/>
+    </symbol>
+    <symbol id="ico-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="15" r="4"/>
+      <path d="M11 12l8-8m-3 3l2.5 2.5M14 9l2 2"/>
+    </symbol>
+    <symbol id="ico-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 3l7 3v5c0 5-3.2 8.8-7 10-3.8-1.2-7-5-7-10V6l7-3Z"/>
+      <path d="m9.5 12 1.8 1.8 3.5-3.8"/>
+    </symbol>
+    <symbol id="ico-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="9"/>
+      <path d="M12 7v5l3 2"/>
+    </symbol>
+    <symbol id="ico-passkey" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="9.5" cy="7.5" r="3.5"/>
+      <path d="M3 20c0-3.3 2.9-6 6.5-6 1.2 0 2.3.3 3.2.8"/>
+      <circle cx="17" cy="17" r="2.2"/>
+      <path d="M18.8 15.2 22 12m-1.5 1.5 1.5 1.5"/>
+    </symbol>
+    <symbol id="ico-note" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 3h9l4 4v14H6V3Z"/>
+      <path d="M15 3v4h4M9 12h6M9 16h4"/>
+    </symbol>
+    <symbol id="ico-folder" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 6.5A2.5 2.5 0 0 1 5.5 4H9l2 2.5h7.5A2.5 2.5 0 0 1 21 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5V6.5Z"/>
+    </symbol>
+    <symbol id="ico-tag" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 12V5a1 1 0 0 1 1-1h7l8 8-7 7-9-7Z"/>
+      <circle cx="8.5" cy="8.5" r="1.2" fill="currentColor"/>
+    </symbol>
+    <symbol id="ico-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="9" y="9" width="11" height="11" rx="2"/>
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>
+    </symbol>
+    <symbol id="ico-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m5 12.5 4.5 4.5 9.5-10"/>
+    </symbol>
+    <symbol id="ico-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z"/>
+      <circle cx="12" cy="12" r="2.8"/>
+    </symbol>
+    <symbol id="ico-eye-off" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3 3l18 18M10.6 10.6a2.5 2.5 0 0 0 3.4 3.4M6.5 6.8C4 8.5 2 12 2 12s3.8 6.5 10 6.5c2.2 0 4.2-.7 5.8-1.7M9.9 5.3A10.7 10.7 0 0 1 12 5.5c6.2 0 10 6.5 10 6.5a15.3 15.3 0 0 1-2.8 3.6"/>
+    </symbol>
+    <symbol id="ico-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <path d="M12 5v14M5 12h14"/>
+    </symbol>
+    <symbol id="ico-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5Z"/>
+    </symbol>
+    <symbol id="ico-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/>
+    </symbol>
+    <symbol id="ico-dice" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="4" y="4" width="16" height="16" rx="3.5"/>
+      <circle cx="9" cy="9" r="1" fill="currentColor"/>
+      <circle cx="15" cy="9" r="1" fill="currentColor"/>
+      <circle cx="12" cy="12" r="1" fill="currentColor"/>
+      <circle cx="9" cy="15" r="1" fill="currentColor"/>
+      <circle cx="15" cy="15" r="1" fill="currentColor"/>
+    </symbol>
+    <symbol id="ico-transfer" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M7 16V4m0 0-3 3m3-3 3 3M17 8v12m0 0-3-3m3 3 3-3"/>
+    </symbol>
+    <symbol id="ico-settings" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="3"/>
+      <path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.2a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.2a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3H9a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.2a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8V9c0 .7.4 1.3 1 1.5.2.1.3.1.5.1H21a2 2 0 1 1 0 4h-.2a1.6 1.6 0 0 0-1.4 1.4Z"/>
+    </symbol>
+    <symbol id="ico-external" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M14 4h6v6M10 14 20 4M18 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h6"/>
+    </symbol>
+    <symbol id="ico-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>
+    </symbol>
+    <symbol id="ico-bolt" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/>
+    </symbol>
+    <symbol id="ico-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+      <path d="M4 6h16M4 12h16M4 18h16"/>
+    </symbol>
+    <symbol id="ico-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+      <path d="M6 6l12 12M18 6 6 18"/>
+    </symbol>
+    <symbol id="ico-lifebuoy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="12" cy="12" r="9"/>
+      <circle cx="12" cy="12" r="3.5"/>
+      <path d="m6.5 6.5 3 3M14.5 14.5l3 3M17.5 6.5l-3 3M9.5 14.5l-3 3"/>
+    </symbol>
+  </svg>
+
+  <!-- Centralized Live Announcer for Screen Readers -->
+  <div id="live-announcer" class="visually-hidden" aria-live="polite"></div>
+
+  <div id="app-root" class="app-root">
+    <!-- ========== GATE SCREENS (AUTH / CREATE / UNLOCK) ========== -->
+    <main id="gate-shell" class="gate-shell">
+      <div class="gate-backdrop" aria-hidden="true"></div>
+
+      <section id="auth-section" class="gate-card" hidden aria-labelledby="auth-heading">
+        <div class="gate-brand">
+          <img src="/icon.svg" alt="" width="48" height="48">
+          <div>
+            <h1 id="auth-heading">Lockfast Web</h1>
+            <p class="muted">Local Session Authentication</p>
+          </div>
+        </div>
+        <p class="gate-copy">
+          Launch Lockfast from your desktop icon, or paste the local session token stored in
+          <code>~/.config/lockfast-web.env</code>.
+        </p>
+        <form id="token-form" class="stack">
+          <div class="field">
+            <label for="web-token">Local Access Token</label>
+            <input id="web-token" name="token" type="password" autocomplete="off" required placeholder="Paste LOCKFAST_WEB_TOKEN">
+          </div>
+          <p id="auth-error" class="form-error" hidden></p>
+          <button type="submit" id="auth-submit-btn" class="btn btn-primary btn-lg">Authenticate Tab</button>
+        </form>
+      </section>
+
+      <section id="create-section" class="gate-card" hidden aria-labelledby="create-heading">
+        <div class="gate-brand">
+          <img src="/icon.svg" alt="" width="48" height="48">
+          <div>
+            <h1 id="create-heading">Create Your Vault</h1>
+            <p class="muted">Argon2id + XChaCha20-Poly1305 · Pure C11</p>
+          </div>
+        </div>
+        <p id="create-vault-path" class="vault-path-chip"></p>
+        <form id="create-form" class="stack">
+          <div class="field">
+            <label for="create-password">Master Password</label>
+            <span id="create-pw-hint" class="field-hint">Minimum 8 characters. Used to derive your Argon2id KEK.</span>
+            <div class="input-with-actions">
+              <input id="create-password" name="password" type="password" minlength="8" maxlength="255" autocomplete="new-password" aria-describedby="create-pw-hint" required>
+              <button type="button" id="create-pw-toggle" class="btn-icon" aria-pressed="false" aria-label="Show master password">
+                <svg class="ico" aria-hidden="true"><use href="#ico-eye"/></svg>
+              </button>
+            </div>
+            <div class="strength-meter" aria-hidden="true">
+              <div id="create-strength-bar" class="strength-bar"></div>
+            </div>
+            <span id="create-strength-label" class="field-hint"></span>
+          </div>
+          <div class="field">
+            <label for="create-confirm">Confirm Master Password</label>
+            <input id="create-confirm" name="confirm" type="password" minlength="8" maxlength="255" autocomplete="new-password" required>
+          </div>
+          <p id="create-error" class="form-error" hidden></p>
+          <button type="submit" id="create-submit-btn" class="btn btn-primary btn-lg">Create &amp; Unlock Vault</button>
+        </form>
+      </section>
+
+      <section id="unlock-section" class="gate-card" hidden aria-labelledby="unlock-heading">
+        <div class="gate-brand">
+          <img src="/icon.svg" alt="" width="48" height="48">
+          <div>
+            <h1 id="unlock-heading">Lockfast is Locked</h1>
+            <p class="muted">Zero-latency C11 encrypted vault</p>
+          </div>
+        </div>
+        <div class="gate-status-row">
+          <span id="unlock-agent-badge" class="status-chip" data-state="locked">Checking agent…</span>
+          <span id="unlock-vault-path" class="vault-path-chip"></span>
+        </div>
+        <form id="unlock-form" class="stack">
+          <div class="field">
+            <label for="master-password">Master Password</label>
+            <div class="input-with-actions">
+              <input id="master-password" name="password" type="password" autocomplete="current-password" required placeholder="Enter your master password">
+              <button type="button" id="toggle-master-btn" class="btn-icon" aria-pressed="false" aria-label="Show master password">
+                <svg class="ico" aria-hidden="true"><use href="#ico-eye"/></svg>
+              </button>
+            </div>
+          </div>
+          <p id="unlock-error" class="form-error" hidden></p>
+          <button type="submit" id="unlock-submit-btn" class="btn btn-primary btn-lg">
+            <svg class="ico" aria-hidden="true"><use href="#ico-unlock"/></svg>
+            <span>Unlock Vault</span>
+          </button>
+        </form>
+        <div class="gate-footer">
+          <button type="button" id="open-recover-btn" class="btn btn-link">
+            <svg class="ico" aria-hidden="true"><use href="#ico-lifebuoy"/></svg>
+            <span>Recover access with Emergency Key / Shamir Shares</span>
+          </button>
+        </div>
+      </section>
+    </main>
+
+    <!-- ========== UNLOCKED 3-COLUMN WORKSPACE (1PASSWORD LAYOUT) ========== -->
+    <div id="vault-shell" class="vault-shell" hidden>
+      <!-- Mobile/Compact Sidebar Backdrop -->
+      <div id="sidebar-scrim" class="sidebar-scrim" hidden></div>
+
+      <!-- Column 1: Left Navigation Sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="Vault navigation">
+        <div class="sidebar-header">
+          <div class="sidebar-brand">
+            <img src="/icon.svg" alt="" width="30" height="30">
+            <div>
+              <span class="sidebar-title">Lockfast</span>
+              <span id="c11-speed-badge" class="speed-badge" title="Pure C11 liblockfast.a persistent engine latency">
+                <svg class="ico ico-xs" aria-hidden="true"><use href="#ico-bolt"/></svg>
+                <span id="c11-latency-text">C11</span>
+              </span>
+            </div>
+          </div>
+          <button type="button" id="close-sidebar-btn" class="btn-icon sidebar-close-btn" aria-label="Close navigation sidebar">
+            <svg class="ico" aria-hidden="true"><use href="#ico-x"/></svg>
+          </button>
+        </div>
+
+        <div class="sidebar-scroll">
+          <nav class="sidebar-nav" aria-label="Primary vault categories">
+            <div class="nav-group">
+              <button type="button" class="nav-item" data-view="all" aria-current="page">
+                <svg class="ico" aria-hidden="true"><use href="#ico-vault"/></svg>
+                <span class="nav-label">All Items</span>
+                <span id="count-all" class="nav-count">0</span>
+              </button>
+              <button type="button" class="nav-item" data-view="watchtower">
+                <svg class="ico" aria-hidden="true"><use href="#ico-shield"/></svg>
+                <span class="nav-label">Watchtower</span>
+                <span id="count-watchtower" class="nav-badge" hidden>0</span>
+              </button>
+              <button type="button" class="nav-item" data-view="totp">
+                <svg class="ico" aria-hidden="true"><use href="#ico-clock"/></svg>
+                <span class="nav-label">2FA Codes</span>
+                <span id="count-totp" class="nav-count" hidden>0</span>
+              </button>
+            </div>
+
+            <div class="nav-section-header">Categories</div>
+            <div class="nav-group">
+              <button type="button" class="nav-item" data-view="cat:logins">
+                <svg class="ico" aria-hidden="true"><use href="#ico-key"/></svg>
+                <span class="nav-label">Logins</span>
+                <span id="count-logins" class="nav-count">0</span>
+              </button>
+              <button type="button" class="nav-item" data-view="cat:passkeys">
+                <svg class="ico" aria-hidden="true"><use href="#ico-passkey"/></svg>
+                <span class="nav-label">Passkeys</span>
+                <span id="count-passkeys" class="nav-count" hidden>0</span>
+              </button>
+              <button type="button" class="nav-item" data-view="cat:notes">
+                <svg class="ico" aria-hidden="true"><use href="#ico-note"/></svg>
+                <span class="nav-label">Secure Notes</span>
+                <span id="count-notes" class="nav-count">0</span>
+              </button>
+            </div>
+
+            <details class="nav-disclosure" open>
+              <summary class="nav-section-header">Folders</summary>
+              <div id="sidebar-folders" class="nav-group"></div>
+            </details>
+
+            <details class="nav-disclosure" open>
+              <summary class="nav-section-header">Collections</summary>
+              <div id="sidebar-collections" class="nav-group"></div>
+            </details>
+
+            <div class="nav-section-header">Tools</div>
+            <div class="nav-group">
+              <button type="button" id="nav-gen-btn" class="nav-item">
+                <svg class="ico" aria-hidden="true"><use href="#ico-dice"/></svg>
+                <span class="nav-label">Generator</span>
+                <kbd class="nav-kbd">p</kbd>
+              </button>
+              <button type="button" id="nav-transfer-btn" class="nav-item">
+                <svg class="ico" aria-hidden="true"><use href="#ico-transfer"/></svg>
+                <span class="nav-label">Import &amp; Export</span>
+              </button>
+              <button type="button" id="nav-emergency-btn" class="nav-item">
+                <svg class="ico" aria-hidden="true"><use href="#ico-lifebuoy"/></svg>
+                <span class="nav-label">Emergency Kit</span>
+              </button>
+              <button type="button" id="nav-settings-btn" class="nav-item">
+                <svg class="ico" aria-hidden="true"><use href="#ico-settings"/></svg>
+                <span class="nav-label">Settings</span>
+              </button>
+            </div>
+          </nav>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="agent-summary">
+            <span id="agent-dot" class="agent-dot" data-state="unlocked"></span>
+            <span id="agent-pill" class="agent-text">Agent ON</span>
+          </div>
+          <div class="sidebar-footer-actions">
+            <button type="button" id="open-help-btn" class="btn-sidebar-icon" aria-label="Keyboard shortcuts" title="Shortcuts (?)">?</button>
+            <button type="button" id="lock-btn" class="btn-lock-sidebar">
+              <svg class="ico" aria-hidden="true"><use href="#ico-lock"/></svg>
+              <span>Lock</span>
+              <kbd>L</kbd>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Workspace Area (Topbar + Middle List + Right Inspector) -->
+      <div class="workspace-frame">
+        <header class="app-topbar">
+          <div class="topbar-left">
+            <button type="button" id="open-sidebar-btn" class="btn-icon mobile-menu-btn" aria-label="Open navigation sidebar">
+              <svg class="ico" aria-hidden="true"><use href="#ico-menu"/></svg>
+            </button>
+            <button type="button" id="open-palette-btn" class="command-trigger" aria-label="Quick search and command palette">
+              <svg class="ico" aria-hidden="true"><use href="#ico-search"/></svg>
+              <span>Quick Switcher &amp; Actions…</span>
+              <kbd>Ctrl+K</kbd>
+            </button>
+          </div>
+          <div class="topbar-right">
+            <div id="clipboard-pill" class="clipboard-pill" hidden>
+              <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-clock"/></svg>
+              <span>Clipboard clears in <strong id="clipboard-sec">30s</strong></span>
+              <button type="button" id="clear-clipboard-btn" class="btn-inline-clear">Clear</button>
+            </div>
+            <div id="idle-pill" class="idle-pill" hidden>
+              <span>Auto-lock <strong id="idle-rem">5:00</strong></span>
+            </div>
+            <button type="button" id="add-entry-btn" class="btn btn-primary">
+              <svg class="ico" aria-hidden="true"><use href="#ico-plus"/></svg>
+              <span>New Item</span>
+              <kbd>a</kbd>
+            </button>
+          </div>
+        </header>
+
+        <main id="workspace-main" class="workspace-main">
+          <!-- Column 2: Item List Pane (visible for list views) -->
+          <section id="list-pane" class="list-pane" aria-label="Vault items">
+            <div class="list-header">
+              <search class="search-wrap">
+                <form id="search-form" class="search-box">
+                  <svg class="ico search-ico" aria-hidden="true"><use href="#ico-search"/></svg>
+                  <label for="search-query" class="visually-hidden">Search items</label>
+                  <input id="search-query" type="search" placeholder="Search items…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+                  <button type="button" id="clear-search-btn" class="btn-clear-search" aria-label="Clear search" hidden>
+                    <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-x"/></svg>
+                  </button>
+                </form>
+              </search>
+              <div class="list-meta-bar">
+                <span id="active-view-title" class="view-title">All Items</span>
+                <div class="list-controls">
+                  <span class="badge-count"><span id="entries-count">0</span> / <span id="entries-total">0</span></span>
+                  <label for="sort-select" class="visually-hidden">Sort items</label>
+                  <select id="sort-select" class="sort-select">
+                    <option value="title-asc">A → Z</option>
+                    <option value="title-desc">Z → A</option>
+                    <option value="id-desc">Newest</option>
+                    <option value="id-asc">Oldest</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div id="entries-list" class="entries-list" role="listbox" aria-label="Vault entries"></div>
+          </section>
+
+          <!-- Column 3: Inspector / Watchtower / 2FA View -->
+          <section id="detail-pane" class="detail-pane" aria-label="Workspace detail">
+            <!-- Empty Inspector State -->
+            <div id="inspector-empty" class="empty-state">
+              <div class="empty-emblem" aria-hidden="true">
+                <svg class="ico ico-xl"><use href="#ico-vault"/></svg>
+              </div>
+              <h2>Select an item to view details</h2>
+              <p class="muted">
+                Use <kbd>j</kbd>/<kbd>k</kbd> or <kbd>Ctrl+K</kbd> to jump instantly across your encrypted vault,
+                press <kbd>y</kbd> to copy passwords, or <kbd>a</kbd> to add a new item.
+              </p>
+            </div>
+
+            <!-- Item Inspector View -->
+            <article id="inspector-card" class="inspector-article" hidden>
+              <header class="inspector-hero">
+                <div class="hero-identity">
+                  <div id="insp-avatar" class="item-avatar item-avatar-lg" aria-hidden="true">L</div>
+                  <div class="hero-titles">
+                    <div class="hero-title-row">
+                      <h1 id="insp-title">Item Title</h1>
+                      <span id="insp-id" class="id-chip">#0</span>
+                    </div>
+                    <div id="insp-tags" class="tags-row"></div>
+                  </div>
+                </div>
+                <div class="hero-actions">
+                  <button type="button" id="duplicate-entry-btn" class="btn btn-secondary" title="Duplicate as new entry">Duplicate</button>
+                  <button type="button" id="edit-entry-btn" class="btn btn-secondary">
+                    <svg class="ico" aria-hidden="true"><use href="#ico-edit"/></svg>
+                    <span>Edit</span>
+                    <kbd>e</kbd>
+                  </button>
+                  <button type="button" id="delete-entry-btn" class="btn btn-danger-ghost" aria-label="Delete item">
+                    <svg class="ico" aria-hidden="true"><use href="#ico-trash"/></svg>
+                    <span>Delete</span>
+                  </button>
+                </div>
+              </header>
+
+              <div class="detail-cards">
+                <!-- Credentials Card -->
+                <section class="detail-card" aria-labelledby="card-creds-heading">
+                  <h2 id="card-creds-heading" class="card-section-title">Credentials</h2>
+
+                  <div class="field-row">
+                    <div class="field-row-meta">
+                      <span class="field-label">Username</span>
+                      <span id="insp-username" class="field-value mono-text" data-empty="true">—</span>
+                    </div>
+                    <div class="field-row-actions">
+                      <span class="copy-wrap">
+                        <button type="button" id="copy-user-btn" class="btn btn-subtle btn-sm">
+                          <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-copy"/></svg>
+                          <span>Copy</span>
+                          <kbd>u</kbd>
+                        </button>
+                        <span class="copy-tip" role="status"></span>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div class="field-row">
+                    <div class="field-row-meta">
+                      <div class="field-label-bar">
+                        <span class="field-label">Password</span>
+                        <span id="insp-strength-badge" class="strength-pill" hidden></span>
+                      </div>
+                      <div id="insp-password" class="pw-display mono-text" data-revealed="0">—</div>
+                    </div>
+                    <div class="field-row-actions">
+                      <button type="button" id="reveal-pw-btn" class="btn btn-subtle btn-sm" aria-pressed="false">
+                        <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-eye"/></svg>
+                        <span>Reveal</span>
+                        <kbd>r</kbd>
+                      </button>
+                      <button type="button" id="large-type-btn" class="btn btn-subtle btn-sm" title="Show in Large Type (v)">
+                        <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-expand"/></svg>
+                        <span>Large</span>
+                        <kbd>v</kbd>
+                      </button>
+                      <span class="copy-wrap">
+                        <button type="button" id="copy-pw-btn" class="btn btn-primary btn-sm">
+                          <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-copy"/></svg>
+                          <span>Copy</span>
+                          <kbd>y</kbd>
+                        </button>
+                        <span class="copy-tip" role="status"></span>
+                      </span>
+                    </div>
+                  </div>
+
+                  <div id="insp-totp-row" class="field-row" hidden>
+                    <div class="field-row-meta">
+                      <span class="field-label">One-Time Password</span>
+                      <div class="totp-inline">
+                        <code id="insp-totp-code" class="totp-code">--- ---</code>
+                        <div class="progress-ring-wrap" title="Seconds remaining">
+                          <progress id="insp-totp-ring" class="progress-ring" max="30" value="30" aria-label="TOTP time remaining"></progress>
+                          <span id="insp-totp-rem" class="progress-ring-text" aria-hidden="true">30</span>
+                        </div>
+                      </div>
+                      <code id="insp-totp-secret" class="secret-inline" hidden></code>
+                    </div>
+                    <div class="field-row-actions">
+                      <button type="button" id="reveal-totp-btn" class="btn btn-subtle btn-sm">Secret</button>
+                      <span class="copy-wrap">
+                        <button type="button" id="copy-totp-btn" class="btn btn-secondary btn-sm">
+                          <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-copy"/></svg>
+                          <span>Copy</span>
+                          <kbd>t</kbd>
+                        </button>
+                        <span class="copy-tip" role="status"></span>
+                      </span>
+                    </div>
+                  </div>
+                </section>
+
+                <!-- Passkey Card -->
+                <section id="insp-passkey-card" class="detail-card" hidden aria-labelledby="card-pk-heading">
+                  <h2 id="card-pk-heading" class="card-section-title">Passkey (FIDO2 / WebAuthn)</h2>
+                  <dl class="pk-grid" id="insp-passkey-grid"></dl>
+                </section>
+
+                <!-- Website & Organization Card -->
+                <section class="detail-card" aria-labelledby="card-web-heading">
+                  <h2 id="card-web-heading" class="card-section-title">Website &amp; Organization</h2>
+                  <div class="field-row">
+                    <div class="field-row-meta">
+                      <div class="field-label-bar">
+                        <span class="field-label">Website</span>
+                        <span id="insp-url-security" class="url-sec-badge" hidden></span>
+                      </div>
+                      <div id="insp-url-slot" class="url-slot"></div>
+                    </div>
+                    <div class="field-row-actions">
+                      <a id="open-url-btn" class="btn btn-subtle btn-sm" target="_blank" rel="noopener noreferrer" hidden>
+                        <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-external"/></svg>
+                        <span>Open</span>
+                      </a>
+                      <button type="button" id="copy-url-btn" class="btn btn-subtle btn-sm" hidden>
+                        <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-copy"/></svg>
+                        <span>Copy URL</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="field-row-split">
+                    <div class="meta-cell">
+                      <span class="field-label">Folder</span>
+                      <span id="insp-folder" class="meta-value muted">—</span>
+                    </div>
+                    <div class="meta-cell">
+                      <span class="field-label">Collection</span>
+                      <span id="insp-collection" class="meta-value muted">—</span>
+                    </div>
+                  </div>
+                </section>
+
+                <!-- Notes Card -->
+                <section id="insp-notes-card" class="detail-card" hidden aria-labelledby="card-notes-heading">
+                  <div class="card-header-row">
+                    <h2 id="card-notes-heading" class="card-section-title">Secure Notes</h2>
+                    <div class="field-row-actions">
+                      <button type="button" id="reveal-notes-btn" class="btn btn-subtle btn-sm">Reveal</button>
+                      <button type="button" id="copy-notes-btn" class="btn btn-subtle btn-sm">Copy</button>
+                    </div>
+                  </div>
+                  <p id="insp-notes" class="notes-display" data-revealed="0">•••••••• (hidden)</p>
+                </section>
+
+                <!-- Metadata Footer -->
+                <footer class="inspector-meta-footer">
+                  <span id="insp-created"></span>
+                  <span>Encrypted with XChaCha20-Poly1305 · Per-Entry UUID AAD</span>
+                </footer>
+              </div>
+            </article>
+
+            <!-- Watchtower Security Dashboard View -->
+            <section id="watchtower-view" class="dashboard-view" hidden aria-labelledby="wt-heading">
+              <header class="dashboard-header">
+                <div>
+                  <h1 id="wt-heading">Watchtower Security Audit</h1>
+                  <p id="wt-subtitle" class="muted">Computed in locked C11 memory using ephemeral-keyed BLAKE2b — secrets never leave C RAM.</p>
+                </div>
+                <button type="button" id="wt-refresh-btn" class="btn btn-secondary">Re-scan Vault</button>
+              </header>
+
+              <div class="wt-hero-grid">
+                <div class="wt-score-card">
+                  <div class="progress-ring-wrap progress-ring-lg">
+                    <progress id="wt-score-ring" class="progress-ring" max="100" value="100" aria-label="Vault security score"></progress>
+                    <div class="progress-ring-center" aria-hidden="true">
+                      <strong id="wt-score-num">100</strong>
+                      <span>Score</span>
+                    </div>
+                  </div>
+                  <div class="wt-score-meta">
+                    <h2 id="wt-score-verdict">Checking vault health…</h2>
+                    <p id="wt-benchmark" class="muted"></p>
+                  </div>
+                </div>
+
+                <div class="wt-kpi-grid">
+                  <button type="button" class="kpi-card" data-wt-filter="reused">
+                    <span class="kpi-label">Reused Passwords</span>
+                    <strong id="wt-reused-count" class="kpi-value">0</strong>
+                    <span id="wt-reused-sub" class="kpi-sub">0 duplicate groups</span>
+                  </button>
+                  <button type="button" class="kpi-card" data-wt-filter="weak">
+                    <span class="kpi-label">Weak Passwords</span>
+                    <strong id="wt-weak-count" class="kpi-value">0</strong>
+                    <span class="kpi-sub">Score &lt; 60</span>
+                  </button>
+                  <button type="button" class="kpi-card" data-wt-filter="no2fa">
+                    <span class="kpi-label">Missing 2FA</span>
+                    <strong id="wt-no2fa-count" class="kpi-value">0</strong>
+                    <span class="kpi-sub">Logins without TOTP/Passkey</span>
+                  </button>
+                  <button type="button" class="kpi-card" data-wt-filter="http">
+                    <span class="kpi-label">Unsecured HTTP</span>
+                    <strong id="wt-http-count" class="kpi-value">0</strong>
+                    <span class="kpi-sub">Non-HTTPS URLs</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="wt-findings-bar">
+                <div class="wt-filter-tabs" role="tablist" aria-label="Watchtower filter">
+                  <button type="button" role="tab" aria-selected="true" data-wt-tab="issues">All Findings</button>
+                  <button type="button" role="tab" aria-selected="false" data-wt-tab="reused">Reused</button>
+                  <button type="button" role="tab" aria-selected="false" data-wt-tab="weak">Weak</button>
+                  <button type="button" role="tab" aria-selected="false" data-wt-tab="no2fa">Missing 2FA</button>
+                  <button type="button" role="tab" aria-selected="false" data-wt-tab="http">Unsecured HTTP</button>
+                </div>
+              </div>
+
+              <div id="wt-findings-list" class="wt-findings-list"></div>
+            </section>
+
+            <!-- Live 2FA Authenticator View -->
+            <section id="totp-view" class="dashboard-view" hidden aria-labelledby="totp-view-heading">
+              <header class="dashboard-header">
+                <div>
+                  <h1 id="totp-view-heading">2FA Authenticator Codes</h1>
+                  <p id="totp-view-sub" class="muted">Live RFC 6238 TOTP codes computed in C11 locked memory.</p>
+                </div>
+                <button type="button" id="totp-refresh-btn" class="btn btn-secondary">Refresh Codes</button>
+              </header>
+              <div id="totp-grid" class="totp-cards-grid"></div>
+            </section>
+          </section>
+        </main>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Stack Region (Popover Manual / Top Layer) -->
+  <div id="toast-region" class="toast-region" role="region" aria-label="Notifications"></div>
+
+  <!-- ========== DIALOGS ========== -->
+
+  <!-- Command Palette (Ctrl+K) -->
+  <dialog id="palette-dialog" class="modal modal-palette" closedby="any" aria-labelledby="palette-title">
+    <div class="palette-box">
+      <h1 id="palette-title" class="visually-hidden">Quick Switcher</h1>
+      <div class="palette-input-row">
+        <svg class="ico" aria-hidden="true"><use href="#ico-search"/></svg>
+        <input id="palette-input" type="search" placeholder="Search items or type a command (e.g. watchtower, generate, lock)…" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" autofocus>
+        <button type="button" class="btn btn-ghost btn-sm" commandfor="palette-dialog" command="close">Esc</button>
+      </div>
+      <div id="palette-results" class="palette-results" role="listbox" aria-label="Quick switcher results"></div>
+      <div class="palette-footer">
+        <span><kbd>↑</kbd><kbd>↓</kbd> Navigate</span>
+        <span><kbd>Enter</kbd> Select</span>
+        <span><kbd>Ctrl+C</kbd> Copy Password</span>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Add / Edit Item Dialog -->
+  <dialog id="entry-dialog" class="modal" closedby="closerequest" aria-labelledby="entry-dialog-title">
+    <form id="entry-form" method="dialog" class="modal-body">
+      <div class="modal-header">
+        <h1 id="entry-dialog-title">New Item</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="entry-dialog">Close</button>
+      </div>
+
+      <input type="hidden" id="entry-id-hidden" value="">
+
+      <div class="form-grid">
+        <div class="field span-2">
+          <label for="entry-title">Title <span aria-hidden="true">*</span></label>
+          <input id="entry-title" type="text" maxlength="127" required placeholder="e.g. GitHub Personal" autofocus>
+        </div>
+
+        <div class="field">
+          <label for="entry-username">Username / Email</label>
+          <input id="entry-username" type="text" maxlength="127" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+
+        <div class="field">
+          <label for="entry-url">Website URL</label>
+          <input id="entry-url" type="text" maxlength="255" placeholder="https://example.com" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+
+        <div class="field">
+          <label for="entry-folder">Folder</label>
+          <input id="entry-folder" type="text" maxlength="127" list="folder-datalist" placeholder="e.g. Work, Finance" autocomplete="off">
+          <datalist id="folder-datalist"></datalist>
+        </div>
+
+        <div class="field">
+          <label for="entry-collection">Collection</label>
+          <input id="entry-collection" type="text" maxlength="255" list="collection-datalist" placeholder="e.g. DevOps" autocomplete="off">
+          <datalist id="collection-datalist"></datalist>
+        </div>
+
+        <fieldset id="entry-pw-mode-row" class="field span-2 radio-fieldset" hidden>
+          <legend>Password Action</legend>
+          <div class="radio-row">
+            <label><input type="radio" name="pw-mode" value="keep" checked> <span>Keep existing</span></label>
+            <label><input type="radio" name="pw-mode" value="set"> <span>Replace / Set new</span></label>
+            <label><input type="radio" name="pw-mode" value="clear"> <span>Clear password</span></label>
+          </div>
+        </fieldset>
+
+        <div class="field span-2">
+          <label for="entry-password">Password</label>
+          <div class="input-with-actions">
+            <input id="entry-password" type="password" maxlength="255" autocomplete="new-password">
+            <button type="button" id="entry-pw-toggle-btn" class="btn btn-subtle btn-sm" aria-pressed="false">Show</button>
+            <button type="button" id="entry-gen-toggle-btn" class="btn btn-secondary btn-sm">
+              <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-dice"/></svg>
+              <span>Generate</span>
+            </button>
+          </div>
+          <div class="strength-meter" aria-hidden="true">
+            <div id="entry-strength-bar" class="strength-bar"></div>
+          </div>
+          <div id="entry-inline-gen" class="inline-gen-box" hidden>
+            <div class="inline-gen-controls">
+              <label for="inline-gen-len">Length: <strong id="inline-gen-len-val">24</strong></label>
+              <input id="inline-gen-len" type="range" min="8" max="64" value="24">
+              <button type="button" id="inline-gen-passphrase-btn" class="btn btn-subtle btn-sm">Passphrase</button>
+              <button type="button" id="inline-gen-refresh-btn" class="btn btn-primary btn-sm">Apply</button>
+            </div>
+          </div>
+        </div>
+
+        <fieldset id="entry-totp-mode-row" class="field span-2 radio-fieldset" hidden>
+          <legend>One-Time Password (TOTP) Action</legend>
+          <div class="radio-row">
+            <label><input type="radio" name="totp-mode" value="keep" checked> <span>Keep existing</span></label>
+            <label><input type="radio" name="totp-mode" value="set"> <span>Replace / Set new</span></label>
+            <label><input type="radio" name="totp-mode" value="clear"> <span>Clear TOTP</span></label>
+          </div>
+        </fieldset>
+
+        <div class="field span-2">
+          <label for="entry-totp">TOTP Secret or otpauth:// URI</label>
+          <input id="entry-totp" type="text" maxlength="255" placeholder="JBSWY3DPEHPK3PXP or otpauth://totp/..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+        </div>
+
+        <div class="field span-2">
+          <label for="entry-notes">Notes <small id="notes-byte-count" class="muted">(0 / 511 bytes, single-line)</small></label>
+          <input id="entry-notes" type="text" maxlength="511" placeholder="Optional single-line notes (newlines/tabs disallowed by vault format)" autocomplete="off">
+        </div>
+
+        <p id="entry-passkey-preserve-note" class="info-pill span-2" hidden>
+          FIDO2 Passkey attached to this entry will be preserved untouched on save.
+        </p>
+      </div>
+
+      <p id="entry-form-error" class="form-error" hidden></p>
+
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-dialog="entry-dialog">Cancel</button>
+        <button type="submit" id="entry-save-btn" class="btn btn-primary">Save Item</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Large Type Password Dialog (1Password iconic feature) -->
+  <dialog id="large-type-dialog" class="modal modal-lg" closedby="any" aria-labelledby="large-type-title">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h1 id="large-type-title">Large Type Password</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="large-type-dialog">Close</button>
+      </div>
+      <p class="muted">Numbered character map for verifying characters across devices (auto-closes in 20s).</p>
+      <div id="large-type-grid" class="large-type-grid" aria-live="off"></div>
+      <div class="large-type-legend">
+        <span><i class="swatch swatch-letter"></i> Letters</span>
+        <span><i class="swatch swatch-digit"></i> Numbers</span>
+        <span><i class="swatch swatch-sym"></i> Symbols</span>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" data-close-dialog="large-type-dialog" autofocus>Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Delete Confirmation Dialog -->
+  <dialog id="delete-dialog" class="modal modal-sm" closedby="any" aria-labelledby="delete-dialog-title">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h1 id="delete-dialog-title">Delete Item</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="delete-dialog">Close</button>
+      </div>
+      <p>Permanently remove <strong id="delete-entry-name">this item</strong> from your encrypted vault? This action cannot be undone.</p>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-dialog="delete-dialog" autofocus>Cancel</button>
+        <button type="button" id="confirm-delete-btn" class="btn btn-danger">Delete Item</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Full 1Password-Grade Generator Dialog -->
+  <dialog id="gen-dialog" class="modal" closedby="any" aria-labelledby="gen-dialog-title">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h1 id="gen-dialog-title">Password &amp; Passphrase Generator</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="gen-dialog">Close</button>
+      </div>
+
+      <div class="seg-tabs" role="tablist" aria-label="Generator mode">
+        <button type="button" role="tab" aria-selected="true" data-gen-mode="password">Random Password</button>
+        <button type="button" role="tab" aria-selected="false" data-gen-mode="passphrase">Memorable Passphrase</button>
+        <button type="button" role="tab" aria-selected="false" data-gen-mode="pin">PIN</button>
+      </div>
+
+      <div class="gen-output-box">
+        <div id="gen-colored-output" class="gen-colored-output mono-text"></div>
+        <div class="gen-output-meta">
+          <span id="gen-entropy-pill" class="strength-pill">0 bits</span>
+          <span id="gen-latency-pill" class="muted mono-text"></span>
+        </div>
+      </div>
+
+      <div id="gen-opts-password" class="gen-options">
+        <div class="slider-row">
+          <label for="gen-pw-len">Characters: <strong id="gen-pw-len-val">24</strong></label>
+          <input id="gen-pw-len" type="range" min="8" max="64" value="24">
+        </div>
+        <div class="checkbox-grid">
+          <label class="check-chip"><input type="checkbox" id="gen-opt-upper" checked> <span>Uppercase (A–Z)</span></label>
+          <label class="check-chip"><input type="checkbox" id="gen-opt-lower" checked> <span>Lowercase (a–z)</span></label>
+          <label class="check-chip"><input type="checkbox" id="gen-opt-digits" checked> <span>Digits (0–9)</span></label>
+          <label class="check-chip"><input type="checkbox" id="gen-opt-symbols" checked> <span>Symbols (!@#$)</span></label>
+          <label class="check-chip"><input type="checkbox" id="gen-opt-noambig"> <span>Avoid ambiguous (0O1lI)</span></label>
+        </div>
+      </div>
+
+      <div id="gen-opts-passphrase" class="gen-options" hidden>
+        <div class="slider-row">
+          <label for="gen-pp-words">Words: <strong id="gen-pp-words-val">5</strong></label>
+          <input id="gen-pp-words" type="range" min="3" max="10" value="5">
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="gen-pp-sep">Separator</label>
+            <select id="gen-pp-sep">
+              <option value="-">Hyphen (-)</option>
+              <option value="_">Underscore (_)</option>
+              <option value=".">Period (.)</option>
+              <option value=" ">Space ( )</option>
+            </select>
+          </div>
+          <div class="checkbox-stack">
+            <label class="check-chip"><input type="checkbox" id="gen-pp-cap" checked> <span>Capitalize words</span></label>
+            <label class="check-chip"><input type="checkbox" id="gen-pp-num"> <span>Include number</span></label>
+          </div>
+        </div>
+      </div>
+
+      <div id="gen-opts-pin" class="gen-options" hidden>
+        <div class="slider-row">
+          <label for="gen-pin-len">PIN Digits: <strong id="gen-pin-len-val">6</strong></label>
+          <input id="gen-pin-len" type="range" min="4" max="12" value="6">
+        </div>
+      </div>
+
+      <details class="gen-history-details">
+        <summary>Session History <small class="muted">(RAM only · wiped on lock)</small></summary>
+        <ul id="gen-history-list" class="gen-history-list"></ul>
+      </details>
+
+      <div class="modal-footer">
+        <button type="button" id="gen-regenerate-btn" class="btn btn-secondary">Regenerate</button>
+        <button type="button" id="gen-copy-btn" class="btn btn-primary">Copy to Clipboard (30s)</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Import & Export Transfer Center -->
+  <dialog id="transfer-dialog" class="modal" closedby="any" aria-labelledby="transfer-dialog-title">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h1 id="transfer-dialog-title">Import &amp; Export Center</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="transfer-dialog">Close</button>
+      </div>
+
+      <div class="seg-tabs" role="tablist" aria-label="Transfer mode">
+        <button type="button" role="tab" aria-selected="true" data-xfer-tab="export">Export Backup</button>
+        <button type="button" role="tab" aria-selected="false" data-xfer-tab="import">Import Vault</button>
+      </div>
+
+      <form id="export-form" class="stack">
+        <div class="field">
+          <label for="export-format">Export Format</label>
+          <select id="export-format">
+            <option value="lockfast">Lockfast Encrypted Backup (.lockfast · LOCKFASTBK3)</option>
+            <option value="bitwarden-enc-json">Bitwarden / Vaultwarden Encrypted JSON</option>
+            <option value="bitwarden-org-enc-json">Bitwarden Organization Encrypted JSON</option>
+            <option value="proton-pgp-zip">Proton Pass Encrypted PGP ZIP (.zip)</option>
+            <option value="proton-pgp">Proton Pass Encrypted OpenPGP (.pgp)</option>
+            <option value="bitwarden-json">Bitwarden Plaintext JSON (Unencrypted)</option>
+            <option value="bitwarden-org-json">Bitwarden Org Plaintext JSON (Unencrypted)</option>
+            <option value="proton-zip">Proton Pass Plaintext ZIP (Unencrypted)</option>
+            <option value="proton-json">Proton Pass Plaintext JSON (Unencrypted)</option>
+          </select>
+        </div>
+        <div id="export-pw-field" class="field">
+          <label for="export-password">Backup Encryption Passphrase (min 8 chars)</label>
+          <input id="export-password" type="password" minlength="8" maxlength="255" autocomplete="new-password" placeholder="Strong passphrase for this archive">
+        </div>
+        <p id="export-plaintext-warn" class="warn-box" hidden>
+          Plaintext exports contain unencrypted passwords, TOTP secrets, and passkey keys. Prefer encrypted formats whenever possible.
+        </p>
+        <p id="export-error" class="form-error" hidden></p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-dialog="transfer-dialog">Cancel</button>
+          <button type="submit" id="export-submit-btn" class="btn btn-primary">Download Export</button>
+        </div>
+      </form>
+
+      <form id="import-form" class="stack" hidden>
+        <div class="field">
+          <label for="import-file">Select Vault File (.lockfast, .csv, .json, .zip, .pgp)</label>
+          <input id="import-file" type="file" accept=".lockfast,.csv,.json,.zip,.pgp,.asc" required>
+        </div>
+        <div class="field">
+          <label for="import-format">Format Detection</label>
+          <select id="import-format">
+            <option value="auto">Auto-detect (Recommended)</option>
+            <option value="lockfast">Lockfast Backup (.lockfast)</option>
+            <option value="csv">CSV (Bitwarden, Firefox, KeePassXC, Generic)</option>
+            <option value="bitwarden-json">Bitwarden Plaintext JSON</option>
+            <option value="bitwarden-enc-json">Bitwarden Encrypted JSON</option>
+            <option value="proton-pgp-zip">Proton Pass Encrypted ZIP</option>
+            <option value="proton-pgp">Proton Pass OpenPGP (.pgp)</option>
+            <option value="proton-zip">Proton Pass Plaintext ZIP</option>
+            <option value="proton-json">Proton Pass Plaintext JSON</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="import-password">Archive Passphrase (if encrypted)</label>
+          <input id="import-password" type="password" maxlength="255" autocomplete="off" placeholder="Required for .lockfast, .pgp, or encrypted JSON/ZIP">
+        </div>
+        <p id="import-result" class="success-box" hidden></p>
+        <p id="import-error" class="form-error" hidden></p>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-dialog="transfer-dialog">Cancel</button>
+          <button type="submit" id="import-submit-btn" class="btn btn-primary">Import Entries</button>
+        </div>
+      </form>
+    </div>
+  </dialog>
+
+  <!-- Emergency Kit & Shamir Keyslots Dialog -->
+  <dialog id="emergency-dialog" class="modal modal-lg" closedby="any" aria-labelledby="emergency-dialog-title">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h1 id="emergency-dialog-title">Emergency Recovery Kit &amp; Shamir Keyslots</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="emergency-dialog">Close</button>
+      </div>
+      <p class="muted">
+        Create 1-of-1 Recovery Keys or M-of-N Shamir Secret Sharing splits over GF(2⁸). Any M shares reconstruct vault access offline without your master password.
+      </p>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">ID</th>
+              <th scope="col">Label</th>
+              <th scope="col">Scheme</th>
+              <th scope="col">Created</th>
+              <th scope="col">Action</th>
+            </tr>
+          </thead>
+          <tbody id="keyslots-tbody">
+            <tr><td colspan="5" class="muted">Loading…</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <form id="keyslot-create-form" class="subcard stack">
+        <h2>Mint New Recovery Kit</h2>
+        <div class="form-grid">
+          <div class="field">
+            <label for="ks-label">Kit Label</label>
+            <input id="ks-label" type="text" maxlength="63" placeholder="e.g. Safe + Family Escrow" required>
+          </div>
+          <div class="field">
+            <label for="ks-scheme">Scheme</label>
+            <select id="ks-scheme">
+              <option value="2-3">2-of-3 Shamir Shares (Recommended)</option>
+              <option value="3-5">3-of-5 Shamir Shares</option>
+              <option value="1-1">1-of-1 Emergency Recovery Key</option>
+              <option value="custom">Custom M-of-N</option>
+            </select>
+          </div>
+          <div id="ks-custom-row" class="form-grid span-2" hidden>
+            <div class="field">
+              <label for="ks-threshold">Threshold (M)</label>
+              <input id="ks-threshold" type="number" min="2" max="16" value="2">
+            </div>
+            <div class="field">
+              <label for="ks-shares">Total Shares (N)</label>
+              <input id="ks-shares" type="number" min="2" max="16" value="3">
+            </div>
+          </div>
+        </div>
+        <div class="inline-end">
+          <button type="submit" id="ks-create-btn" class="btn btn-primary">Generate Keyslot</button>
+        </div>
+      </form>
+
+      <div id="ks-generated-box" class="subcard stack" hidden>
+        <div class="card-header-row">
+          <h2 id="ks-generated-title">New Recovery Kit</h2>
+          <button type="button" id="ks-print-btn" class="btn btn-secondary btn-sm">Print / Save PDF</button>
+        </div>
+        <p class="warn-box">Save these recovery shares now — they cannot be viewed again after closing this panel.</p>
+        <div id="ks-secrets-list" class="stack"></div>
+      </div>
+
+      <details class="subcard">
+        <summary class="danger-summary">Rotate Vault DEK (Invalidate all existing keyslots)</summary>
+        <form id="rotate-dek-form" class="stack">
+          <p class="muted">Generates a fresh 256-bit DEK, re-encrypts every vault entry, and revokes every enrolled recovery keyslot.</p>
+          <div class="input-with-actions">
+            <label for="rotate-dek-pw" class="visually-hidden">Current Master Password</label>
+            <input id="rotate-dek-pw" type="password" autocomplete="current-password" placeholder="Enter current master password" required>
+            <button type="submit" id="rotate-dek-btn" class="btn btn-danger">Rotate DEK</button>
+          </div>
+        </form>
+      </details>
+    </div>
+  </dialog>
+
+  <!-- Recover Master Password (from Lock Screen) -->
+  <dialog id="recover-dialog" class="modal" closedby="any" aria-labelledby="recover-dialog-title">
+    <form id="recover-form" class="modal-body">
+      <div class="modal-header">
+        <h1 id="recover-dialog-title">Emergency Vault Recovery</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="recover-dialog">Close</button>
+      </div>
+      <p class="muted">
+        Paste your <code>LOCKFAST-R1-…</code> recovery key, or enter M Shamir shares (<code>LOCKFAST-S1-…</code>) one per line, then set a new master password.
+      </p>
+      <div class="field">
+        <label for="recover-shares-input">Recovery Key or Shamir Shares (one per line)</label>
+        <textarea id="recover-shares-input" rows="4" required placeholder="LOCKFAST-S1-...&#10;LOCKFAST-S1-..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+      </div>
+      <div class="field">
+        <label for="recover-new-pw">New Master Password (min 8 chars)</label>
+        <input id="recover-new-pw" type="password" minlength="8" maxlength="255" autocomplete="new-password" required>
+      </div>
+      <div class="field">
+        <label for="recover-confirm-pw">Confirm New Master Password</label>
+        <input id="recover-confirm-pw" type="password" minlength="8" maxlength="255" autocomplete="new-password" required>
+      </div>
+      <p id="recover-error" class="form-error" hidden></p>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-dialog="recover-dialog">Cancel</button>
+        <button type="submit" id="recover-submit-btn" class="btn btn-primary">Reset Master Password &amp; Unlock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Settings & Master Password Dialog -->
+  <dialog id="settings-dialog" class="modal" closedby="any" aria-labelledby="settings-dialog-title">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h1 id="settings-dialog-title">Vault Settings &amp; Security</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="settings-dialog">Close</button>
+      </div>
+
+      <section class="subcard stack" aria-labelledby="set-theme-h">
+        <h2 id="set-theme-h">Appearance &amp; Auto-Lock</h2>
+        <div class="setting-row">
+          <div>
+            <strong>Theme</strong>
+            <p class="muted">Follows your OS setting or pins Light / Dark mode.</p>
+          </div>
+          <div class="seg-tabs" role="radiogroup" aria-label="Color theme">
+            <button type="button" class="theme-opt" data-theme-val="system" aria-pressed="true">System</button>
+            <button type="button" class="theme-opt" data-theme-val="light" aria-pressed="false">Light</button>
+            <button type="button" class="theme-opt" data-theme-val="dark" aria-pressed="false">Dark</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <label for="auto-lock-toggle">
+            <strong>Auto-lock on tab close</strong>
+            <span class="muted">Wipes lockfast-agent DEK 10s after all tabs close.</span>
+          </label>
+          <input type="checkbox" id="auto-lock-toggle" checked>
+        </div>
+        <div class="setting-row">
+          <label for="idle-lock-select">
+            <strong>Browser idle auto-lock</strong>
+            <span class="muted">Automatically locks vault after inactivity.</span>
+          </label>
+          <select id="idle-lock-select">
+            <option value="60">1 minute</option>
+            <option value="300" selected>5 minutes</option>
+            <option value="900">15 minutes</option>
+            <option value="1800">30 minutes</option>
+            <option value="0">Disabled</option>
+          </select>
+        </div>
+      </section>
+
+      <form id="master-form" class="subcard stack">
+        <h2>Change Master Password</h2>
+        <div class="field">
+          <label for="cur-master-pw">Current Master Password</label>
+          <input id="cur-master-pw" type="password" autocomplete="current-password" required>
+        </div>
+        <div class="form-grid">
+          <div class="field">
+            <label for="new-master-pw">New Password (min 8 chars)</label>
+            <input id="new-master-pw" type="password" minlength="8" maxlength="255" autocomplete="new-password" required>
+          </div>
+          <div class="field">
+            <label for="confirm-master-pw">Confirm Password</label>
+            <input id="confirm-master-pw" type="password" minlength="8" maxlength="255" autocomplete="new-password" required>
+          </div>
+        </div>
+        <p id="master-form-error" class="form-error" hidden></p>
+        <div class="inline-end">
+          <button type="submit" id="master-save-btn" class="btn btn-primary">Update Master Password</button>
+        </div>
+      </form>
+
+      <section class="subcard" aria-labelledby="set-diag-h">
+        <h2 id="set-diag-h">C11 Engine Diagnostics</h2>
+        <dl id="engine-diag-grid" class="pk-grid"></dl>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- Keyboard Shortcuts Dialog -->
+  <dialog id="help-dialog" class="modal modal-sm" closedby="any" aria-labelledby="help-dialog-title">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h1 id="help-dialog-title">Keyboard Shortcuts</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="help-dialog">Close</button>
+      </div>
+      <ul class="shortcut-list">
+        <li><span>Quick Switcher &amp; Actions</span><span><kbd>Ctrl+K</kbd></span></li>
+        <li><span>Focus search</span><span><kbd>/</kbd></span></li>
+        <li><span>Next / previous item</span><span><kbd>j</kbd> / <kbd>k</kbd></span></li>
+        <li><span>First / last item</span><span><kbd>g</kbd> / <kbd>G</kbd></span></li>
+        <li><span>Copy password / username / TOTP</span><span><kbd>y</kbd> / <kbd>u</kbd> / <kbd>t</kbd></span></li>
+        <li><span>Reveal password / Large Type</span><span><kbd>r</kbd> / <kbd>v</kbd></span></li>
+        <li><span>New item / Edit / Delete</span><span><kbd>a</kbd> / <kbd>e</kbd> / <kbd>d</kbd></span></li>
+        <li><span>Password generator</span><span><kbd>p</kbd></span></li>
+        <li><span>Lock vault &amp; wipe DEK</span><span><kbd>L</kbd></span></li>
+        <li><span>Clear search / close modal</span><span><kbd>Esc</kbd></span></li>
+      </ul>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" data-close-dialog="help-dialog" autofocus>Got it</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Printable Emergency Kit Surface (shown only during @media print) -->
+  <section id="print-kit-area" class="print-kit-area" aria-hidden="true">
+    <div class="print-kit-header">
+      <h1>Lockfast Emergency Recovery Kit</h1>
+      <p id="print-kit-meta"></p>
+    </div>
+    <p class="print-kit-desc">
+      Store each share in a separate, secure physical location. These shares reconstruct your vault encryption key offline without your master password.
+    </p>
+    <ol id="print-kit-shares" class="print-kit-shares"></ol>
+  </section>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -96,6 +96,10 @@ AGENT_DEP    := $(AGENT_OBJ:.o=.d)
 DBG_AGENT_OBJ := build/debug/agent/agent_main.o
 DBG_AGENT_DEP := $(DBG_AGENT_OBJ:.o=.d)
 
+WEB_BRIDGE_SRC := web/lockfast_web_bridge.c
+WEB_BRIDGE_OBJ := build/web/lockfast_web_bridge.o
+WEB_BRIDGE_DEP := $(WEB_BRIDGE_OBJ:.o=.d)
+
 LIB_TARGET        := build/liblockfast.a
 DBG_LIB_TARGET    := build/debug/liblockfast.a
 TARGET            := lockfast
@@ -104,6 +108,7 @@ TUI_TARGET        := lockfast-tui
 DBG_TUI_TARGET    := lockfast-tui-debug
 AGENT_TARGET      := lockfast-agent
 DBG_AGENT_TARGET  := lockfast-agent-debug
+WEB_BRIDGE_TARGET := web/lockfast-web-bridge
 TEST_TARGET           := build/test/test_vault
 TEST_TUI_TARGET       := build/test/test_tui
 TEST_AGENT_TARGET     := build/test/test_agent
@@ -125,7 +130,7 @@ FUZZ_LIB_DEPS   := $(FUZZ_LIB_OBJS:.o=.d)
 FUZZ_TARGET_SRCS := fuzz/fuzz_totp.c fuzz/fuzz_tui.c fuzz/fuzz_bw_json.c fuzz/fuzz_csv.c fuzz/fuzz_lockfast_backup.c fuzz/fuzz_bw_enc.c fuzz/fuzz_proton.c fuzz/fuzz_pgp.c fuzz/fuzz_sss.c
 FUZZ_TARGETS    := $(patsubst fuzz/%.c,build/fuzz/%,$(FUZZ_TARGET_SRCS))
 
-.PHONY: all lib debug test test-tui test-agent test-bw-crypto test-proton-crypto test-pgp-sym test-sss tui tui-debug agent agent-debug fuzz fuzz-smoke install install-tui install-agent uninstall clean
+.PHONY: all lib debug test test-tui test-agent test-bw-crypto test-proton-crypto test-pgp-sym test-sss tui tui-debug agent agent-debug web fuzz fuzz-smoke install install-tui install-agent uninstall clean
 
 all: $(TARGET)
 
@@ -283,6 +288,15 @@ build/debug/agent/agent_main.o: $(AGENT_SRC)
 	@mkdir -p $(dir $@)
 	$(CC) $(DBG_CFLAGS) -c $< -o $@
 
+web: $(WEB_BRIDGE_TARGET)
+
+$(WEB_BRIDGE_TARGET): $(WEB_BRIDGE_OBJ) $(LIB_TARGET)
+	$(CC) -o $@ $(WEB_BRIDGE_OBJ) $(LIB_TARGET) $(REL_LDFLAGS)
+
+build/web/lockfast_web_bridge.o: $(WEB_BRIDGE_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(REL_CFLAGS) -c $< -o $@
+
 fuzz: $(FUZZ_TARGETS)
 
 fuzz-smoke: $(FUZZ_TARGETS)
@@ -329,7 +343,7 @@ uninstall:
 	rm -f "$(BINDIR)/$(TARGET)" "$(BINDIR)/$(TUI_TARGET)" "$(BINDIR)/$(AGENT_TARGET)"
 
 clean:
-	rm -f $(MAIN_OBJ) $(MAIN_DEP) $(TARGET) $(DBG_TARGET) $(TUI_TARGET) $(DBG_TUI_TARGET) $(AGENT_TARGET) $(DBG_AGENT_TARGET)
+	rm -f $(MAIN_OBJ) $(MAIN_DEP) $(TARGET) $(DBG_TARGET) $(TUI_TARGET) $(DBG_TUI_TARGET) $(AGENT_TARGET) $(DBG_AGENT_TARGET) $(WEB_BRIDGE_TARGET)
 	rm -rf build
 
--include $(MAIN_DEP) $(LIB_DEPS) $(DBG_MAIN_DEP) $(DBG_LIB_DEPS) $(TEST_DEP) $(TEST_TUI_DEP) $(TEST_AGENT_DEP) $(TEST_BW_CRYPTO_DEP) $(TEST_PROTON_CRYPTO_DEP) $(TEST_PGP_SYM_DEP) $(TEST_SSS_DEP) $(TUI_DEPS) $(DBG_TUI_DEPS) $(AGENT_DEP) $(DBG_AGENT_DEP) $(FUZZ_LIB_DEPS)
+-include $(MAIN_DEP) $(LIB_DEPS) $(DBG_MAIN_DEP) $(DBG_LIB_DEPS) $(TEST_DEP) $(TEST_TUI_DEP) $(TEST_AGENT_DEP) $(TEST_BW_CRYPTO_DEP) $(TEST_PROTON_CRYPTO_DEP) $(TEST_PGP_SYM_DEP) $(TEST_SSS_DEP) $(TUI_DEPS) $(DBG_TUI_DEPS) $(AGENT_DEP) $(DBG_AGENT_DEP) $(WEB_BRIDGE_DEP) $(FUZZ_LIB_DEPS)

@@ -66,6 +66,7 @@ You can also import [packaging/rpm/lockfast.spec](packaging/rpm/lockfast.spec) d
 - **CLI frontend (`src/main.c`):** Handles argument/subcommand parsing, process/terminal/signal hardening, interactive prompts, and sanitized terminal rendering.
 - **Terminal UI (`tui/`):** Optional zero-dependency raw ANSI/VT100 frontend (`lockfast-tui`).
 - **Key-caching agent (`agent/agent_main.c`):** Optional Unix-domain-socket DEK cache daemon (`lockfast-agent`).
+- **Web UI (`web/`):** Optional Bun + C11 persistent bridge (`web/lockfast_web_bridge.c` + `web/server.ts` + `web/public/`) 3-column browser vault with Watchtower security audit, live TOTP dashboard, CSPRNG generator, Shamir kits, and import/export.
 
 ## Overview & Security Design (v3 Vault + v1.1 Features)
 
@@ -142,11 +143,12 @@ Build and run the unit test suites (`test_vault`, `test_tui`, `test_agent`, `tes
 make test
 ```
 
-Build the optional zero-dependency TUI (`lockfast-tui`, `lockfast-tui-debug`) and key-caching agent (`lockfast-agent`, `lockfast-agent-debug`) binaries:
+Build the optional zero-dependency TUI (`lockfast-tui`, `lockfast-tui-debug`), key-caching agent (`lockfast-agent`, `lockfast-agent-debug`), and Web C11 bridge (`web/lockfast-web-bridge`):
 
 ```sh
 make tui
 make agent
+make web
 make tui-debug
 make agent-debug
 ```
@@ -342,6 +344,20 @@ lockfast agent stop                             # Wipe memory, remove socket, an
 - **No-Access Guarded Memory:** Each cached `DEK` lives in its own `sodium_malloc()` allocation locked with `sodium_mprotect_noaccess()` when idle and flipped to `sodium_mprotect_readonly()` only for the duration of an authorized `GET_DEK` transfer.
 - **Kernel Peer Authentication (`SO_PEERCRED`):** The socket lives inside `$XDG_RUNTIME_DIR/lockfast/` (`0700` dir, `0600` socket, exclusive `flock()` lock; never falls back to `/tmp`), and every connection verifies peer `uid == geteuid()`.
 - **Domain-Bound Cache Keys & Automatic Eviction:** Vaults are keyed by `BLAKE2b(realpath(vault_path) || meta.salt)`. Slots hold at most 4 vaults with LRU eviction, per-vault idle timeout (default `900s`), hard max TTL (default `3600s`), automatic eviction on `L` lock in `lockfast-tui`, and seamless invalidation/re-caching upon master password rotation.
+
+## Web UI (`web/`)
+
+`web/` pairs a persistent C11 `--serve` bridge (`web/lockfast-web-bridge`, compiled against `build/liblockfast.a`) with a loopback-only Bun backend (`web/server.ts`) and strict-CSP static frontend (`web/public/`):
+
+```sh
+make web
+export LOCKFAST_WEB_TOKEN="$(openssl rand -hex 32)"
+bun web/server.ts --port 8094 --proxy-port 8093
+# Open: http://127.0.0.1:8094/#token=$LOCKFAST_WEB_TOKEN
+```
+
+- **Sub-Millisecond Persistent Bridge:** `web/lockfast-web-bridge --serve` keeps SQLite WAL + persistent statement handles warm across calls while verifying `agent_get_dek()` on each request so external `lockfast agent lock` or TTL expiration immediately locks the UI.
+- **Security Invariants:** Loopback `127.0.0.1` binding, `HttpOnly; SameSite=Strict` session cookie (with URL `#token=` scrubbed immediately via `history.replaceState`), `Host`/`Origin`/`Sec-Fetch-Site` + `X-Requested-With` CSRF enforcement, `default-src 'none'; script-src 'self'; style-src 'self'` CSP, zero `innerHTML` rendering, Watchtower reuse hashing via ephemeral-keyed BLAKE2b inside `sodium_malloc()`, Wayland/X11 `30s` clipboard auto-clear, and WebSocket tab-close auto-lock.
 
 ## License
 

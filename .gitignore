@@ -25,6 +25,7 @@ lockfast-tui
 lockfast-tui-debug
 lockfast-agent
 lockfast-agent-debug
+web/lockfast-web-bridge
 
 # libFuzzer crash/artifact files if run manually outside build/fuzz/
 crash-*
