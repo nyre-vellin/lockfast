@@ -77,7 +77,7 @@ bool agent_verify_peer_uid(int fd) {
     if (len != (socklen_t)sizeof(cred)) {
         return false;
     }
-    return cred.uid == geteuid();
+    return (cred.uid == geteuid() && cred.pid > 0);
 #else
     (void)fd;
     return false;
@@ -418,13 +418,13 @@ static bool agent_rpc_locked(const char *sock_path,
 
 bool agent_ping(const char *sock_path, AgentStatusInfo *out_info) {
     uint8_t status = 0U;
-    uint8_t resp[16];
+    uint8_t resp[20];
     uint32_t resp_len = 0U;
     if (!agent_rpc_locked(sock_path, (uint8_t)AGENT_OP_PING, NULL, 0U,
                           &status, resp, sizeof(resp), &resp_len)) {
         return false;
     }
-    if (status != (uint8_t)AGENT_STATUS_OK || resp_len != 16U) {
+    if (status != (uint8_t)AGENT_STATUS_OK || (resp_len != 16U && resp_len != 20U)) {
         crypto_wipe(resp, sizeof(resp));
         return false;
     }
@@ -433,6 +433,7 @@ bool agent_ping(const char *sock_path, AgentStatusInfo *out_info) {
         out_info->idle_timeout_sec = agent_le_to_u32(resp + 4U);
         out_info->max_ttl_sec = agent_le_to_u32(resp + 8U);
         out_info->daemon_pid = agent_le_to_u32(resp + 12U);
+        out_info->max_slots = (resp_len == 20U) ? agent_le_to_u32(resp + 16U) : AGENT_DEFAULT_SLOTS;
     }
     crypto_wipe(resp, sizeof(resp));
     return true;
@@ -478,6 +479,48 @@ bool agent_get_dek(const char *sock_path,
     crypto_wipe(resp, AGENT_MAX_PAYLOAD_LEN);
     lockfast_secret_free(resp);
     return hit;
+}
+
+bool agent_peek_vault_ex(const char *sock_path,
+                         const uint8_t vault_id[AGENT_VAULT_ID_LEN],
+                         uint32_t *out_remaining_sec,
+                         bool *out_unsupported) {
+    if (out_unsupported) {
+        *out_unsupported = false;
+    }
+    if (!vault_id) {
+        return false;
+    }
+    if (out_remaining_sec) {
+        *out_remaining_sec = 0U;
+    }
+
+    uint8_t resp[4];
+    uint8_t status = 0U;
+    uint32_t resp_len = 0U;
+    bool ok = agent_rpc_locked(sock_path,
+                               (uint8_t)AGENT_OP_PEEK_VAULT,
+                               vault_id,
+                               (uint32_t)AGENT_VAULT_ID_LEN,
+                               &status,
+                               resp,
+                               sizeof(resp),
+                               &resp_len);
+    if (ok && status == (uint8_t)AGENT_STATUS_BAD_REQ && resp_len == 0U && out_unsupported) {
+        *out_unsupported = true;
+    }
+    bool hit = (ok && status == (uint8_t)AGENT_STATUS_OK && resp_len == 4U);
+    if (hit && out_remaining_sec) {
+        *out_remaining_sec = agent_le_to_u32(resp);
+    }
+    crypto_wipe(resp, sizeof(resp));
+    return hit;
+}
+
+bool agent_peek_vault(const char *sock_path,
+                      const uint8_t vault_id[AGENT_VAULT_ID_LEN],
+                      uint32_t *out_remaining_sec) {
+    return agent_peek_vault_ex(sock_path, vault_id, out_remaining_sec, NULL);
 }
 
 bool agent_put_dek(const char *sock_path,

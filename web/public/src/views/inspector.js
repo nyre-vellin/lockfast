@@ -1,359 +1,366 @@
-import { el, svgEl, clear, mount } from '../dom.js';
-import { getSquircleAvatarData, safeHttpUrl, isInsecureHttp, inlineSvgIcon } from '../icons.js';
-import { classifyEntry, formatTotpCode } from '../format.js';
+import { clear, el, mount, positionAnchoredPopover } from '../dom.js';
+import { getCategoryMeta, inferEntryType } from '../categories.js';
+import {
+  classifyEntry,
+  computeTotpRemaining,
+  createSquircleAvatar,
+  createTotpSvgRing,
+  formatRelativeDate,
+  formatTotpCode,
+  renderColoredPassword,
+  totpUrgencyLevel,
+} from '../format.js';
+import { icon, inlineSvgIcon, isInsecureHttp, safeHttpUrl } from '../icons.js';
 
-const TOTP_RING_RADIUS = 9.5;
-const TOTP_RING_CIRC = 2 * Math.PI * TOTP_RING_RADIUS;
-
-function buildHeroStarIcon(isFavorite) {
-  return svgEl(
-    'svg',
+function buildCopyBtn({ id = null, title, label = 'Copy', onClick }) {
+  return el(
+    'button',
     {
-      className: 'ico ico-sm',
-      viewBox: '0 0 24 24',
-      fill: isFavorite ? 'currentColor' : 'none',
-      stroke: 'currentColor',
-      'stroke-width': '1.8',
-      'stroke-linecap': 'round',
-      'stroke-linejoin': 'round',
-      'aria-hidden': 'true',
+      type: 'button',
+      id,
+      className: 'btn-icon btn-xs',
+      title,
+      'aria-label': title,
+      onClick,
     },
-    svgEl('path', {
-      d: 'm12 3.2 2.7 5.5 6 .9-4.3 4.2 1 6-5.4-2.8-5.4 2.8 1-6-4.3-4.2 6-.9L12 3.2Z',
-    }),
+    icon('copy', 'ico ico-xs'),
+    label ? el('span', { className: 'btn-label-inline', textContent: label }) : null
   );
 }
 
-function buildInspectorSquircle(entry) {
-  const kind = classifyEntry(entry);
-  if (kind === 'passkey') {
-    return el(
-      'div',
-      {
-        id: 'insp-avatar',
-        className: 'item-avatar item-avatar-hero item-avatar-glyph',
-        dataset: { kind: 'passkey' },
-        ariaHidden: 'true',
-      },
-      inlineSvgIcon('passkey', 'ico'),
-    );
-  }
-  if (kind === 'note') {
-    return el(
-      'div',
-      {
-        id: 'insp-avatar',
-        className: 'item-avatar item-avatar-hero item-avatar-glyph',
-        dataset: { kind: 'note' },
-        ariaHidden: 'true',
-      },
-      inlineSvgIcon('note', 'ico'),
-    );
-  }
-  const av = getSquircleAvatarData(entry.title, entry.url);
+function buildFieldRow({
+  label,
+  valueEl,
+  subEl = null,
+  actions = [],
+  className = '',
+  clickableCopy = null,
+}) {
   return el(
     'div',
-    {
-      id: 'insp-avatar',
-      className: 'item-avatar item-avatar-hero',
-      dataset: { kind: 'login' },
-      ariaHidden: 'true',
-      style: {
-        '--av-c1': av.c1,
-        '--av-c2': av.c2,
-        '--av-pastel-bg': av.pastelBg,
-        '--av-pastel-fg': av.pastelFg,
-      },
-    },
-    av.initials,
+    { className: `field-card ${className}`.trim() },
+    el(
+      'div',
+      { className: 'field-card-head' },
+      el('span', { className: 'field-card-label', textContent: label }),
+      actions.length > 0 ? el('div', { className: 'field-card-actions' }, ...actions) : null
+    ),
+    clickableCopy
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'field-click-copy',
+            title: `Click to copy ${label.toLowerCase()}`,
+            onClick: (e) => clickableCopy(e.currentTarget),
+          },
+          el('div', { className: 'field-card-val' }, valueEl)
+        )
+      : el('div', { className: 'field-card-val' }, valueEl),
+    subEl ? el('div', { className: 'field-card-sub' }, subEl) : null
   );
 }
 
-function buildTotpRingSvg(rem) {
-  const frac = Math.max(0, Math.min(1, Number(rem || 0) / 30));
-  const offset = (TOTP_RING_CIRC * (1 - frac)).toFixed(2);
-  const arc = svgEl('circle', {
-    id: 'insp-totp-arc',
-    className: 'totp-svg-arc',
-    cx: '12',
-    cy: '12',
-    r: String(TOTP_RING_RADIUS),
-    fill: 'none',
-    'stroke-width': '2.4',
-    'stroke-linecap': 'round',
-    'stroke-dasharray': TOTP_RING_CIRC.toFixed(2),
-    'stroke-dashoffset': offset,
-  });
-  const svg = svgEl(
-    'svg',
-    {
-      id: 'insp-totp-svg',
-      className: 'totp-svg-ring',
-      viewBox: '0 0 24 24',
-      width: '22',
-      height: '22',
-      'aria-hidden': 'true',
-    },
-    svgEl('circle', {
-      className: 'totp-svg-track',
-      cx: '12',
-      cy: '12',
-      r: String(TOTP_RING_RADIUS),
-      fill: 'none',
-      'stroke-width': '2.4',
-    }),
-    arc,
-  );
-  return { svg, arc };
-}
-
-function buildCopyWrap(btn) {
-  return el(
-    'span',
-    { className: 'copy-wrap' },
-    btn,
-    el('span', { className: 'copy-tip', role: 'status' }),
-  );
-}
-
-export function totpUrgencyLevel(rem) {
-  if (rem < 5) return 'danger';
-  if (rem < 10) return 'warning';
-  return 'normal';
-}
-
-export function updateTotpCountdownUI(refs, rem) {
-  if (!refs) return;
-  const sec = Math.max(0, Math.min(30, Number(rem || 0)));
-  const urgency = totpUrgencyLevel(sec);
-  const frac = sec / 30;
-  const offset = (TOTP_RING_CIRC * (1 - frac)).toFixed(2);
-
-  if (refs.totpCode) {
-    refs.totpCode.dataset.urgency = urgency;
-    refs.totpCode.dataset.expiring = sec < 5 ? 'true' : 'false';
-  }
-  if (refs.totpTimer) {
-    refs.totpTimer.dataset.urgency = urgency;
-  }
-  if (refs.totpRem) {
-    refs.totpRem.textContent = `${sec}s`;
-  }
-  if (refs.totpArc) {
-    refs.totpArc.style.setProperty('stroke-dashoffset', offset);
-  }
-  if (refs.totpA11y) {
-    refs.totpA11y.value = sec;
-    refs.totpA11y.setAttribute('aria-valuetext', `${sec} seconds remaining`);
+export function updateTotpCountdownUI(refs, rem, period = null) {
+  if (!refs || !refs.totpCountdownEl) return;
+  const p = Math.max(15, Number(period || refs.totpPeriod || 30));
+  const val = Math.max(0, Math.min(p, Number(rem || 0)));
+  const urgency = totpUrgencyLevel(val, p);
+  refs.totpCountdownEl.textContent = `${val}s`;
+  refs.totpCountdownEl.className = `totp-sec-text urgency-${urgency}`;
+  if (refs.totpRingArc) {
+    const r = parseFloat(refs.totpRingArc.getAttribute('r') || '12');
+    const circ = 2 * Math.PI * r;
+    refs.totpRingArc.style.strokeDashoffset = (circ * (1 - val / p)).toFixed(2);
+    refs.totpRingArc.classList.remove('urgency-ok', 'urgency-warn', 'urgency-critical');
+    refs.totpRingArc.classList.add(`urgency-${urgency}`);
   }
 }
 
 export function updateInspectorFavoriteUI(refs, isFavorite) {
-  if (!refs?.favBtn) return;
+  if (!refs || !refs.favBtn) return;
   refs.favBtn.setAttribute('aria-pressed', isFavorite ? 'true' : 'false');
-  const label = isFavorite ? 'Remove from favorites' : 'Add to favorites';
-  refs.favBtn.setAttribute('aria-label', label);
-  refs.favBtn.title = label;
-  refs.favBtn.replaceChildren(buildHeroStarIcon(isFavorite));
+  refs.favBtn.classList.toggle('is-favorited', Boolean(isFavorite));
+  refs.favBtn.title = isFavorite ? 'Remove from Favorites' : 'Add to Favorites';
+  const ic = refs.favBtn.querySelector('.ico');
+  if (ic) {
+    ic.replaceWith(inlineSvgIcon(isFavorite ? 'star-filled' : 'star', 'ico ico-sm'));
+  }
 }
 
 export function renderEmptyInspector(container) {
-  if (!container) return;
   clear(container);
   mount(
     container,
-    el('div', { className: 'empty-emblem', ariaHidden: 'true' }, inlineSvgIcon('vault', 'ico ico-xl')),
-    el('h2', null, 'Select an item to inspect'),
     el(
-      'p',
-      { className: 'muted' },
-      'Select an item or press ',
-      el('kbd', null, 'Ctrl+K'),
-      ' to jump anywhere, ',
-      el('kbd', null, 'j'),
-      '/',
-      el('kbd', null, 'k'),
-      ' to navigate, or ',
-      el('kbd', null, 'a'),
-      ' to create.',
-    ),
+      'div',
+      { className: 'empty-state-inner' },
+      el('div', { className: 'empty-glyph' }, icon('vault', 'ico')),
+      el('h2', { textContent: 'Select an item to inspect' }),
+      el('p', {
+        className: 'muted',
+        textContent:
+          'Browse logins, notes, cards, passkeys, and 2FA codes using arrow keys or Ctrl+K Quick Access.',
+      }),
+      el(
+        'div',
+        { className: 'empty-hints' },
+        el('span', null, el('kbd', null, 'Ctrl K'), ' Quick Access'),
+        el('span', null, el('kbd', null, 'a'), ' New Item'),
+        el('span', null, el('kbd', null, '?'), ' Shortcuts')
+      )
+    )
   );
-}
-
-function buildPasskeyFields(pk) {
-  return [
-    ['Relying Party (rpId)', pk.rpName ? `${pk.rpName} · ${pk.rpId || '—'}` : (pk.rpId || '—')],
-    ['User Name', pk.userName || pk.userDisplayName || pk.userHandle || '—'],
-    ['Key Algorithm', pk.keyAlgorithm || pk.keyType || '—'],
-    ['Key Curve', pk.keyCurve || '—'],
-    ['Discoverable', pk.discoverable || '—'],
-    ['Credential ID', pk.credentialId || '—'],
-    ['Created', pk.creationDate || '—'],
-  ];
 }
 
 export function renderInspectorView({
   container,
   entry,
-  isFavorite,
-  modifiedAt,
+  auditInfo = null,
+  activeTab = 'details',
   handlers,
 }) {
-  if (!container || !entry) return null;
-
-  const entryKind = classifyEntry(entry);
-  const kindLabel = entryKind === 'passkey'
-    ? 'Passkey'
-    : entryKind === 'note'
-      ? 'Secure Note'
-      : entry.hasPasskey
-        ? 'Login · Passkey'
-        : 'Login';
-
-  const backBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'insp-back-btn',
-      className: 'btn btn-ghost btn-sm detail-back-btn',
-      onClick: handlers.onBackMobile,
-    },
-    inlineSvgIcon('chevron-left', 'ico ico-sm'),
-    el('span', null, 'Items'),
-  );
-
-  const editBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'edit-entry-btn',
-      className: 'btn btn-secondary btn-sm',
-      onClick: handlers.onEdit,
-    },
-    inlineSvgIcon('edit', 'ico ico-xs'),
-    el('span', null, 'Edit'),
-    el('kbd', null, 'e'),
-  );
+  const isFavorite = Boolean(entry.favorite);
+  const isArchived = Boolean(entry.archived);
+  const isTrashed = Number(entry.trashedAt || 0) > 0;
+  const itemType = inferEntryType(entry);
+  const catMeta = getCategoryMeta(itemType);
+  const cls = classifyEntry(entry, auditInfo);
+  const parsedUrl = safeHttpUrl(entry.url);
+  const insecure = isInsecureHttp(parsedUrl);
 
   const favBtn = el(
     'button',
     {
       type: 'button',
-      id: 'toggle-favorite-btn',
-      className: 'btn-icon btn-star-toggle',
-      ariaPressed: isFavorite ? 'true' : 'false',
-      ariaLabel: isFavorite ? 'Remove from favorites' : 'Add to favorites',
-      title: isFavorite ? 'Remove from favorites' : 'Add to favorites',
+      id: 'insp-fav-btn',
+      className: `btn-icon insp-fav-btn${isFavorite ? ' is-favorited' : ''}`,
+      'aria-label': 'Toggle favorite',
+      'aria-pressed': isFavorite ? 'true' : 'false',
+      title: isFavorite ? 'Remove from Favorites' : 'Add to Favorites',
       onClick: handlers.onToggleFavorite,
     },
-    buildHeroStarIcon(isFavorite),
+    inlineSvgIcon(isFavorite ? 'star-filled' : 'star', 'ico ico-sm')
   );
+
+  const moreMenu = el('div', {
+    id: 'insp-more-menu',
+    className: 'more-menu popover-menu',
+    popover: 'auto',
+    role: 'menu',
+  });
 
   const moreBtn = el(
     'button',
     {
       type: 'button',
       id: 'insp-more-btn',
-      className: 'btn-icon btn-more-toggle',
+      className: 'btn-icon',
       popovertarget: 'insp-more-menu',
-      ariaLabel: 'More item actions',
-      ariaExpanded: 'false',
-      title: 'More actions',
+      'aria-label': 'More item actions',
+      'aria-haspopup': 'menu',
+      onClick: (e) => {
+        positionAnchoredPopover(e.currentTarget, moreMenu, { align: 'end', useCssAnchor: true });
+      },
     },
-    inlineSvgIcon('more', 'ico ico-sm'),
+    inlineSvgIcon('dots', 'ico ico-sm')
   );
 
   const closeMenuAndRun = (fn) => () => {
-    if (typeof moreMenu.hidePopover === 'function') moreMenu.hidePopover();
-    fn();
+    try {
+      moreMenu.hidePopover();
+    } catch {}
+    fn?.();
   };
 
-  const moreMenu = el(
-    'div',
-    {
-      id: 'insp-more-menu',
-      className: 'insp-more-menu',
-      popover: 'auto',
-      onToggle: (e) => {
-        moreBtn.setAttribute('aria-expanded', e.newState === 'open' ? 'true' : 'false');
-      },
-    },
+  moreMenu.append(
     el(
       'button',
       {
         type: 'button',
-        id: 'duplicate-entry-btn',
-        className: 'more-menu-option',
+        className: 'menu-item',
+        role: 'menuitem',
         onClick: closeMenuAndRun(handlers.onDuplicate),
       },
-      inlineSvgIcon('plus', 'ico ico-xs'),
-      el('span', null, 'Duplicate Item'),
+      inlineSvgIcon('duplicate', 'ico ico-sm'),
+      el('span', { textContent: 'Duplicate Item' })
     ),
-    el(
-      'button',
-      {
-        type: 'button',
-        className: 'more-menu-option',
-        disabled: !entry.username,
-        onClick: closeMenuAndRun(() => handlers.onCopyField('username', null)),
-      },
-      inlineSvgIcon('copy', 'ico ico-xs'),
-      el('span', null, 'Copy Username'),
-    ),
-    el(
-      'button',
-      {
-        type: 'button',
-        className: 'more-menu-option',
-        disabled: !entry.hasPassword,
-        onClick: closeMenuAndRun(() => handlers.onCopyField('password', null)),
-      },
-      inlineSvgIcon('copy', 'ico ico-xs'),
-      el('span', null, 'Copy Password'),
-    ),
-    el(
-      'button',
-      {
-        type: 'button',
-        className: 'more-menu-option',
-        disabled: !entry.hasPassword,
-        onClick: closeMenuAndRun(handlers.onLargeType),
-      },
-      inlineSvgIcon('expand', 'ico ico-xs'),
-      el('span', null, 'Show Large Type'),
-    ),
-    el('hr', { className: 'menu-divider' }),
-    el(
-      'button',
-      {
-        type: 'button',
-        id: 'delete-entry-btn',
-        className: 'more-menu-option is-danger',
-        onClick: closeMenuAndRun(handlers.onDelete),
-      },
-      inlineSvgIcon('trash', 'ico ico-xs'),
-      el('span', null, 'Delete Item'),
-    ),
+    entry.username
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'menu-item',
+            role: 'menuitem',
+            onClick: closeMenuAndRun(() => handlers.onCopyField('username', null)),
+          },
+          icon('copy', 'ico ico-sm'),
+          el('span', { textContent: 'Copy Username' })
+        )
+      : null,
+    entry.hasPassword
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'menu-item',
+            role: 'menuitem',
+            onClick: closeMenuAndRun(() => handlers.onCopyField('password', null)),
+          },
+          icon('key', 'ico ico-sm'),
+          el('span', { textContent: 'Copy Password' })
+        )
+      : null,
+    entry.hasPassword
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'menu-item',
+            role: 'menuitem',
+            onClick: closeMenuAndRun(handlers.onLargeType),
+          },
+          icon('expand', 'ico ico-sm'),
+          el('span', { textContent: 'Show Large Type' })
+        )
+      : null,
+    entry.hasTotp
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'menu-item',
+            role: 'menuitem',
+            onClick: closeMenuAndRun(handlers.onOpenQr),
+          },
+          inlineSvgIcon('qr', 'ico ico-sm'),
+          el('span', { textContent: 'Show 2FA QR Code' })
+        )
+      : null,
+    el('hr', { className: 'menu-sep' }),
+    !isTrashed
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'menu-item',
+            role: 'menuitem',
+            onClick: closeMenuAndRun(() => handlers.onToggleArchive?.(!isArchived)),
+          },
+          inlineSvgIcon('archive', 'ico ico-sm'),
+          el('span', { textContent: isArchived ? 'Move out of Archive' : 'Move to Archive' })
+        )
+      : null,
+    isTrashed
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'menu-item',
+            role: 'menuitem',
+            onClick: closeMenuAndRun(handlers.onRestore),
+          },
+          inlineSvgIcon('restore', 'ico ico-sm'),
+          el('span', { textContent: 'Restore Item' })
+        )
+      : el(
+          'button',
+          {
+            type: 'button',
+            className: 'menu-item text-danger',
+            role: 'menuitem',
+            onClick: closeMenuAndRun(handlers.onMoveToTrash),
+          },
+          icon('trash', 'ico ico-sm'),
+          el('span', { textContent: 'Move to Trash' })
+        ),
+    isTrashed
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'menu-item text-danger',
+            role: 'menuitem',
+            onClick: closeMenuAndRun(handlers.onDelete),
+          },
+          icon('trash', 'ico ico-sm'),
+          el('span', { textContent: 'Delete Permanently' })
+        )
+      : null
   );
 
-  const stickyBar = el(
-    'header',
-    { className: 'detail-sticky-bar' },
-    el('div', { className: 'detail-sticky-left' }, backBtn),
-    el('div', { className: 'detail-sticky-actions' }, editBtn, favBtn, moreBtn, moreMenu),
+  const trashBanner = isTrashed
+    ? el(
+        'div',
+        { className: 'insp-status-banner is-trash' },
+        el('div', null, el('strong', { textContent: 'In Trash' }), el('span', { className: 'muted', textContent: ` · ${formatRelativeDate(entry.trashedAt)}` })),
+        el(
+          'div',
+          { className: 'insp-banner-actions' },
+          el('button', { type: 'button', className: 'btn btn-secondary btn-xs', onClick: handlers.onRestore }, 'Restore'),
+          el('button', { type: 'button', className: 'btn btn-danger btn-xs', onClick: handlers.onDelete }, 'Delete')
+        )
+      )
+    : isArchived
+      ? el(
+          'div',
+          { className: 'insp-status-banner is-archive' },
+          el('span', { textContent: 'Archived item — excluded from active Watchtower score.' }),
+          el('button', { type: 'button', className: 'btn btn-secondary btn-xs', onClick: () => handlers.onToggleArchive?.(false) }, 'Unarchive')
+        )
+      : null;
+
+  const headerBar = el(
+    'div',
+    { className: 'inspector-toolbar' },
+    el(
+      'button',
+      {
+        type: 'button',
+        id: 'insp-back-btn',
+        className: 'btn btn-ghost btn-sm mobile-back-btn',
+        onClick: handlers.onBackMobile,
+      },
+      '← Back'
+    ),
+    el('div', { className: 'inspector-toolbar-spacer' }),
+    el(
+      'div',
+      { className: 'inspector-actions-row' },
+      !isTrashed
+        ? el(
+            'button',
+            {
+              type: 'button',
+              id: 'insp-edit-btn',
+              className: 'btn btn-secondary btn-sm',
+              onClick: handlers.onEdit,
+              title: 'Edit item (e)',
+            },
+            icon('edit', 'ico ico-sm'),
+            el('span', { textContent: 'Edit' })
+          )
+        : null,
+      favBtn,
+      moreBtn,
+      moreMenu
+    )
   );
 
-  const tagPills = [
-    el('span', { className: 'tag-pill tag-kind' }, kindLabel),
+  const metaPills = el(
+    'div',
+    { className: 'insp-meta-pills' },
+    el('span', { className: 'meta-pill meta-type' }, icon(catMeta.icon, 'ico ico-xs'), el('span', { textContent: catMeta.label })),
     entry.folder
       ? el(
           'button',
           {
             type: 'button',
-            className: 'tag-pill tag-pill-btn',
+            className: 'meta-pill meta-link',
             onClick: () => handlers.onFilterView(`folder:${entry.folder}`),
           },
-          entry.folder,
+          icon('folder', 'ico ico-xs'),
+          el('span', { textContent: entry.folder })
         )
       : null,
     entry.collection
@@ -361,450 +368,610 @@ export function renderInspectorView({
           'button',
           {
             type: 'button',
-            className: 'tag-pill tag-pill-btn',
+            className: 'meta-pill meta-link',
             onClick: () => handlers.onFilterView(`col:${entry.collection}`),
           },
-          entry.collection,
+          icon('tag', 'ico ico-xs'),
+          el('span', { textContent: entry.collection })
         )
       : null,
-  ];
+    ...(Array.isArray(entry.tags)
+      ? entry.tags.map((t) =>
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'meta-pill meta-tag meta-link',
+              onClick: () => handlers.onFilterView(`tag:${t}`),
+            },
+            icon('tag', 'ico ico-xs'),
+            el('span', { textContent: t })
+          )
+        )
+      : [])
+  );
 
   const hero = el(
     'header',
-    { className: 'inspector-hero' },
+    { className: 'insp-hero' },
+    createSquircleAvatar({ entry, auditInfo, sizeClass: 'lg' }),
     el(
       'div',
-      { className: 'hero-identity' },
-      buildInspectorSquircle(entry),
-      el(
-        'div',
-        { className: 'hero-titles' },
-        el(
-          'div',
-          { className: 'hero-title-row' },
-          el('h1', { id: 'insp-title' }, entry.title || `#${entry.id}`),
-          el('span', { id: 'insp-id', className: 'id-chip' }, `#${entry.id}`),
-        ),
-        el('div', { id: 'insp-tags', className: 'tags-row' }, ...tagPills),
-      ),
-    ),
+      { className: 'insp-hero-text' },
+      el('h1', { className: 'insp-title', textContent: entry.title || 'Untitled Item' }),
+      entry.username ? el('p', { className: 'insp-subtitle', textContent: entry.username }) : null,
+      metaPills
+    )
   );
 
-  // Card 1: Credentials
-  const copyUserBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'copy-user-btn',
-      className: 'btn btn-subtle btn-xs action-pill',
-      disabled: !entry.username,
-      onClick: () => handlers.onCopyField('username', copyUserBtn),
-    },
-    inlineSvgIcon('copy', 'ico ico-xs'),
-    el('span', null, 'Copy'),
-    el('kbd', null, 'u'),
-  );
-
-  const usernameRow = el(
-    'div',
-    { className: 'insp-field-row' },
-    el(
-      'div',
-      { className: 'field-row-meta' },
-      el('span', { className: 'field-label' }, 'Username'),
-      el(
-        'span',
-        {
-          id: 'insp-username',
-          className: 'field-value mono-text',
-          dataset: { empty: entry.username ? 'false' : 'true' },
-        },
-        entry.username || '—',
-      ),
-    ),
-    el('div', { className: 'field-row-actions' }, buildCopyWrap(copyUserBtn)),
-  );
-
-  let strengthBadge = null;
-  let strengthMeter = null;
-  if (entry.hasPassword && entry.strengthTier && entry.strengthTier !== 'empty') {
-    const label = entry.strengthTier.charAt(0).toUpperCase() + entry.strengthTier.slice(1);
-    strengthBadge = el(
-      'span',
-      {
-        id: 'insp-strength-badge',
-        className: 'strength-pill',
-        dataset: { tier: entry.strengthTier },
-      },
-      `${label} · ${entry.entropyBits} bits`,
-    );
-    const barColor =
-      entry.strengthTier === 'strong'
-        ? 'var(--ok)'
-        : entry.strengthTier === 'good'
-          ? 'var(--accent)'
-          : entry.strengthTier === 'fair'
-            ? 'var(--warning)'
-            : 'var(--danger)';
-    const barPct = Math.max(8, Math.min(100, Number(entry.strengthScore || 50)));
-    strengthMeter = el(
-      'div',
-      { className: 'strength-meter strength-meter-compact', ariaHidden: 'true' },
-      el('div', {
-        className: 'strength-bar',
-        style: { '--pw-pct': `${barPct}%`, '--pw-bar-color': barColor },
-      }),
-    );
-  }
-
-  const maskedPwText = entry.hasPassword
-    ? `${'•'.repeat(Math.min(18, Math.max(8, entry.passwordLen || 12)))} (${entry.passwordLen} chars)`
-    : '— (not set)';
-  const inspPassword = el(
-    'div',
-    {
-      id: 'insp-password',
-      className: 'pw-display mono-text',
-      dataset: { revealed: '0', empty: entry.hasPassword ? 'false' : 'true' },
-    },
-    maskedPwText,
-  );
-
-  const revealPwBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'reveal-pw-btn',
-      className: 'btn btn-subtle btn-xs action-pill',
-      ariaPressed: 'false',
-      disabled: !entry.hasPassword,
-      onClick: handlers.onToggleRevealPw,
-    },
-    inlineSvgIcon('eye', 'ico ico-xs'),
-    el('span', null, 'Reveal'),
-    el('kbd', null, 'r'),
-  );
-
-  const largeTypeBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'large-type-btn',
-      className: 'btn btn-subtle btn-xs action-pill',
-      title: 'Show in Large Type (v)',
-      disabled: !entry.hasPassword,
-      onClick: handlers.onLargeType,
-    },
-    inlineSvgIcon('expand', 'ico ico-xs'),
-    el('span', null, 'Large Type'),
-    el('kbd', null, 'v'),
-  );
-
-  const copyPwBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'copy-pw-btn',
-      className: 'btn btn-primary btn-xs action-pill',
-      disabled: !entry.hasPassword,
-      onClick: () => handlers.onCopyField('password', copyPwBtn),
-    },
-    inlineSvgIcon('copy', 'ico ico-xs'),
-    el('span', null, 'Copy'),
-    el('kbd', null, 'y'),
-  );
-
-  const passwordRow = el(
-    'div',
-    { className: 'insp-field-row', dataset: { field: 'password' } },
-    el(
-      'div',
-      { className: 'field-row-meta' },
-      el(
-        'div',
-        { className: 'field-label-bar' },
-        el('span', { className: 'field-label' }, 'Password'),
-        strengthBadge,
-      ),
-      inspPassword,
-      strengthMeter,
-    ),
-    el(
-      'div',
-      { className: 'field-row-actions' },
-      revealPwBtn,
-      largeTypeBtn,
-      buildCopyWrap(copyPwBtn),
-    ),
-  );
-
-  const initialRem = Number(entry.totpRemainingSec || 30);
-  const { svg: totpSvg, arc: totpArc } = buildTotpRingSvg(initialRem);
-  const totpA11y = el('progress', {
-    id: 'insp-totp-a11y',
-    className: 'visually-hidden',
-    max: '30',
-    value: String(initialRem),
-    ariaLabel: 'One-Time Password seconds remaining',
+  // Tabs (with arrow-key tablist support)
+  const detailsTabBtn = el('button', {
+    type: 'button',
+    id: 'tab-details-btn',
+    role: 'tab',
+    className: `seg-tab${activeTab === 'details' ? ' active' : ''}`,
+    'aria-selected': activeTab === 'details' ? 'true' : 'false',
+    'aria-controls': 'insp-panel-details',
+    tabindex: activeTab === 'details' ? '0' : '-1',
+    textContent: 'Details',
+    onClick: () => handlers.onTabChange('details'),
   });
-  const totpCode = el(
-    'code',
-    { id: 'insp-totp-code', className: 'totp-code mono-text' },
-    formatTotpCode(entry.totpCode),
-  );
-  const totpRem = el('span', { id: 'insp-totp-rem', className: 'totp-rem-sec' }, `${initialRem}s`);
-  const totpTimer = el(
+  const securityTabBtn = el('button', {
+    type: 'button',
+    id: 'tab-security-btn',
+    role: 'tab',
+    className: `seg-tab${activeTab === 'security' ? ' active' : ''}`,
+    'aria-selected': activeTab === 'security' ? 'true' : 'false',
+    'aria-controls': 'insp-panel-security',
+    tabindex: activeTab === 'security' ? '0' : '-1',
+    textContent: 'Security',
+    onClick: () => handlers.onTabChange('security'),
+  });
+
+  const tabsBar = el(
     'div',
-    { className: 'totp-timer-pill', dataset: { urgency: totpUrgencyLevel(initialRem) }, title: 'Seconds remaining' },
-    totpA11y,
-    totpSvg,
-    totpRem,
-  );
-  const totpSecret = el('code', { id: 'insp-totp-secret', className: 'secret-inline', hidden: true });
-  const revealTotpBtn = el(
-    'button',
     {
-      type: 'button',
-      id: 'reveal-totp-btn',
-      className: 'btn btn-subtle btn-xs action-pill',
-      ariaPressed: 'false',
-      onClick: handlers.onToggleTotpSecret,
-    },
-    el('span', null, 'Secret'),
-  );
-  const copyTotpBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'copy-totp-btn',
-      className: 'btn btn-secondary btn-xs action-pill',
-      onClick: () => handlers.onCopyField('totp', copyTotpBtn),
-    },
-    inlineSvgIcon('copy', 'ico ico-xs'),
-    el('span', null, 'Copy'),
-    el('kbd', null, 't'),
-  );
-
-  const totpRow = el(
-    'div',
-    { id: 'insp-totp-row', className: 'insp-field-row', hidden: !entry.hasTotp },
-    el(
-      'div',
-      { className: 'field-row-meta' },
-      el('span', { className: 'field-label' }, 'One-Time Password'),
-      el('div', { className: 'totp-inline' }, totpCode, totpTimer),
-      totpSecret,
-    ),
-    el('div', { className: 'field-row-actions' }, revealTotpBtn, buildCopyWrap(copyTotpBtn)),
-  );
-
-  const credsCard = el(
-    'section',
-    { className: 'detail-card detail-card-grouped', ariaLabelledby: 'card-creds-heading' },
-    el('h2', { id: 'card-creds-heading', className: 'card-section-title' }, 'Credentials'),
-    usernameRow,
-    passwordRow,
-    totpRow,
-  );
-
-  // Card 2: Websites & Passkeys
-  const parsedUrl = safeHttpUrl(entry.url);
-  let urlBadge = null;
-  let urlSlotChild = null;
-  let openUrlBtn = null;
-  if (parsedUrl) {
-    const isHttp = isInsecureHttp(parsedUrl);
-    urlBadge = el(
-      'span',
-      { id: 'insp-url-security', className: 'url-sec-badge', dataset: { sec: isHttp ? 'http' : 'https' } },
-      isHttp ? 'HTTP (Unencrypted)' : 'HTTPS',
-    );
-    urlSlotChild = el(
-      'a',
-      { href: parsedUrl.toString(), target: '_blank', rel: 'noopener noreferrer' },
-      entry.url,
-    );
-    openUrlBtn = el(
-      'a',
-      {
-        id: 'open-url-btn',
-        className: 'btn btn-subtle btn-xs action-pill',
-        href: parsedUrl.toString(),
-        target: '_blank',
-        rel: 'noopener noreferrer',
+      className: 'insp-tabs',
+      role: 'tablist',
+      'aria-label': 'Item sections',
+      onKeydown: (e) => {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          const next = activeTab === 'details' ? 'security' : 'details';
+          handlers.onTabChange(next);
+          (next === 'details' ? detailsTabBtn : securityTabBtn).focus();
+        }
       },
-      inlineSvgIcon('external', 'ico ico-xs'),
-      el('span', null, 'Open'),
-    );
-  } else {
-    urlSlotChild = el(
-      'span',
-      { className: entry.url ? 'mono-text field-value' : 'field-value', dataset: { empty: entry.url ? 'false' : 'true' } },
-      entry.url || '—',
-    );
-  }
-
-  const copyUrlBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'copy-url-btn',
-      className: 'btn btn-subtle btn-xs action-pill',
-      hidden: !entry.url,
-      onClick: () => handlers.onCopyUrl(copyUrlBtn),
     },
-    inlineSvgIcon('copy', 'ico ico-xs'),
-    el('span', null, 'Copy'),
+    detailsTabBtn,
+    securityTabBtn
   );
 
-  const websiteRow = el(
-    'div',
-    { className: 'insp-field-row' },
-    el(
-      'div',
-      { className: 'field-row-meta' },
-      el('div', { className: 'field-label-bar' }, el('span', { className: 'field-label' }, 'Website'), urlBadge),
-      el('div', { id: 'insp-url-slot', className: 'url-slot' }, urlSlotChild),
-    ),
-    el('div', { className: 'field-row-actions' }, openUrlBtn, entry.url ? buildCopyWrap(copyUrlBtn) : null),
-  );
-
-  const hasPasskey = Boolean(entry.hasPasskey && entry.passkey);
-  const passkeySection = hasPasskey
-    ? el(
-        'div',
-        { id: 'insp-passkey-card', className: 'insp-passkey-section' },
-        el('div', { className: 'field-label-bar' }, el('span', { className: 'field-label' }, 'Passkey (FIDO2 / WebAuthn)')),
-        el(
-          'dl',
-          { id: 'insp-passkey-grid', className: 'pk-grid' },
-          ...buildPasskeyFields(entry.passkey).map(([lbl, val]) =>
-            el('div', { className: 'pk-item' }, el('dt', null, lbl), el('dd', null, val)),
-          ),
-        ),
-      )
-    : null;
-
-  const webPasskeysCard = el(
-    'section',
-    { className: 'detail-card detail-card-grouped', ariaLabelledby: 'card-web-heading' },
-    el('h2', { id: 'card-web-heading', className: 'card-section-title' }, hasPasskey ? 'Websites & Passkeys' : 'Website'),
-    websiteRow,
-    passkeySection,
-  );
-
-  // Card 3: Notes & Metadata
-  const inspNotes = el(
-    'p',
-    { id: 'insp-notes', className: 'notes-display', dataset: { revealed: '0' } },
-    '•••••••• (hidden)',
-  );
-  const revealNotesBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'reveal-notes-btn',
-      className: 'btn btn-subtle btn-xs action-pill',
-      ariaPressed: 'false',
-      onClick: handlers.onToggleNotes,
-    },
-    inlineSvgIcon('eye', 'ico ico-xs'),
-    el('span', null, 'Reveal'),
-  );
-  const copyNotesBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'copy-notes-btn',
-      className: 'btn btn-subtle btn-xs action-pill',
-      onClick: () => handlers.onCopyField('notes', copyNotesBtn),
-    },
-    inlineSvgIcon('copy', 'ico ico-xs'),
-    el('span', null, 'Copy'),
-  );
-
-  const notesRow = entry.hasNotes
-    ? el(
-        'div',
-        { id: 'insp-notes-card', className: 'insp-field-row', dataset: { field: 'notes' } },
-        el(
-          'div',
-          { className: 'field-row-meta' },
-          el('span', { className: 'field-label' }, 'Notes'),
-          inspNotes,
-        ),
-        el('div', { className: 'field-row-actions' }, revealNotesBtn, buildCopyWrap(copyNotesBtn)),
-      )
-    : null;
-
-  const orgRow = el(
-    'div',
-    { className: 'field-row-split insp-org-split' },
-    el(
-      'div',
-      { className: 'meta-cell' },
-      el('span', { className: 'field-label' }, 'Folder'),
-      el('span', { id: 'insp-folder', className: entry.folder ? 'meta-value' : 'meta-value muted' }, entry.folder || '—'),
-    ),
-    el(
-      'div',
-      { className: 'meta-cell' },
-      el('span', { className: 'field-label' }, 'Collection'),
-      el('span', { id: 'insp-collection', className: entry.collection ? 'meta-value' : 'meta-value muted' }, entry.collection || '—'),
-    ),
-  );
-
-  const notesMetaCard = el(
-    'section',
-    { className: 'detail-card detail-card-grouped', ariaLabelledby: 'card-meta-heading' },
-    el('h2', { id: 'card-meta-heading', className: 'card-section-title' }, entry.hasNotes ? 'Notes & Details' : 'Details'),
-    notesRow,
-    orgRow,
-  );
-
-  const createdStr = entry.createdAt ? `Added ${entry.createdAt} UTC` : `Entry #${entry.id}`;
-  const modStr = modifiedAt ? ` · Edited ${new Date(modifiedAt).toLocaleDateString()}` : '';
-  const metaFooter = el(
-    'footer',
-    { className: 'inspector-meta-footer' },
-    el('span', { id: 'insp-created' }, `${createdStr}${modStr}`),
-    el('span', null, 'XChaCha20-Poly1305 · Per-Entry UUID AAD'),
-  );
-
-  const body = el(
-    'div',
-    { className: 'detail-canvas-body' },
-    hero,
-    el('div', { className: 'detail-cards' }, credsCard, webPasskeysCard, notesMetaCard, metaFooter),
-  );
-
-  clear(container);
-  mount(container, stickyBar, body);
-
+  // -------- Details Panel Fields --------
   const refs = {
-    inspPassword,
-    revealPwBtn,
-    copyPwBtn,
-    copyUserBtn,
-    totpRow,
-    totpCode,
-    totpTimer,
-    totpRem,
-    totpArc,
-    totpA11y,
-    totpSecret,
-    revealTotpBtn,
-    copyTotpBtn,
-    inspNotes,
-    revealNotesBtn,
-    copyNotesBtn,
-    copyUrlBtn,
     favBtn,
+    passwordEl: null,
+    revealPwBtn: null,
+    pwRevealed: false,
+    notesEl: null,
+    revealNotesBtn: null,
+    notesRevealed: false,
+    totpCodeEl: null,
+    totpCountdownEl: null,
+    totpRingArc: null,
+    totpPeriod: Number(entry.totpPeriodSec || 30),
+    totpSecretEl: null,
+    revealTotpSecretBtn: null,
+    totpSecretRevealed: false,
+    detailsPanel: null,
+    securityPanel: null,
+    detailsTabBtn,
+    securityTabBtn,
   };
 
-  if (entry.hasTotp) {
-    updateTotpCountdownUI(refs, initialRem);
+  const detailBlocks = [];
+
+  if (entry.username) {
+    const copyUserBtn = buildCopyBtn({
+      id: 'insp-copy-user-btn',
+      title: 'Copy username',
+      label: 'Copy',
+      onClick: () => handlers.onCopyField('username', copyUserBtn),
+    });
+    detailBlocks.push(
+      buildFieldRow({
+        label: catMeta.primaryUserLabel || 'Username',
+        valueEl: el('span', { className: 'mono-text selectable', textContent: entry.username }),
+        actions: [copyUserBtn],
+        clickableCopy: (btn) => handlers.onCopyField('username', copyUserBtn || btn),
+      })
+    );
   }
 
+  if (entry.hasPassword) {
+    const dots = '•'.repeat(Math.min(Math.max(entry.passwordLen || 12, 8), 22));
+    const pwEl = el('div', { id: 'insp-pw-value', className: 'mono-text pw-display is-masked', textContent: dots });
+    const revealBtn = el(
+      'button',
+      {
+        type: 'button',
+        id: 'insp-reveal-pw-btn',
+        className: 'btn-icon btn-xs',
+        'aria-pressed': 'false',
+        title: 'Reveal or hide password',
+        onClick: handlers.onToggleRevealPw,
+      },
+      icon('eye', 'ico ico-xs'),
+      el('span', { className: 'btn-label-inline', textContent: 'Show' })
+    );
+    const largeBtn = el(
+      'button',
+      {
+        type: 'button',
+        id: 'insp-large-type-btn',
+        className: 'btn-icon btn-xs',
+        title: 'Large Type character view',
+        onClick: handlers.onLargeType,
+      },
+      icon('expand', 'ico ico-xs')
+    );
+    const copyPwBtn = buildCopyBtn({
+      id: 'insp-copy-pw-btn',
+      title: 'Copy password (Ctrl+C)',
+      label: 'Copy',
+      onClick: () => handlers.onCopyField('password', copyPwBtn),
+    });
+
+    refs.passwordEl = pwEl;
+    refs.revealPwBtn = revealBtn;
+
+    detailBlocks.push(
+      buildFieldRow({
+        label: catMeta.primarySecretLabel || 'Password',
+        valueEl: pwEl,
+        subEl: el(
+          'div',
+          { className: 'pw-meta-row' },
+          el('span', {
+            className: `badge badge-${entry.strengthScore >= 70 ? 'good' : entry.strengthScore >= 50 ? 'warn' : 'bad'}`,
+            textContent: `${entry.strengthTier || 'unknown'} · ${entry.entropyBits || 0} bits`,
+          }),
+          auditInfo?.reused ? el('span', { className: 'badge badge-bad', textContent: 'Reused Password' }) : null
+        ),
+        actions: [revealBtn, largeBtn, copyPwBtn],
+      })
+    );
+  }
+
+  if (entry.hasTotp) {
+    const period = Math.max(15, Number(entry.totpPeriodSec || 30));
+    const rem = computeTotpRemaining(period);
+    const urgency = totpUrgencyLevel(rem, period);
+    const ringSvg = createTotpSvgRing({ remaining: rem, period, size: 30, strokeWidth: 2.8, urgency });
+    const ringArc = ringSvg.querySelector('.totp-ring-progress');
+    const secText = el('span', {
+      id: 'insp-totp-sec',
+      className: `totp-sec-text urgency-${urgency}`,
+      textContent: `${rem}s`,
+    });
+    const codeSpan = el('span', {
+      id: 'insp-totp-code',
+      className: 'totp-code mono-text',
+      textContent: formatTotpCode(entry.totpCode),
+    });
+    const totpSecretEl = el('div', { className: 'totp-secret-inline mono-text muted', hidden: true });
+    const revealTotpSecretBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn-icon btn-xs',
+        'aria-pressed': 'false',
+        title: 'Reveal raw TOTP secret',
+        onClick: handlers.onToggleTotpSecret,
+      },
+      el('span', { className: 'btn-label-inline', textContent: 'Secret' })
+    );
+    const qrBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn-icon btn-xs',
+        title: 'Show authenticator QR code',
+        onClick: () => handlers.onOpenQr?.(),
+      },
+      inlineSvgIcon('qr', 'ico ico-xs')
+    );
+    const copyTotpBtn = buildCopyBtn({
+      id: 'insp-copy-totp-btn',
+      title: 'Copy 2FA code',
+      label: 'Copy',
+      onClick: () => handlers.onCopyField('totp', copyTotpBtn),
+    });
+
+    refs.totpCodeEl = codeSpan;
+    refs.totpCountdownEl = secText;
+    refs.totpRingArc = ringArc;
+    refs.totpSecretEl = totpSecretEl;
+    refs.revealTotpSecretBtn = revealTotpSecretBtn;
+
+    detailBlocks.push(
+      buildFieldRow({
+        label: `One-Time Password (${entry.totpDigits || 6}-digit · ${period}s)`,
+        valueEl: el(
+          'button',
+          {
+            type: 'button',
+            className: 'totp-display-row totp-click-copy',
+            title: 'Click to copy current 2FA code',
+            onClick: () => handlers.onCopyField('totp', copyTotpBtn),
+          },
+          codeSpan,
+          el('div', { className: 'totp-ring-inline' }, ringSvg, secText)
+        ),
+        subEl: totpSecretEl,
+        actions: [qrBtn, revealTotpSecretBtn, copyTotpBtn],
+      })
+    );
+  }
+
+  // Dynamic Custom Sections (all 23 categories + 11 canonical field types)
+  if (Array.isArray(entry.sections)) {
+    entry.sections.forEach((sec, si) => {
+      if (!sec?.fields?.length) return;
+      const fieldNodes = sec.fields.map((fld, fi) => {
+        const key = fld.id ? `sec:${fld.id}` : `sec:${si}:${fi}`;
+        const copyFldBtn = buildCopyBtn({
+          title: `Copy ${fld.label}`,
+          label: 'Copy',
+          onClick: () => handlers.onCopyField(key, copyFldBtn),
+        });
+
+        const isSecretField = Boolean(
+          fld.masked || fld.type === 'concealed' || fld.type === 'totp' || fld.type === 'sshKey'
+        );
+        if (isSecretField) {
+          const valSpan = el('span', {
+            className: 'mono-text is-masked pre-wrap-text',
+            textContent: '•'.repeat(Math.min(Math.max(fld.valueLen || 10, 8), 20)),
+          });
+          let shown = false;
+          const toggleBtn = el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn-icon btn-xs',
+              'aria-pressed': 'false',
+              onClick: async () => {
+                if (shown) {
+                  shown = false;
+                  valSpan.textContent = '•'.repeat(Math.min(Math.max(fld.valueLen || 10, 8), 20));
+                  valSpan.classList.add('is-masked');
+                  toggleBtn.setAttribute('aria-pressed', 'false');
+                  toggleBtn.querySelector('.btn-label-inline').textContent = 'Show';
+                  return;
+                }
+                const secret = await handlers.onRevealRawField?.(key);
+                if (secret != null) {
+                  shown = true;
+                  valSpan.textContent = secret || '(empty)';
+                  valSpan.classList.remove('is-masked');
+                  toggleBtn.setAttribute('aria-pressed', 'true');
+                  toggleBtn.querySelector('.btn-label-inline').textContent = 'Hide';
+                }
+              },
+            },
+            icon('eye', 'ico ico-xs'),
+            el('span', { className: 'btn-label-inline', textContent: 'Show' })
+          );
+          return buildFieldRow({
+            label: fld.label || 'Secret Field',
+            valueEl: valSpan,
+            actions: [toggleBtn, copyFldBtn],
+          });
+        }
+
+        const fieldUrl = fld.type === 'url' ? safeHttpUrl(fld.value) : null;
+        return buildFieldRow({
+          label: fld.label || 'Field',
+          valueEl: fieldUrl
+            ? el('a', {
+                href: fieldUrl.href,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                className: 'field-url-link',
+                textContent: fld.value,
+              })
+            : el('span', {
+                className: `mono-text selectable${fld.type === 'address' || String(fld.value || '').includes('\n') ? ' pre-wrap-text' : ''}`,
+                textContent: fld.value,
+              }),
+          actions: [copyFldBtn],
+          clickableCopy: fieldUrl ? null : (b) => handlers.onCopyField(key, copyFldBtn || b),
+        });
+      });
+
+      detailBlocks.push(
+        el(
+          'div',
+          { className: 'insp-custom-section stack' },
+          el('h3', { className: 'section-subhead', textContent: sec.title || 'Details' }),
+          ...fieldNodes
+        )
+      );
+    });
+  }
+
+  // Primary & Extra Websites
+  const allUrls = [];
+  if (entry.url) allUrls.push(entry.url);
+  if (Array.isArray(entry.extraUrls)) {
+    for (const u of entry.extraUrls) {
+      if (u && !allUrls.includes(u)) allUrls.push(u);
+    }
+  }
+  allUrls.forEach((rawUrl, idx) => {
+    const pUrl = safeHttpUrl(rawUrl);
+    const copyUrlBtn = buildCopyBtn({
+      id: idx === 0 ? 'insp-copy-url-btn' : null,
+      title: 'Copy URL',
+      label: 'Copy',
+      onClick: () => handlers.onCopyRawText(rawUrl, copyUrlBtn, 'Website URL'),
+    });
+    detailBlocks.push(
+      buildFieldRow({
+        label: idx === 0 ? 'Website' : `Website ${idx + 1}`,
+        valueEl: pUrl
+          ? el(
+              'a',
+              {
+                href: pUrl.href,
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                className: 'field-url-link',
+              },
+              el('span', { textContent: rawUrl }),
+              icon('external', 'ico ico-xs')
+            )
+          : el('span', { className: 'mono-text', textContent: rawUrl }),
+        subEl:
+          idx === 0 && insecure
+            ? el('span', { className: 'badge badge-warn', textContent: 'Unencrypted HTTP link' })
+            : null,
+        actions: [copyUrlBtn],
+      })
+    );
+  });
+
+  if (entry.hasPasskey && entry.passkey) {
+    const pk = entry.passkey;
+    const pkDl = el('dl', { className: 'pk-grid' });
+    const pkFields = [
+      ['RP ID', pk.rpId || '—'],
+      ['RP Name', pk.rpName || '—'],
+      ['User Name', pk.userName || '—'],
+      ['Algorithm / Curve', `${pk.keyAlgorithm || 'ES256'} / ${pk.keyCurve || 'P-256'}`],
+      ['Sign Counter', pk.counter || '0'],
+      ['Discoverable', pk.discoverable || 'true'],
+      ['Credential ID', pk.credentialId || '—'],
+    ];
+    for (const [k, v] of pkFields) {
+      pkDl.append(el('dt', null, k), el('dd', { className: 'mono-text', textContent: v }));
+    }
+    detailBlocks.push(
+      buildFieldRow({
+        label: 'FIDO2 / WebAuthn Passkey',
+        className: 'passkey-card',
+        valueEl: pkDl,
+      })
+    );
+  }
+
+  if (entry.hasNotes || entry.hasLongNotes) {
+    const notesEl = el('div', {
+      id: 'insp-notes-val',
+      className: 'notes-display muted is-masked',
+      textContent: 'Protected notes hidden — click Show to decrypt.',
+    });
+    const revealNotesBtn = el(
+      'button',
+      {
+        type: 'button',
+        id: 'insp-reveal-notes-btn',
+        className: 'btn-icon btn-xs',
+        'aria-pressed': 'false',
+        onClick: handlers.onToggleNotes,
+      },
+      icon('eye', 'ico ico-xs'),
+      el('span', { className: 'btn-label-inline', textContent: 'Show' })
+    );
+    const copyNotesBtn = buildCopyBtn({
+      id: 'insp-copy-notes-btn',
+      title: 'Copy notes',
+      label: 'Copy',
+      onClick: () => handlers.onCopyField('notes', copyNotesBtn),
+    });
+
+    refs.notesEl = notesEl;
+    refs.revealNotesBtn = revealNotesBtn;
+
+    detailBlocks.push(
+      buildFieldRow({
+        label: 'Notes',
+        valueEl: notesEl,
+        actions: [revealNotesBtn, copyNotesBtn],
+      })
+    );
+  }
+
+  // Password History (<details> collapsible card)
+  if (Array.isArray(entry.pwHistory) && entry.pwHistory.length > 0) {
+    const histItems = entry.pwHistory.map((h, hi) => {
+      const hKey = `hist:${hi}`;
+      const valSpan = el('span', { className: 'mono-text is-masked', textContent: '••••••••••••' });
+      let shown = false;
+      const revBtn = el(
+        'button',
+        {
+          type: 'button',
+          className: 'btn btn-ghost btn-xs',
+          onClick: async () => {
+            if (shown) {
+              shown = false;
+              valSpan.textContent = '••••••••••••';
+              valSpan.classList.add('is-masked');
+              revBtn.textContent = 'Show';
+              return;
+            }
+            const secret = await handlers.onRevealRawField?.(hKey);
+            if (secret != null) {
+              shown = true;
+              renderColoredPassword(valSpan, secret);
+              valSpan.classList.remove('is-masked');
+              revBtn.textContent = 'Hide';
+            }
+          },
+        },
+        'Show'
+      );
+      const cpBtn = buildCopyBtn({
+        title: 'Copy historical password',
+        label: '',
+        onClick: () => handlers.onCopyField(hKey, cpBtn),
+      });
+      return el(
+        'div',
+        { className: 'pw-hist-row' },
+        el(
+          'div',
+          { className: 'pw-hist-left' },
+          valSpan,
+          el('span', { className: 'muted pw-hist-date', textContent: formatRelativeDate(h.changedAt) || 'Previous' })
+        ),
+        el('div', { className: 'pw-hist-actions' }, revBtn, cpBtn)
+      );
+    });
+
+    detailBlocks.push(
+      el(
+        'details',
+        { className: 'field-card pw-history-details' },
+        el('summary', { className: 'pw-history-summary' }, `Password History (${entry.pwHistory.length})`),
+        el('div', { className: 'pw-history-list' }, ...histItems)
+      )
+    );
+  }
+
+  detailBlocks.push(
+    el(
+      'div',
+      { className: 'insp-timestamps muted' },
+      entry.updatedAt
+        ? el('span', { textContent: `Modified ${formatRelativeDate(entry.updatedAt)}` })
+        : null,
+      entry.createdAt ? el('span', { textContent: `Created ${formatRelativeDate(entry.createdAt)}` }) : null,
+      el('span', { className: 'mono-text', textContent: entry.uuid ? `ID #${entry.id} · ${entry.uuid.slice(0, 8)}` : `ID #${entry.id}` })
+    )
+  );
+
+  const detailsPanel = el(
+    'div',
+    {
+      id: 'insp-panel-details',
+      className: 'insp-panel stack',
+      role: 'tabpanel',
+      'aria-labelledby': 'tab-details-btn',
+      hidden: activeTab !== 'details',
+    },
+    ...detailBlocks
+  );
+
+  // -------- Security Panel --------
+  const secItems = [];
+  if (entry.hasPassword) {
+    const score = entry.strengthScore || 0;
+    const isStrong = score >= 70;
+    secItems.push(
+      el(
+        'div',
+        { className: 'sec-card' },
+        el('h3', { textContent: 'Password Hygiene' }),
+        el(
+          'div',
+          { className: 'sec-score-row' },
+          el('span', {
+            className: `badge badge-${isStrong ? 'good' : score >= 50 ? 'warn' : 'bad'}`,
+            textContent: `${entry.strengthTier} (${score}/100)`,
+          }),
+          el('span', { className: 'muted', textContent: `${entry.entropyBits || 0} bits · ${entry.passwordLen || 0} chars` })
+        ),
+        auditInfo?.reused
+          ? el('p', { className: 'warn-box', textContent: 'This password is reused by other vault items. Generate a unique password immediately.' })
+          : null,
+        auditInfo?.isStale
+          ? el('p', { className: 'warn-box', textContent: `Password has not been rotated in ${auditInfo.ageDays} days.` })
+          : null,
+        score < 60 || auditInfo?.reused || auditInfo?.isStale
+          ? el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn-primary btn-sm',
+                onClick: (e) => handlers.onQuickReplacePassword?.(entry, e.currentTarget),
+              },
+              'Generate & Replace Password Now'
+            )
+          : null
+      )
+    );
+  }
+  if (insecure) {
+    secItems.push(
+      el(
+        'div',
+        { className: 'sec-card' },
+        el('h3', { textContent: 'Transport Security' }),
+        el('p', { className: 'warn-box', textContent: 'Saved URL uses unencrypted http://. Update it to https:// if supported.' })
+      )
+    );
+  }
+  if (auditInfo?.missingTwoFactor) {
+    secItems.push(
+      el(
+        'div',
+        { className: 'sec-card' },
+        el('h3', { textContent: 'Two-Factor Authentication' }),
+        el('p', { className: 'muted', textContent: 'No TOTP authenticator secret or Passkey attached to this login.' }),
+        el('button', { type: 'button', className: 'btn btn-secondary btn-sm', onClick: handlers.onEdit }, 'Configure 2FA in Editor')
+      )
+    );
+  }
+  if (secItems.length === 0) {
+    secItems.push(
+      el(
+        'div',
+        { className: 'sec-card' },
+        el('h3', { textContent: 'No Watchtower Alerts' }),
+        el('p', { className: 'muted', textContent: 'This item meets offline hygiene criteria cleanly.' })
+      )
+    );
+  }
+
+  const securityPanel = el(
+    'div',
+    {
+      id: 'insp-panel-security',
+      className: 'insp-panel stack',
+      role: 'tabpanel',
+      'aria-labelledby': 'tab-security-btn',
+      hidden: activeTab !== 'security',
+    },
+    ...secItems
+  );
+
+  refs.detailsPanel = detailsPanel;
+  refs.securityPanel = securityPanel;
+
+  clear(container);
+  mount(container, headerBar, trashBanner, hero, tabsBar, detailsPanel, securityPanel);
   return refs;
 }

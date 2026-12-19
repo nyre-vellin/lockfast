@@ -51,10 +51,11 @@ static int raw_connect_unix(const char *sock_path) {
     return fd;
 }
 
-static pid_t spawn_agent_fg(const char *sock_path,
-                            const char *idle_s,
-                            const char *max_s,
-                            const char *notify_sock) {
+static pid_t spawn_agent_fg_opts(const char *sock_path,
+                                 const char *idle_s,
+                                 const char *max_s,
+                                 const char *max_slots_s,
+                                 const char *notify_sock) {
     pid_t pid = fork();
     ASSERT_TRUE(pid >= 0);
     if (pid == 0) {
@@ -72,19 +73,41 @@ static pid_t spawn_agent_fg(const char *sock_path,
         } else {
             (void)unsetenv("NOTIFY_SOCKET");
         }
-        execl("./lockfast-agent-debug",
-              "lockfast-agent-debug",
-              "--socket",
-              sock_path,
-              "--idle-timeout",
-              idle_s,
-              "--max-ttl",
-              max_s,
-              "--foreground",
-              (char *)NULL);
+        if (max_slots_s) {
+            execl("./lockfast-agent-debug",
+                  "lockfast-agent-debug",
+                  "--socket",
+                  sock_path,
+                  "--idle-timeout",
+                  idle_s,
+                  "--max-ttl",
+                  max_s,
+                  "--max-slots",
+                  max_slots_s,
+                  "--foreground",
+                  (char *)NULL);
+        } else {
+            execl("./lockfast-agent-debug",
+                  "lockfast-agent-debug",
+                  "--socket",
+                  sock_path,
+                  "--idle-timeout",
+                  idle_s,
+                  "--max-ttl",
+                  max_s,
+                  "--foreground",
+                  (char *)NULL);
+        }
         _exit(127);
     }
     return pid;
+}
+
+static pid_t spawn_agent_fg(const char *sock_path,
+                            const char *idle_s,
+                            const char *max_s,
+                            const char *notify_sock) {
+    return spawn_agent_fg_opts(sock_path, idle_s, max_s, NULL, notify_sock);
 }
 
 static int run_agent_cmd_quiet(const char *const argv[]) {
@@ -248,7 +271,7 @@ static void test_agent_daemon_lifecycle(void) {
     memcpy(naddr.sun_path, notify_path, (size_t)nn + 1U);
     ASSERT_TRUE(bind(notify_fd, (const struct sockaddr *)&naddr, (socklen_t)sizeof(naddr)) == 0);
 
-    pid_t daemon_pid = spawn_agent_fg(sock_path, "2", "4", notify_path);
+    pid_t daemon_pid = spawn_agent_fg_opts(sock_path, "2", "4", "4", notify_path);
 
     /* Assert READY=1 arrives over NOTIFY_SOCKET before running client pings */
     char ready_buf[32];
@@ -627,6 +650,12 @@ static void test_agent_session_and_cli_integration(void) {
     session_init(&s3, 60);
     ASSERT_TRUE(session_open(&s3, vault_path, &initialized));
     ASSERT_TRUE(session_unlock_via_agent(&s3, vault_path, sock_path));
+    uint8_t new_salt[VAULT_SALT_LEN];
+    uint8_t new_vid[AGENT_VAULT_ID_LEN];
+    ASSERT_TRUE(session_get_vault_salt(&s3, new_salt));
+    ASSERT_TRUE(agent_compute_vault_id(vault_path, new_salt, new_vid));
+    ASSERT_TRUE(agent_peek_vault(sock_path, new_vid, &rem_sec) && rem_sec > 0U);
+    ASSERT_TRUE(!agent_peek_vault(sock_path, old_vid, &rem_sec));
     ASSERT_TRUE(session_get_entry(&s3, entry_id, &got));
     ASSERT_TRUE(strcmp(got.password, "S3cret!Pass#42") == 0);
     crypto_wipe(&got, sizeof(got));
@@ -637,6 +666,7 @@ static void test_agent_session_and_cli_integration(void) {
         "./lockfast_debug", "agent", "lock", NULL
     };
     ASSERT_TRUE(run_cli_capture(cli_lock_argv, sock_path, NULL, out_buf, sizeof(out_buf)) == 0);
+    ASSERT_TRUE(!agent_peek_vault(sock_path, new_vid, &rem_sec));
     ASSERT_TRUE(agent_ping(sock_path, &info));
     ASSERT_TRUE(info.cached_count == 0U);
     ASSERT_TRUE(run_cli_capture(cli_get_argv, sock_path, NULL, out_buf, sizeof(out_buf)) != 0);
@@ -668,11 +698,178 @@ static void test_agent_session_and_cli_integration(void) {
     printf("PASS: test_agent_session_and_cli_integration\n");
 }
 
+static void test_agent_max_slots_and_rate_limit(void) {
+    char tmpdir[] = "/tmp/lockfast_agent_p2_XXXXXX";
+    ASSERT_TRUE(mkdtemp(tmpdir) != NULL);
+    ASSERT_TRUE(chmod(tmpdir, 0700) == 0);
+
+    char sock_path[512];
+    char lock_path[512];
+    snprintf(sock_path, sizeof(sock_path), "%s/agent.sock", tmpdir);
+    snprintf(lock_path, sizeof(lock_path), "%s/agent.lock", tmpdir);
+
+    pid_t daemon_pid = fork();
+    ASSERT_TRUE(daemon_pid >= 0);
+    if (daemon_pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            (void)dup2(devnull, STDOUT_FILENO);
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+        (void)unsetenv("NOTIFY_SOCKET");
+        execl("./lockfast-agent-debug",
+              "lockfast-agent-debug",
+              "--socket",
+              sock_path,
+              "--idle-timeout",
+              "30",
+              "--max-ttl",
+              "60",
+              "--max-slots",
+              "1",
+              "--foreground",
+              (char *)NULL);
+        _exit(127);
+    }
+
+    AgentStatusInfo info;
+    bool ready = false;
+    for (int i = 0; i < 60; i++) {
+        if (agent_ping(sock_path, &info)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(50);
+    }
+    ASSERT_TRUE(ready);
+
+    /* --max-slots 1 evicts vid1 when vid2 is cached */
+    uint8_t vid1[AGENT_VAULT_ID_LEN], vid2[AGENT_VAULT_ID_LEN];
+    uint8_t dek1[VAULT_KEY_LEN], dek2[VAULT_KEY_LEN], got_dek[VAULT_KEY_LEN];
+    memset(vid1, 0xA5, sizeof(vid1));
+    memset(vid2, 0xB6, sizeof(vid2));
+    randombytes_buf(dek1, sizeof(dek1));
+    randombytes_buf(dek2, sizeof(dek2));
+
+    ASSERT_TRUE(agent_put_dek(sock_path, vid1, dek1));
+    ASSERT_TRUE(agent_get_dek(sock_path, vid1, got_dek, NULL));
+    ASSERT_TRUE(sodium_memcmp(dek1, got_dek, sizeof(dek1)) == 0);
+
+    ASSERT_TRUE(agent_put_dek(sock_path, vid2, dek2));
+    ASSERT_TRUE(agent_ping(sock_path, &info) && info.cached_count == 1U);
+    ASSERT_TRUE(!agent_get_dek(sock_path, vid1, got_dek, NULL));
+    ASSERT_TRUE(agent_get_dek(sock_path, vid2, got_dek, NULL));
+    ASSERT_TRUE(sodium_memcmp(dek2, got_dek, sizeof(dek2)) == 0);
+
+    /* Burst of 16 bogus GET_DEK misses triggers cooldown AGENT_STATUS_DENIED */
+    uint8_t bogus_vid[AGENT_VAULT_ID_LEN];
+    memset(bogus_vid, 0x5A, sizeof(bogus_vid));
+    uint8_t rbuf[AGENT_MAX_PAYLOAD_LEN];
+    uint8_t rstatus = 0U;
+    uint32_t rlen = 0U;
+    for (int i = 0; i < 16; i++) {
+        int fd = raw_connect_unix(sock_path);
+        ASSERT_TRUE(agent_send_frame(fd, (uint8_t)AGENT_OP_GET_DEK, bogus_vid, AGENT_VAULT_ID_LEN));
+        ASSERT_TRUE(agent_recv_frame(fd, &rstatus, rbuf, sizeof(rbuf), &rlen, NULL));
+        close(fd);
+        ASSERT_TRUE(rstatus == (uint8_t)AGENT_STATUS_MISS);
+    }
+    int dfd = raw_connect_unix(sock_path);
+    ASSERT_TRUE(agent_send_frame(dfd, (uint8_t)AGENT_OP_GET_DEK, vid2, AGENT_VAULT_ID_LEN));
+    ASSERT_TRUE(agent_recv_frame(dfd, &rstatus, rbuf, sizeof(rbuf), &rlen, NULL));
+    close(dfd);
+    ASSERT_TRUE(rstatus == (uint8_t)AGENT_STATUS_DENIED);
+
+    /* Valid PUT_DEK resets cooldown window */
+    ASSERT_TRUE(agent_put_dek(sock_path, vid2, dek2));
+    ASSERT_TRUE(agent_get_dek(sock_path, vid2, got_dek, NULL));
+    ASSERT_TRUE(sodium_memcmp(dek2, got_dek, sizeof(dek2)) == 0);
+    crypto_wipe(got_dek, sizeof(got_dek));
+    crypto_wipe(dek1, sizeof(dek1));
+    crypto_wipe(dek2, sizeof(dek2));
+
+    ASSERT_TRUE(agent_shutdown(sock_path));
+    int status = 0;
+    while (waitpid(daemon_pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    ASSERT_TRUE(access(sock_path, F_OK) != 0);
+
+    (void)unlink(lock_path);
+    (void)rmdir(tmpdir);
+    printf("PASS: test_agent_max_slots_and_rate_limit\n");
+}
+
+static void test_agent_configurable_capacity(void) {
+    char tmpdir[] = "/tmp/lockfast_agent_cap_XXXXXX";
+    ASSERT_TRUE(mkdtemp(tmpdir) != NULL);
+    ASSERT_TRUE(chmod(tmpdir, 0700) == 0);
+
+    char sock_path[512];
+    char lock_path[512];
+    snprintf(sock_path, sizeof(sock_path), "%s/agent.sock", tmpdir);
+    snprintf(lock_path, sizeof(lock_path), "%s/agent.lock", tmpdir);
+
+    /* Reject out-of-range --max-slots > AGENT_MAX_SLOTS and invalid env */
+    char over_str[16];
+    snprintf(over_str, sizeof(over_str), "%u", (unsigned)(AGENT_MAX_SLOTS + 1U));
+    const char *bad_argv[] = {
+        "./lockfast-agent-debug", "--socket", sock_path, "--max-slots", over_str, "--foreground", NULL
+    };
+    ASSERT_TRUE(run_agent_cmd_quiet(bad_argv) == 1);
+
+    /* Default capacity holds 12 concurrent vaults cleanly without evicting */
+    pid_t daemon_pid = spawn_agent_fg(sock_path, "30", "60", NULL);
+    AgentStatusInfo info;
+    bool ready = false;
+    for (int i = 0; i < 60; i++) {
+        if (agent_ping(sock_path, &info)) {
+            ready = true;
+            break;
+        }
+        sleep_ms(50);
+    }
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(info.max_slots == AGENT_DEFAULT_SLOTS);
+
+    uint8_t vids[12][AGENT_VAULT_ID_LEN];
+    uint8_t deks[12][VAULT_KEY_LEN];
+    uint8_t got_dek[VAULT_KEY_LEN];
+    for (size_t i = 0U; i < 12U; i++) {
+        randombytes_buf(vids[i], AGENT_VAULT_ID_LEN);
+        randombytes_buf(deks[i], VAULT_KEY_LEN);
+        ASSERT_TRUE(agent_put_dek(sock_path, vids[i], deks[i]));
+    }
+    ASSERT_TRUE(agent_ping(sock_path, &info) && info.cached_count == 12U);
+    for (size_t i = 0U; i < 12U; i++) {
+        ASSERT_TRUE(agent_get_dek(sock_path, vids[i], got_dek, NULL));
+        ASSERT_TRUE(sodium_memcmp(deks[i], got_dek, VAULT_KEY_LEN) == 0);
+    }
+    crypto_wipe(got_dek, sizeof(got_dek));
+    crypto_wipe(deks, sizeof(deks));
+
+    ASSERT_TRUE(agent_shutdown(sock_path));
+    int status = 0;
+    while (waitpid(daemon_pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+    (void)unlink(lock_path);
+    (void)rmdir(tmpdir);
+    printf("PASS: test_agent_configurable_capacity\n");
+}
+
 int main(void) {
     ASSERT_TRUE(crypto_init());
     test_db_salt_and_vault_id();
     test_agent_daemon_lifecycle();
     test_agent_session_and_cli_integration();
+    test_agent_max_slots_and_rate_limit();
+    test_agent_configurable_capacity();
     printf("ALL AGENT TESTS PASSED\n");
     return 0;
 }

@@ -5,8 +5,11 @@
 #include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
+#include "json_mini.h"
+#include "model.h"
 #include "runtime.h"
 #include "sandbox.h"
+#include "service.h"
 #include "session.h"
 #include "term.h"
 #include "totp.h"
@@ -69,15 +72,29 @@ typedef enum {
 
 typedef enum {
     FORM_TITLE = 0,
+    FORM_CATEGORY,
     FORM_USER,
     FORM_URL,
     FORM_FOLDER,
     FORM_COLLECTION,
+    FORM_TAGS,
     FORM_PASS,
     FORM_NOTES,
     FORM_TOTP,
     FORM_FIELD_COUNT
 } FormField;
+
+typedef struct {
+    VaultEntry entry;
+    char       category[24];
+    char       tags[256];
+    char       revision[DB_REVISION_CAP];
+    size_t     len[FORM_FIELD_COUNT];
+    FormField  active;
+    bool       reveal_pass;
+    bool       reveal_totp;
+    char       err[128];
+} EntryForm;
 
 typedef struct {
     const char *label;
@@ -88,24 +105,17 @@ typedef struct {
 } FormFieldDesc;
 
 static const FormFieldDesc FORM_FIELDS[FORM_FIELD_COUNT] = {
-    {"Title",      offsetof(VaultEntry, title),      MAX_TITLE_LEN,      true,  false},
-    {"Username",   offsetof(VaultEntry, username),   MAX_USER_LEN,       false, false},
-    {"URL",        offsetof(VaultEntry, url),        MAX_URL_LEN,        false, false},
-    {"Folder",     offsetof(VaultEntry, folder),     MAX_FOLDER_LEN,     false, false},
-    {"Collection", offsetof(VaultEntry, collection), MAX_COLLECTION_LEN, false, false},
-    {"Password",   offsetof(VaultEntry, password),   MAX_PASS_LEN,       false, true},
-    {"Notes",      offsetof(VaultEntry, notes),      MAX_NOTES_LEN,      false, false},
-    {"TOTP",       offsetof(VaultEntry, totp),       MAX_TOTP_LEN,       false, true}
+    {"Title",      offsetof(EntryForm, entry) + offsetof(VaultEntry, title),      MAX_TITLE_LEN,      true,  false},
+    {"Category",   offsetof(EntryForm, category),                                  24U,                false, false},
+    {"Username",   offsetof(EntryForm, entry) + offsetof(VaultEntry, username),   MAX_USER_LEN,       false, false},
+    {"URL",        offsetof(EntryForm, entry) + offsetof(VaultEntry, url),        MAX_URL_LEN,        false, false},
+    {"Folder",     offsetof(EntryForm, entry) + offsetof(VaultEntry, folder),     MAX_FOLDER_LEN,     false, false},
+    {"Collection", offsetof(EntryForm, entry) + offsetof(VaultEntry, collection), MAX_COLLECTION_LEN, false, false},
+    {"Tags",       offsetof(EntryForm, tags),                                      256U,               false, false},
+    {"Password",   offsetof(EntryForm, entry) + offsetof(VaultEntry, password),   MAX_PASS_LEN,       false, true},
+    {"Notes",      offsetof(EntryForm, entry) + offsetof(VaultEntry, notes),      MAX_NOTES_LEN,      false, false},
+    {"TOTP",       offsetof(EntryForm, entry) + offsetof(VaultEntry, totp),       MAX_TOTP_LEN,       false, true}
 };
-
-typedef struct {
-    VaultEntry entry;
-    size_t     len[FORM_FIELD_COUNT];
-    FormField  active;
-    bool       reveal_pass;
-    bool       reveal_totp;
-    char       err[128];
-} EntryForm;
 
 typedef struct {
     TermState     term;
@@ -117,14 +127,17 @@ typedef struct {
     bool          use_agent;
     char          agent_sock[128];
 
-    VaultSummary *all_entries;
-    size_t        all_count;
-    size_t       *filtered_idx;
-    size_t        filtered_count;
+    VaultSummary       *all_entries;
+    size_t              all_count;
+    ServiceItemSummary *all_svc;
+    size_t              all_svc_count;
+    size_t             *filtered_idx;
+    size_t              filtered_count;
 
-    VaultEntry   *inspected;
-    bool          has_inspected;
-    bool          reveal_secret;
+    VaultEntry        *inspected;
+    ServiceItemDetail *inspected_detail;
+    bool               has_inspected;
+    bool               reveal_secret;
 
     ModalMode     modal;
     EntryForm    *form;
@@ -299,8 +312,8 @@ static void app_close_inspected(TuiApp *app) {
     if (!app) {
         return;
     }
-    if (app->inspected) {
-        crypto_wipe(app->inspected, sizeof(*app->inspected));
+    if (app->inspected_detail) {
+        service_detail_free(app->inspected_detail);
     }
     app->has_inspected = false;
     app->reveal_secret = false;
@@ -310,6 +323,11 @@ static void app_free_entries_cache(TuiApp *app) {
     if (!app) {
         return;
     }
+    if (app->all_svc) {
+        service_list_free(app->all_svc, app->all_svc_count);
+        app->all_svc = NULL;
+    }
+    app->all_svc_count = 0U;
     if (app->all_entries) {
         crypto_wipe(app->all_entries, app->all_count * sizeof(VaultSummary));
         free(app->all_entries);
@@ -322,7 +340,7 @@ static void app_free_entries_cache(TuiApp *app) {
 }
 
 static char *form_field_ptr(EntryForm *form, FormField idx) {
-    return (char *)(&form->entry) + FORM_FIELDS[idx].offset;
+    return (char *)form + FORM_FIELDS[idx].offset;
 }
 
 static void form_destroy(TuiApp *app) {
@@ -332,6 +350,14 @@ static void form_destroy(TuiApp *app) {
     crypto_wipe(app->form, sizeof(*app->form));
     lockfast_secret_free(app->form);
     app->form = NULL;
+}
+
+static bool tui_filter_has_operators(const char *q) {
+    if (!q) return false;
+    return strstr(q, "status:") != NULL || strstr(q, "type:") != NULL ||
+           strstr(q, "tag:") != NULL || strstr(q, "folder:") != NULL ||
+           strstr(q, "fav:") != NULL || strstr(q, "is:") != NULL ||
+           strstr(q, "has:") != NULL;
 }
 
 static void app_apply_filter(TuiApp *app) {
@@ -344,10 +370,31 @@ static void app_apply_filter(TuiApp *app) {
         return;
     }
 
-    app->filtered_count = tui_filter_summaries(app->all_entries,
-                                               app->all_count,
-                                               app->filter,
-                                               app->filtered_idx);
+    if (tui_filter_has_operators(app->filter) && app->all_svc && app->all_svc_count == app->all_count) {
+        ModelQuery mq;
+        model_query_parse(app->filter, &mq);
+        size_t n = 0U;
+        for (size_t i = 0U; i < app->all_svc_count; i++) {
+            const ServiceItemSummary *it = &app->all_svc[i];
+            if (model_query_matches(&mq, &it->base, it->ext_meta_json, it->has_totp, it->has_passkey)) {
+                app->filtered_idx[n++] = i;
+            }
+        }
+        app->filtered_count = n;
+    } else if (app->filter_len == 0U && app->all_svc && app->all_svc_count == app->all_count) {
+        size_t n = 0U;
+        for (size_t i = 0U; i < app->all_svc_count; i++) {
+            if (model_meta_lifecycle(&app->all_svc[i].meta) == MODEL_LIFE_ACTIVE) {
+                app->filtered_idx[n++] = i;
+            }
+        }
+        app->filtered_count = n;
+    } else {
+        app->filtered_count = tui_filter_summaries(app->all_entries,
+                                                   app->all_count,
+                                                   app->filter,
+                                                   app->filtered_idx);
+    }
     app->selected = 0U;
     app->scroll_top = 0U;
     app_close_inspected(app);
@@ -361,27 +408,30 @@ static bool app_refresh_entries(TuiApp *app, int64_t prefer_id) {
     app_close_inspected(app);
     app_free_entries_cache(app);
 
-    if (!session_list_entries(&app->session, NULL, &app->all_entries, &app->all_count)) {
+    ServiceStatus svc_st = SVC_OK;
+    if (!service_list_items(&app->session, "status:all", &app->all_svc, &app->all_svc_count,
+                            &svc_st, NULL, 0U)) {
         if (session_is_expired(&app->session)) {
             app->exit_reason = EXIT_TIMEOUT;
         }
         return false;
     }
-
+    app->all_count = app->all_svc_count;
     if (app->all_count > 0U) {
+        app->all_entries = calloc(app->all_count, sizeof(VaultSummary));
         app->filtered_idx = malloc(app->all_count * sizeof(size_t));
-        if (!app->filtered_idx) {
+        if (!app->all_entries || !app->filtered_idx) {
             app_free_entries_cache(app);
             app->exit_reason = EXIT_ERROR;
             app->fatal_msg = "Fatal: out of memory allocating index cache.";
             return false;
         }
+        for (size_t i = 0U; i < app->all_count; i++) {
+            app->all_entries[i] = app->all_svc[i].base;
+        }
     }
 
-    app->filtered_count = tui_filter_summaries(app->all_entries,
-                                               app->all_count,
-                                               app->filter,
-                                               app->filtered_idx);
+    app_apply_filter(app);
     app->selected = tui_clamp_selection(prev_sel,
                                         app->filtered_count,
                                         app->all_entries,
@@ -832,6 +882,11 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
 
     const VaultSummary *sum = &app->all_entries[app->filtered_idx[app->selected]];
 
+    const ServiceItemSummary *svc_sum =
+        (app->all_svc && app->filtered_idx[app->selected] < app->all_svc_count)
+            ? &app->all_svc[app->filtered_idx[app->selected]]
+            : NULL;
+
     if (!app->has_inspected) {
         fb_move_to(fb, row++, start_col);
         fb_append_str(fb, "\x1b[1;36m ");
@@ -851,6 +906,17 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
             row++;
         }
 
+        if (svc_sum) {
+            const ModelCategoryDef *cat = model_category_find(svc_sum->meta.id);
+            char cat_line[96];
+            snprintf(cat_line, sizeof(cat_line), "%s%s%s%s",
+                     cat ? cat->label : svc_sum->meta.id,
+                     svc_sum->meta.favorite ? " [FAV]" : "",
+                     svc_sum->meta.archived ? " [ARCHIVED]" : "",
+                     svc_sum->meta.trashed_at > 0 ? " [TRASH]" : "");
+            fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                                  " Category: ", cat_line, "\x1b[33m");
+        }
         fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
                               " Username: ", sum->username, "");
         fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
@@ -893,6 +959,7 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
         return false;
     }
 
+    const ServiceItemDetail *detail = app->inspected_detail;
     const VaultEntry *e = app->inspected;
     fb_move_to(fb, row++, start_col);
     fb_append_str(fb, "\x1b[1;36m ");
@@ -912,6 +979,18 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
         row++;
     }
 
+    if (detail) {
+        const ModelCategoryDef *cat = model_category_find(detail->meta.id);
+        char cat_line[96];
+        snprintf(cat_line, sizeof(cat_line), "%s%s%s%s",
+                 cat ? cat->label : detail->meta.id,
+                 detail->meta.favorite ? " [FAV]" : "",
+                 detail->meta.archived ? " [ARCHIVED]" : "",
+                 detail->meta.trashed_at > 0 ? " [TRASH]" : "");
+        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                              " Category: ", cat_line, "\x1b[33m");
+    }
+
     fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
                           " Username: ", e->username, "");
     fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
@@ -925,6 +1004,32 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
                               " Collection: ", e->collection, "\x1b[35m");
     }
 
+    if (detail && detail->ext_meta_json) {
+        const char *tv = NULL;
+        size_t tl = 0U;
+        if (bjson_member(detail->ext_meta_json, strlen(detail->ext_meta_json), "tags", &tv, &tl) &&
+            tl > 2U && tv[0] == '[') {
+            char tags_line[256] = {0};
+            size_t toff = 0U;
+            for (size_t ti = 0U; ti < MODEL_TAGS_MAX; ti++) {
+                const char *tel = NULL;
+                size_t tell = 0U;
+                if (!bjson_arr_get(tv, tl, ti, &tel, &tell)) break;
+                char *tstr = bjson_unquote_alloc(tel, tell);
+                if (tstr && tstr[0] != '\0') {
+                    int n = snprintf(tags_line + toff, sizeof(tags_line) - toff,
+                                     "%s%s", (toff > 0U) ? ", " : "", tstr);
+                    if (n > 0 && (size_t)n < sizeof(tags_line) - toff) toff += (size_t)n;
+                }
+                free(tstr);
+            }
+            if (tags_line[0] != '\0') {
+                fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                                      " Tags:     ", tags_line, "\x1b[36m");
+            }
+        }
+    }
+
     if (!app->reveal_secret) {
         fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
                               " Password: ", "************  [r: reveal]", "\x1b[2m");
@@ -934,7 +1039,10 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
                               " Password: ", pw_show, "\x1b[1;32m");
     }
 
-    if (e->notes[0] == '\0') {
+    char *ln_show = (detail && detail->ext_sec_json && app->reveal_secret)
+                        ? bjson_get_str_alloc(detail->ext_sec_json, "longNotes")
+                        : NULL;
+    if (e->notes[0] == '\0' && (!ln_show || ln_show[0] == '\0')) {
         fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
                               " Notes:    ", "(none)", "\x1b[2m");
     } else if (!app->reveal_secret) {
@@ -942,8 +1050,9 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
                               " Notes:    ", "********  [r: reveal]", "\x1b[2m");
     } else {
         fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
-                              " Notes:    ", e->notes, "");
+                              " Notes:    ", (ln_show && ln_show[0] != '\0') ? ln_show : e->notes, "");
     }
+    if (ln_show) { crypto_wipe(ln_show, strlen(ln_show)); free(ln_show); }
 
     if (row < max_row) {
         row++;
@@ -1021,6 +1130,43 @@ static bool draw_detail_pane(TuiApp *app, int start_row, int start_col, int pane
         fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
                               " Passkey:  ", pk_summary, "\x1b[36m");
         crypto_wipe(pk_summary, sizeof(pk_summary));
+    }
+
+    if (row < max_row && detail && detail->ext_sec_json) {
+        const char *secs = NULL;
+        size_t sl = 0U;
+        if (bjson_member(detail->ext_sec_json, strlen(detail->ext_sec_json), "sections", &secs, &sl) &&
+            sl > 2U && secs[0] == '[') {
+            for (size_t si = 0U; si < MODEL_SECTIONS_MAX && row < max_row; si++) {
+                const char *sel = NULL, *flds = NULL;
+                size_t sell = 0U, fl = 0U;
+                if (!bjson_arr_get(secs, sl, si, &sel, &sell)) break;
+                if (!bjson_member(sel, sell, "fields", &flds, &fl)) continue;
+                for (size_t fi = 0U; fi < MODEL_FIELDS_PER_SEC_MAX && row < max_row; fi++) {
+                    const char *fel = NULL, *lp = NULL, *ftp = NULL, *vp = NULL;
+                    size_t fell = 0U, ll = 0U, ftl = 0U, vl = 0U;
+                    if (!bjson_arr_get(flds, fl, fi, &fel, &fell)) break;
+                    char *flbl = bjson_member(fel, fell, "label", &lp, &ll) ? bjson_unquote_alloc(lp, ll) : NULL;
+                    char *ftype = bjson_member(fel, fell, "type", &ftp, &ftl) ? bjson_unquote_alloc(ftp, ftl) : NULL;
+                    char *fval = bjson_member(fel, fell, "value", &vp, &vl) ? bjson_unquote_alloc(vp, vl) : NULL;
+                    bool sec_mask = ftype && (strcmp(ftype, "concealed") == 0 ||
+                                              strcmp(ftype, "totp") == 0 ||
+                                              strcmp(ftype, "sshKey") == 0);
+                    char lbl_col[32];
+                    snprintf(lbl_col, sizeof(lbl_col), " %-9.9s: ", flbl ? flbl : "Field");
+                    if (sec_mask && !app->reveal_secret) {
+                        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                                              lbl_col, "******** [r: reveal]", "\x1b[2m");
+                    } else {
+                        fb_draw_wrapped_field(fb, &row, max_row, start_col, pane_w,
+                                              lbl_col, fval ? fval : "", "");
+                    }
+                    if (flbl) { crypto_wipe(flbl, strlen(flbl)); free(flbl); }
+                    if (ftype) { crypto_wipe(ftype, strlen(ftype)); free(ftype); }
+                    if (fval) { crypto_wipe(fval, strlen(fval)); free(fval); }
+                }
+            }
+        }
     }
 
     return live_totp;
@@ -1206,10 +1352,10 @@ static bool draw_browser_screen(TuiApp *app) {
             fb_clear_eol(fb);
         } else {
             const char *hints = app->filter_focused
-                ? " [Filter] Type to match  Backspace: del  Ctrl+U: clear  Enter/Esc: navigate"
+                ? " [Filter] Type query (type:/tag:/status:)  Backspace: del  Enter/Esc: nav"
                 : (app->has_inspected
-                    ? " j/k: nav  r: reveal  y: pw  u: user  t: totp  e: edit  d: del  Esc: close  q: quit"
-                    : " j/k: nav  /: search  Enter: view  a: add  e: edit  d: del  p: gen  L: lock  q: quit");
+                    ? " j/k: nav r: reveal y: pw u: user t: totp e: edit A: arch F: fav X: trash q: quit"
+                    : " j/k: nav /: search Enter: view a: add e: edit A: arch X: trash F: fav p: gen L: lock q: quit");
             fb_append_str(fb, "\x1b[7m");
             fb_append_col(fb, hints, (size_t)cols);
             fb_append_str(fb, "\x1b[0m");
@@ -1527,23 +1673,25 @@ static bool verify_session_or_expire(TuiApp *app) {
 }
 
 static void action_inspect_selected(TuiApp *app) {
-    if (app->filtered_count == 0U || !app->inspected) {
+    if (app->filtered_count == 0U || !app->inspected_detail) {
         return;
     }
     int64_t target_id = app->all_entries[app->filtered_idx[app->selected]].id;
-    if (app->has_inspected && app->inspected->id == target_id) {
+    if (app->has_inspected && app->inspected && app->inspected->id == target_id) {
         return;
     }
 
     app_close_inspected(app);
-    if (!session_get_entry(&app->session, target_id, app->inspected)) {
-        crypto_wipe(app->inspected, sizeof(*app->inspected));
+    ServiceStatus svc_st = SVC_OK;
+    if (!service_get_item(&app->session, target_id, app->inspected_detail, &svc_st, NULL, 0U)) {
+        service_detail_free(app->inspected_detail);
         if (!verify_session_or_expire(app)) {
             return;
         }
         app_set_toast(app, true, "Failed to decrypt selected entry.");
         return;
     }
+    app->inspected = &app->inspected_detail->entry;
     app->has_inspected = true;
     app->reveal_secret = false;
 }
@@ -1696,6 +1844,8 @@ static void action_open_add(TuiApp *app) {
         app_set_toast(app, true, "Out of locked memory");
         return;
     }
+    snprintf(form->category, sizeof(form->category), "login");
+    form->len[FORM_CATEGORY] = strlen(form->category);
     app->form = form;
     app->modal = MODAL_ADD;
     app->force_clear = true;
@@ -1712,7 +1862,10 @@ static void action_open_edit(TuiApp *app) {
         app_set_toast(app, true, "Out of locked memory");
         return;
     }
-    if (!session_get_entry(&app->session, target_id, &form->entry)) {
+    ServiceItemDetail *detail = calloc(1U, sizeof(*detail));
+    ServiceStatus svc_st = SVC_OK;
+    if (!detail || !service_get_item(&app->session, target_id, detail, &svc_st, NULL, 0U)) {
+        if (detail) { service_detail_free(detail); free(detail); }
         crypto_wipe(form, sizeof(*form));
         lockfast_secret_free(form);
         if (!verify_session_or_expire(app)) {
@@ -1721,6 +1874,32 @@ static void action_open_edit(TuiApp *app) {
         app_set_toast(app, true, "Failed to decrypt entry for editing");
         return;
     }
+    form->entry = detail->entry;
+    snprintf(form->revision, sizeof(form->revision), "%s", detail->revision);
+    snprintf(form->category, sizeof(form->category), "%s", detail->meta.id);
+    if (detail->ext_meta_json) {
+        const char *tv = NULL;
+        size_t tl = 0U;
+        if (bjson_member(detail->ext_meta_json, strlen(detail->ext_meta_json), "tags", &tv, &tl) &&
+            tl > 2U && tv[0] == '[') {
+            size_t toff = 0U;
+            for (size_t ti = 0U; ti < MODEL_TAGS_MAX; ti++) {
+                const char *tel = NULL;
+                size_t tell = 0U;
+                if (!bjson_arr_get(tv, tl, ti, &tel, &tell)) break;
+                char *ts = bjson_unquote_alloc(tel, tell);
+                if (ts && ts[0] != '\0') {
+                    int n = snprintf(form->tags + toff, sizeof(form->tags) - toff,
+                                     "%s%s", (toff > 0U) ? "," : "", ts);
+                    if (n > 0 && (size_t)n < sizeof(form->tags) - toff) toff += (size_t)n;
+                }
+                free(ts);
+            }
+        }
+    }
+    service_detail_free(detail);
+    free(detail);
+
     for (size_t i = 0U; i < FORM_FIELD_COUNT; i++) {
         form->len[i] = strlen(form_field_ptr(form, (FormField)i));
     }
@@ -1749,7 +1928,14 @@ static void action_quick_gen_password(TuiApp *app) {
         app_set_toast(app, true, "Out of locked memory");
         return;
     }
-    crypto_generate_password(gen, 24U);
+    ModelGenOptions mopt;
+    model_gen_options_default(&mopt);
+    mopt.length = 24;
+    if (!model_generate_secret(&mopt, gen, 25U, NULL)) {
+        lockfast_secret_free(gen);
+        app_set_toast(app, true, "Password generation failed");
+        return;
+    }
     bool copied = copy_secret_safe(gen);
     crypto_wipe(gen, 25U);
     lockfast_secret_free(gen);
@@ -1806,6 +1992,13 @@ static void form_submit(TuiApp *app) {
         }
     }
 
+    const char *norm_cat = (form->category[0] != '\0') ? model_category_normalize(form->category) : "login";
+    if (!norm_cat) {
+        snprintf(form->err, sizeof(form->err), "Unsupported category (try login, card, note, ssh, api, bank).");
+        form->active = FORM_CATEGORY;
+        return;
+    }
+
     if (form->entry.totp[0] != '\0') {
         char *norm_totp = sodium_malloc(MAX_TOTP_LEN);
         if (!norm_totp) {
@@ -1826,18 +2019,66 @@ static void form_submit(TuiApp *app) {
         lockfast_secret_free(norm_totp);
     }
 
+    BjBuf meta_patch = {0};
+    bool m_ok = bj_buf_cstr(&meta_patch, "{\"itemType\":") &&
+                bj_buf_json_str(&meta_patch, norm_cat) &&
+                bj_buf_cstr(&meta_patch, ",\"tags\":[");
+    if (m_ok) {
+        const char *tp = form->tags;
+        bool first_tag = true;
+        while (*tp != '\0' && m_ok) {
+            while (*tp == ',' || *tp == ' ') tp++;
+            if (*tp == '\0') break;
+            const char *ts = tp;
+            while (*tp != '\0' && *tp != ',') tp++;
+            size_t tlen = (size_t)(tp - ts);
+            while (tlen > 0U && ts[tlen - 1U] == ' ') tlen--;
+            if (tlen > 0U && tlen <= MODEL_TAG_MAX) {
+                char tb[MODEL_TAG_MAX + 1U];
+                memcpy(tb, ts, tlen);
+                tb[tlen] = '\0';
+                m_ok = (first_tag || bj_buf_ch(&meta_patch, ',')) && bj_buf_json_str(&meta_patch, tb);
+                first_tag = false;
+            }
+        }
+        m_ok = m_ok && bj_buf_cstr(&meta_patch, "]}");
+    }
+    if (!m_ok || !meta_patch.data) {
+        bj_buf_free(&meta_patch);
+        snprintf(form->err, sizeof(form->err), "Out of memory building item metadata.");
+        return;
+    }
+
     bool is_add = (app->modal == MODAL_ADD);
     int64_t target_id = form->entry.id;
-    bool ok = false;
-    if (is_add) {
-        int64_t new_id = 0;
-        ok = session_add_entry(&app->session, &form->entry, &new_id);
-        if (ok) {
-            target_id = new_id;
-        }
-    } else {
-        bool updated = false;
-        ok = session_update_entry(&app->session, &form->entry, &updated) && updated;
+    ServiceItemInput in;
+    memset(&in, 0, sizeof(in));
+    in.has_title = true;      in.title = form->entry.title;
+    in.has_username = true;   in.username = form->entry.username;
+    in.has_url = true;        in.url = form->entry.url;
+    in.has_folder = true;     in.folder = form->entry.folder;
+    in.has_collection = true; in.collection = form->entry.collection;
+    in.has_password = true;   in.password = form->entry.password;
+    in.has_notes = true;      in.notes = form->entry.notes;
+    in.has_totp = true;       in.totp = form->entry.totp;
+    in.ext_meta_patch = meta_patch.data;
+
+    int64_t saved_id = 0;
+    ServiceStatus svc_st = SVC_OK;
+    char err_buf[256] = {0};
+    bool ok = service_save_item(&app->session,
+                                is_add ? 0 : target_id,
+                                is_add ? NULL : form->revision,
+                                &in,
+                                &saved_id,
+                                NULL,
+                                0U,
+                                &svc_st,
+                                err_buf,
+                                sizeof(err_buf));
+    bj_buf_free(&meta_patch);
+    if (ok && is_add) {
+        target_id = saved_id;
     }
 
     form_destroy(app);
@@ -1848,7 +2089,7 @@ static void form_submit(TuiApp *app) {
         if (!verify_session_or_expire(app)) {
             return;
         }
-        app_set_toast(app, true, is_add ? "Failed to add entry." : "Failed to update entry.");
+        app_set_toast(app, true, err_buf[0] != '\0' ? err_buf : (is_add ? "Failed to add entry." : "Failed to update entry."));
         return;
     }
 
@@ -1881,6 +2122,22 @@ static void handle_form_key(TuiApp *app, const TermKey *key) {
     case KEY_CTRL_L:
         app->force_clear = true;
         return;
+    case KEY_LEFT:
+    case KEY_RIGHT:
+        if (idx == FORM_CATEGORY) {
+            size_t cat_n = 0U;
+            const ModelCategoryDef *cats = model_categories(&cat_n);
+            const char *cur_c = model_category_normalize(form->category);
+            size_t pos = 0U;
+            for (size_t i = 0U; i < cat_n; i++) {
+                if (cur_c && strcmp(cats[i].id, cur_c) == 0) { pos = i; break; }
+            }
+            size_t next_pos = (key->kind == KEY_RIGHT) ? ((pos + 1U) % cat_n) : ((pos + cat_n - 1U) % cat_n);
+            snprintf(form->category, sizeof(form->category), "%s", cats[next_pos].id);
+            form->len[FORM_CATEGORY] = strlen(form->category);
+            form->err[0] = '\0';
+        }
+        return;
     case KEY_TAB:
     case KEY_DOWN:
         form->active = (FormField)((idx + 1) % FORM_FIELD_COUNT);
@@ -1902,8 +2159,11 @@ static void handle_form_key(TuiApp *app, const TermKey *key) {
     case KEY_CTRL_G: {
         char *pw = form_field_ptr(form, FORM_PASS);
         crypto_wipe(pw, MAX_PASS_LEN);
-        crypto_generate_password(pw, 24U);
-        form->len[FORM_PASS] = 24U;
+        ModelGenOptions mopt;
+        model_gen_options_default(&mopt);
+        mopt.length = 24;
+        (void)model_generate_secret(&mopt, pw, MAX_PASS_LEN, NULL);
+        form->len[FORM_PASS] = strlen(pw);
         form->err[0] = '\0';
         return;
     }
@@ -1949,13 +2209,15 @@ static void handle_delete_key(TuiApp *app, const TermKey *key) {
         return;
     }
 
-    bool deleted = false;
-    bool ok = session_delete_entry(&app->session, target_id, &deleted);
-    if (!ok || !deleted) {
+    ServiceStatus svc_st = SVC_OK;
+    char err_buf[256] = {0};
+    bool ok = service_set_lifecycle(&app->session, target_id, NULL, "delete",
+                                    NULL, 0U, &svc_st, err_buf, sizeof(err_buf));
+    if (!ok) {
         if (!verify_session_or_expire(app)) {
             return;
         }
-        app_set_toast(app, true, "Failed to delete entry");
+        app_set_toast(app, true, err_buf[0] != '\0' ? err_buf : "Failed to delete entry");
         return;
     }
 
@@ -1966,6 +2228,46 @@ static void handle_delete_key(TuiApp *app, const TermKey *key) {
         return;
     }
     app_set_toast(app, false, "Entry deleted");
+}
+
+static void action_toggle_lifecycle(TuiApp *app, char mode_ch) {
+    if (app->filtered_count == 0U || !verify_session_or_expire(app)) {
+        return;
+    }
+    size_t raw_idx = app->filtered_idx[app->selected];
+    int64_t target_id = app->all_entries[raw_idx].id;
+    const ServiceItemSummary *svc_sum = (app->all_svc && raw_idx < app->all_svc_count) ? &app->all_svc[raw_idx] : NULL;
+    ServiceStatus svc_st = SVC_OK;
+    char err_buf[256] = {0};
+    bool ok = false;
+    const char *msg = "";
+
+    if (mode_ch == 'F') {
+        bool next_fav = !(svc_sum && svc_sum->meta.favorite);
+        ServiceItemInput in;
+        memset(&in, 0, sizeof(in));
+        in.ext_meta_patch = next_fav ? "{\"favorite\":true}" : "{\"favorite\":false}";
+        ok = service_save_item(&app->session, target_id, NULL, &in, NULL, NULL, 0U, &svc_st, err_buf, sizeof(err_buf));
+        msg = next_fav ? "Marked favorite" : "Removed favorite";
+    } else if (mode_ch == 'A') {
+        bool is_arch = (svc_sum && svc_sum->meta.archived);
+        const char *act = is_arch ? "unarchive" : "archive";
+        ok = service_set_lifecycle(&app->session, target_id, NULL, act, NULL, 0U, &svc_st, err_buf, sizeof(err_buf));
+        msg = is_arch ? "Unarchived item" : "Archived item (search status:archived)";
+    } else {
+        bool is_trash = (svc_sum && svc_sum->meta.trashed_at > 0);
+        const char *act = is_trash ? "restore" : "trash";
+        ok = service_set_lifecycle(&app->session, target_id, NULL, act, NULL, 0U, &svc_st, err_buf, sizeof(err_buf));
+        msg = is_trash ? "Restored item" : "Moved item to trash (search status:trashed)";
+    }
+    if (!ok) {
+        if (!verify_session_or_expire(app)) return;
+        app_set_toast(app, true, err_buf[0] != '\0' ? err_buf : "Action failed");
+        return;
+    }
+    if (app_refresh_entries(app, target_id)) {
+        app_set_toast(app, false, msg);
+    }
 }
 
 static void move_selection(TuiApp *app, size_t new_sel) {
@@ -2160,6 +2462,11 @@ static void handle_nav_key(TuiApp *app, const TermKey *key) {
         case 'p':
             action_quick_gen_password(app);
             return;
+        case 'A':
+        case 'F':
+        case 'X':
+            action_toggle_lifecycle(app, (char)key->utf8[0]);
+            return;
         case 'L':
             action_manual_lock(app);
             return;
@@ -2250,10 +2557,12 @@ static void app_cleanup(TuiApp *app) {
     app->delete_id = 0;
     crypto_wipe(app->delete_title, sizeof(app->delete_title));
 
-    if (app->inspected) {
-        lockfast_secret_free(app->inspected);
-        app->inspected = NULL;
+    if (app->inspected_detail) {
+        service_detail_free(app->inspected_detail);
+        lockfast_secret_free(app->inspected_detail);
+        app->inspected_detail = NULL;
     }
+    app->inspected = NULL;
     app->has_inspected = false;
     app->reveal_secret = false;
 
@@ -2354,13 +2663,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    app.inspected = sodium_malloc(sizeof(*app.inspected));
-    if (!app.inspected) {
+    app.inspected_detail = sodium_malloc(sizeof(*app.inspected_detail));
+    if (!app.inspected_detail) {
         fprintf(stderr, "Fatal: failed to allocate locked memory.\n");
         app_cleanup(&app);
         return 1;
     }
-    memset(app.inspected, 0, sizeof(*app.inspected));
+    memset(app.inspected_detail, 0, sizeof(*app.inspected_detail));
+    app.inspected = &app.inspected_detail->entry;
 
     if (!term_enter(&app.term)) {
         fprintf(stderr, "Fatal: failed to enter raw terminal mode.\n");

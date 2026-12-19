@@ -354,8 +354,10 @@ static void test_encstring_roundtrip_and_security(void) {
         }
         lockfast_secret_free(dec);
 
-        /* Wrong keys rejected */
-        ASSERT_TRUE(!bw_encstring_decrypt(wrong_key, mac_key, enc, enc_len, &dec, &dec_len));
+        /* Authentication rejects a wrong key pair or wrong MAC key. A wrong AES
+         * key with the correct MAC key can produce valid CBC padding by chance,
+         * so padding rejection alone is not an authentication guarantee. */
+        ASSERT_TRUE(!bw_encstring_decrypt(wrong_key, wrong_key, enc, enc_len, &dec, &dec_len));
         ASSERT_TRUE(!bw_encstring_decrypt(enc_key, wrong_key, enc, enc_len, &dec, &dec_len));
 
         /* Tamper Base64 characters in IV, CT, MAC parts */

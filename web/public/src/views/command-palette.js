@@ -1,446 +1,379 @@
-import { el, clear, mount } from '../dom.js';
-import { inlineSvgIcon, extractHost } from '../icons.js';
-import { createSquircleAvatar, classifyEntry } from '../format.js';
+import { clear, el, mount } from '../dom.js';
+import { createSquircleAvatar, formatTotpCode } from '../format.js';
+import { icon } from '../icons.js';
 
-function fuzzySubsequenceScore(text, query) {
-  if (!text || !query) return 0;
-  let ti = 0;
+function fuzzyScore(query, target) {
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return 10;
+  const t = (target || '').toLowerCase();
+  if (!t) return 0;
+  if (t.startsWith(q)) return 100;
+  const idx = t.indexOf(q);
+  if (idx >= 0) return 60 - Math.min(30, idx);
   let qi = 0;
-  let consecutive = 0;
-  let score = 0;
-
-  while (ti < text.length && qi < query.length) {
-    if (text[ti] === query[qi]) {
-      consecutive += 1;
-      score += 2 + consecutive * 2;
-      if (ti === 0 || text[ti - 1] === ' ' || text[ti - 1] === '.' || text[ti - 1] === '-' || text[ti - 1] === '@') {
-        score += 4;
-      }
-      qi += 1;
-    } else {
-      consecutive = 0;
-    }
-    ti += 1;
+  for (let i = 0; i < t.length && qi < q.length; i++) {
+    if (t[i] === q[qi]) qi++;
   }
-  return qi === query.length ? score : 0;
-}
-
-function scoreEntryMatch(entry, q) {
-  if (!q) return 100;
-  const title = (entry.title || '').toLowerCase();
-  const user = (entry.username || '').toLowerCase();
-  const domain = extractHost(entry.url || '').toLowerCase();
-  const url = (entry.url || '').toLowerCase();
-  const folder = (entry.folder || '').toLowerCase();
-
-  if (title === q) return 500;
-  if (title.startsWith(q)) return 420;
-  if (title.includes(` ${q}`)) return 370;
-  if (title.includes(q)) return 320;
-  if (user.startsWith(q) || domain.startsWith(q)) return 260;
-  if (user.includes(q) || domain.includes(q) || url.includes(q)) return 210;
-  if (folder.includes(q)) return 160;
-
-  const fuzzy = Math.max(
-    fuzzySubsequenceScore(title, q),
-    fuzzySubsequenceScore(user, q),
-    fuzzySubsequenceScore(domain, q),
-  );
-  return fuzzy > 0 ? Math.min(140, fuzzy) : 0;
-}
-
-function scoreActionMatch(action, q) {
-  if (!q) return 50;
-  const title = action.title.toLowerCase();
-  const sub = action.sub.toLowerCase();
-  const kw = (action.keywords || '').toLowerCase();
-
-  if (title.startsWith(q)) return 380;
-  if (title.includes(q)) return 300;
-  if (sub.includes(q) || kw.includes(q)) return 220;
-
-  const fuzzy = fuzzySubsequenceScore(title, q);
-  return fuzzy > 0 ? Math.min(120, fuzzy) : 0;
-}
-
-function createActionAvatar(iconName) {
-  return el(
-    'div',
-    { className: 'item-avatar item-avatar-sm item-avatar-action', ariaHidden: 'true' },
-    inlineSvgIcon(iconName || 'bolt', 'ico ico-xs'),
-  );
-}
-
-function formatFooterHint(keys, label) {
-  return el(
-    'span',
-    { className: 'palette-hint-chip' },
-    el('kbd', null, keys),
-    el('span', null, label),
-  );
+  return qi === q.length ? 25 : 0;
 }
 
 export function initQuickAccess({
   dialog,
-  getState,
-  onInspectEntry,
-  onCopyPassword,
-  onCopyTotp,
-  onRunAction,
+  getEntries,
+  getAuditMap,
+  getTotpMap,
+  isUnlocked,
+  onSelectEntry,
+  onCopyEntryField,
+  onAction,
+  onClose,
 }) {
-  if (!dialog) return null;
-
-  let matches = [];
-  let activeIdx = 0;
-  let lastFocusedEl = null;
-  let restoreFocusOnClose = true;
+  let activeTab = 'all'; // all | totp | commands
+  let activeIndex = 0;
+  let visibleResults = [];
 
   const input = el('input', {
     id: 'palette-input',
-    type: 'text',
-    inputMode: 'search',
-    role: 'combobox',
-    ariaExpanded: 'true',
-    ariaAutocomplete: 'list',
-    ariaControls: 'palette-results',
-    ariaLabel: 'Search Quick Access',
-    placeholder: 'Search items, domains, usernames, or commands…',
+    type: 'search',
+    placeholder: 'Search items, type > for commands, fav:, 2fa:, or tag:…',
     autocomplete: 'off',
     autocorrect: 'off',
     autocapitalize: 'none',
     spellcheck: 'false',
-    autofocus: true,
+    role: 'combobox',
+    'aria-autocomplete': 'list',
+    'aria-controls': 'palette-results',
+    'aria-expanded': 'true',
   });
 
-  const closeBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'palette-close-btn',
-      className: 'btn btn-ghost btn-xs',
-      ariaLabel: 'Close Quick Access',
-      onClick: () => close(true),
-    },
-    'Esc',
-  );
+  const tabsWrap = el('div', { className: 'qa-tabs', role: 'tablist', 'aria-label': 'Quick Access filter' });
+  const resultsList = el('div', { id: 'palette-results', className: 'palette-results', role: 'listbox', 'aria-label': 'Quick Access results' });
 
-  const resultsEl = el('div', {
-    id: 'palette-results',
-    className: 'palette-results',
-    role: 'listbox',
-    ariaLabel: 'Quick Access results',
-  });
-
-  const footerEl = el(
-    'div',
-    { className: 'palette-footer' },
-    formatFooterHint('↵', 'Open'),
-    formatFooterHint('⇧↵', 'Copy Password'),
-    formatFooterHint('⌥↵', 'Copy 2FA'),
-    formatFooterHint('Esc', 'Close'),
-  );
-
-  const box = el(
-    'div',
-    { className: 'palette-box' },
-    el('h1', { id: 'palette-title', className: 'visually-hidden' }, 'Quick Access'),
-    el(
-      'div',
-      { className: 'palette-input-row' },
-      inlineSvgIcon('search', 'ico palette-search-ico'),
-      input,
-      closeBtn,
-    ),
-    resultsEl,
-    footerEl,
-  );
-
-  clear(dialog);
-  mount(dialog, box);
-
-  const ACTIONS = [
-    { kind: 'action', id: 'act:new-login', icon: 'plus', title: 'New Login', sub: 'Add a login credential', kbd: 'a', keywords: 'create add login credential password', restoresFocus: false },
-    { kind: 'action', id: 'act:new-note', icon: 'note', title: 'New Secure Note', sub: 'Add an encrypted note', kbd: '', keywords: 'create add note memo', restoresFocus: false },
-    { kind: 'action', id: 'act:gen', icon: 'dice', title: 'Generate Password', sub: 'C11 CSPRNG password, passphrase & PIN', kbd: 'p', keywords: 'random generator passphrase pin', restoresFocus: false },
-    { kind: 'action', id: 'act:watchtower', icon: 'shield', title: 'Watchtower', sub: 'Security audit: weak, reused & HTTP', kbd: '', keywords: 'audit weak reused security health', restoresFocus: false },
-    { kind: 'action', id: 'act:totp', icon: 'clock', title: '2FA Codes', sub: 'Live TOTP authenticator dashboard', kbd: '', keywords: 'totp authenticator otp two-factor', restoresFocus: false },
-    { kind: 'action', id: 'act:lock', icon: 'lock', title: 'Lock Vault', sub: 'Lock vault and wipe agent DEK', kbd: 'L', keywords: 'lock close security wipe', restoresFocus: false },
-    { kind: 'action', id: 'act:theme', icon: 'bolt', title: 'Toggle Theme', sub: 'Switch between Light and Dark appearance', kbd: '', keywords: 'dark light theme color appearance', restoresFocus: true },
-    { kind: 'action', id: 'act:favorites', icon: 'star', title: 'Show Favorites', sub: 'Filter starred vault items', kbd: '', keywords: 'starred favorites filter', restoresFocus: false },
-    { kind: 'action', id: 'act:xfer', icon: 'transfer', title: 'Import & Export', sub: 'Bitwarden JSON, Proton PGP, CSV, Lockfast', kbd: '', keywords: 'import export backup migrate', restoresFocus: false },
-    { kind: 'action', id: 'act:emerg', icon: 'lifebuoy', title: 'Emergency Kit', sub: 'Shamir M-of-N shares & DEK rotation', kbd: '', keywords: 'shamir recovery backup kit keyslots', restoresFocus: false },
-    { kind: 'action', id: 'act:settings', icon: 'settings', title: 'Open Settings', sub: 'Auto-lock timer, master password & diagnostics', kbd: '', keywords: 'settings preferences master password', restoresFocus: false },
+  const tabDefs = [
+    ['all', 'All Items'],
+    ['totp', '2FA Codes'],
+    ['commands', 'Commands'],
   ];
+  const tabBtns = new Map();
+  for (const [key, label] of tabDefs) {
+    const btn = el('button', {
+      type: 'button',
+      role: 'tab',
+      className: `qa-tab${activeTab === key ? ' active' : ''}`,
+      'aria-selected': activeTab === key ? 'true' : 'false',
+      textContent: label,
+      onClick: () => {
+        activeTab = key;
+        refresh();
+        input.focus();
+      },
+    });
+    tabBtns.set(key, btn);
+    tabsWrap.appendChild(btn);
+  }
 
-  function buildResults() {
-    const state = getState();
-    const allEntries = state.allEntries || [];
-    const auditMap = state.auditCache?.itemsMap || null;
-    const q = input.value.trim().toLowerCase();
-
-    const matchedEntries = allEntries
-      .map((entry) => ({ entry, score: scoreEntryMatch(entry, q) }))
-      .filter((x) => x.score > 0)
-      .sort((a, b) => (q ? b.score - a.score : 0) || (b.entry.updatedAt || 0) - (a.entry.updatedAt || 0))
-      .slice(0, q ? 12 : 8)
-      .map((x) => ({
-        kind: 'entry',
-        entry: x.entry,
-        auditInfo: auditMap ? auditMap.get(x.entry.id) || null : null,
-      }));
-
-    const matchedActions = ACTIONS
-      .map((action) => ({ action, score: scoreActionMatch(action, q) }))
-      .filter((x) => x.score > 0)
-      .sort((a, b) => (q ? b.score - a.score : 0))
-      .map((x) => x.action);
-
-    matches = [...matchedEntries, ...matchedActions];
-    activeIdx = matches.length === 0 ? -1 : Math.min(Math.max(0, activeIdx), matches.length - 1);
-
-    clear(resultsEl);
-    if (matches.length === 0) {
-      input.removeAttribute('aria-activedescendant');
-      mount(
-        resultsEl,
-        el(
-          'div',
-          { className: 'palette-empty' },
-          el('p', { className: 'muted' }, 'No matching items or actions.'),
-        ),
+  function buildCommandsList() {
+    const unlocked = isUnlocked();
+    const list = [
+      { id: 'cmd-theme', title: 'Toggle Light / Dark Theme', sub: 'Appearance · Cycles Light / Dark / System', icon: 'settings', run: () => onAction('toggle-theme') },
+      { id: 'cmd-gen', title: 'Open Password & Passphrase Generator', sub: 'Tools · Generate random passwords, passphrases, or PINs', icon: 'dice', run: () => onAction('open-generator') },
+      { id: 'cmd-help', title: 'Keyboard Shortcuts', sub: 'Help · View single-key and palette shortcuts', icon: 'bolt', run: () => onAction('open-help') },
+    ];
+    if (unlocked) {
+      list.unshift(
+        { id: 'cmd-new-login', title: 'New Login Item', sub: 'Create login · Shortcut: a', icon: 'plus', run: () => onAction('new-login') },
+        { id: 'cmd-new-note', title: 'New Secure Note', sub: 'Create multi-line encrypted note', icon: 'note', run: () => onAction('new-note') },
+        { id: 'cmd-wt', title: 'Open Watchtower Security Audit', sub: 'Check weak, reused, stale passwords & 2FA', icon: 'shield', run: () => onAction('open-watchtower') },
+        { id: 'cmd-2fa', title: 'Open 2FA Verification Codes', sub: 'View live authenticator codes', icon: 'clock', run: () => onAction('open-totp') },
+        { id: 'cmd-transfer', title: 'Import or Export Vault (.1pux, CSV, Bitwarden, Proton)', sub: 'Backup & cross-platform migration', icon: 'transfer', run: () => onAction('open-transfer') },
+        { id: 'cmd-emergency', title: 'Emergency Recovery Kit & Shamir Keyslots', sub: 'Manage GF(2⁸) shares or rotate DEK', icon: 'lifebuoy', run: () => onAction('open-emergency') },
+        { id: 'cmd-settings', title: 'Vault Settings & Master Password', sub: 'Theme, density, idle lock, diagnostics', icon: 'settings', run: () => onAction('open-settings') },
+        { id: 'cmd-lock', title: 'Lock Vault Immediately', sub: 'Wipe DEK from lockfast-agent & clear UI · Shortcut: L', icon: 'lock', run: () => onAction('lock-vault') }
       );
+    }
+    return list;
+  }
+
+  function computeResults() {
+    const raw = input.value.trim();
+    const isCmdPrefix = raw.startsWith('>');
+    const cleanQ = isCmdPrefix ? raw.slice(1).trim() : raw;
+    const lowerQ = cleanQ.toLowerCase();
+
+    if (activeTab === 'commands' || isCmdPrefix) {
+      return buildCommandsList()
+        .map((c) => ({ kind: 'command', score: fuzzyScore(cleanQ, `${c.title} ${c.sub}`), data: c }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score);
+    }
+
+    if (!isUnlocked()) {
+      return buildCommandsList()
+        .map((c) => ({ kind: 'command', score: fuzzyScore(cleanQ, `${c.title} ${c.sub}`), data: c }))
+        .filter((x) => x.score > 0);
+    }
+
+    let entries = (getEntries() || []).filter((e) => !e.trashedAt && !e.archived);
+    const auditMap = getAuditMap();
+    const totpMap = getTotpMap();
+
+    let effectiveQ = lowerQ;
+    if (lowerQ.startsWith('fav:')) {
+      entries = entries.filter((e) => e.favorite);
+      effectiveQ = lowerQ.slice(4).trim();
+    } else if (lowerQ.startsWith('2fa:') || activeTab === 'totp') {
+      entries = entries.filter((e) => auditMap?.get(e.id)?.hasTotp || totpMap?.has(e.id));
+      if (lowerQ.startsWith('2fa:')) effectiveQ = lowerQ.slice(4).trim();
+    } else if (lowerQ.startsWith('tag:')) {
+      const t = lowerQ.slice(4).trim();
+      entries = entries.filter((e) => Array.isArray(e.tags) && e.tags.some((tg) => tg.toLowerCase().includes(t)));
+      effectiveQ = '';
+    } else if (lowerQ.startsWith('folder:')) {
+      const f = lowerQ.slice(7).trim();
+      entries = entries.filter((e) => (e.folder || '').toLowerCase().includes(f));
+      effectiveQ = '';
+    }
+
+    const out = entries
+      .map((e) => {
+        const hay = `${e.title || ''} ${e.username || ''} ${e.url || ''} ${e.folder || ''} ${(e.tags || []).join(' ')}`;
+        const score = effectiveQ ? fuzzyScore(effectiveQ, hay) + (e.favorite ? 8 : 0) : e.favorite ? 30 : 10;
+        return { kind: 'entry', score, data: e };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 32);
+
+    if (cleanQ && out.length < 6) {
+      const cmdMatches = buildCommandsList()
+        .map((c) => ({ kind: 'command', score: fuzzyScore(cleanQ, c.title) - 10, data: c }))
+        .filter((x) => x.score > 10);
+      out.push(...cmdMatches.slice(0, 4));
+    }
+    return out;
+  }
+
+  function renderResults() {
+    clear(resultsList);
+    if (visibleResults.length === 0) {
+      resultsList.appendChild(
+        el('div', { className: 'palette-empty muted', textContent: 'No matching vault entries or commands.' })
+      );
+      input.removeAttribute('aria-activedescendant');
       return;
     }
 
-    const nodes = [];
-    let renderedEntriesHeader = false;
-    let renderedActionsHeader = false;
+    activeIndex = Math.max(0, Math.min(activeIndex, visibleResults.length - 1));
+    const totpMap = getTotpMap();
+    const auditMap = getAuditMap();
 
-    matches.forEach((item, idx) => {
-      if (item.kind === 'entry' && !renderedEntriesHeader) {
-        renderedEntriesHeader = true;
-        nodes.push(el('div', { className: 'palette-group-label', ariaHidden: 'true' }, 'Vault Items'));
-      } else if (item.kind === 'action' && !renderedActionsHeader) {
-        renderedActionsHeader = true;
-        nodes.push(el('div', { className: 'palette-group-label', ariaHidden: 'true' }, 'Actions'));
-      }
-
-      const isSelected = idx === activeIdx;
-      const optId = `palette-opt-${idx}`;
+    visibleResults.forEach((item, idx) => {
+      const isSelected = idx === activeIndex;
+      const optId = `qa-opt-${idx}`;
       if (isSelected) input.setAttribute('aria-activedescendant', optId);
 
-      if (item.kind === 'entry') {
-        const entry = item.entry;
-        const aInfo = item.auditInfo;
-        const kind = classifyEntry(entry, aInfo);
-        const typeLabel = kind === 'passkey' ? 'Passkey' : kind === 'note' ? 'Secure Note' : 'Login';
-        const av = createSquircleAvatar({ entry, auditInfo: aInfo, sizeClass: 'item-avatar-sm' });
-        const domain = extractHost(entry.url || '');
-        const subParts = [entry.username, domain].filter(Boolean);
-        const subText = subParts.join(' · ') || entry.folder || typeLabel;
-
-        const badges = [];
-        if (aInfo?.hasTotp) {
-          badges.push(
+      if (item.kind === 'command') {
+        const cmd = item.data;
+        resultsList.appendChild(
+          el(
+            'div',
+            {
+              id: optId,
+              role: 'option',
+              tabindex: '-1',
+              className: `palette-row${isSelected ? ' active' : ''}`,
+              'aria-selected': isSelected ? 'true' : 'false',
+              onClick: () => runResult(item),
+            },
+            el('div', { className: 'palette-cmd-icon' }, icon(cmd.icon, 'ico ico-sm')),
             el(
-              'span',
-              { className: 'palette-mini-badge', dataset: { kind: 'totp' }, title: '2FA configured (Alt+Enter to copy)' },
-              inlineSvgIcon('clock', 'ico ico-xs'),
-              el('span', null, '2FA'),
+              'div',
+              { className: 'palette-row-body' },
+              el('strong', { textContent: cmd.title }),
+              el('span', { className: 'muted', textContent: cmd.sub })
             ),
-          );
-        }
-        if (aInfo?.hasPasskey && kind !== 'passkey') {
-          badges.push(
-            el(
-              'span',
-              { className: 'palette-mini-badge', dataset: { kind: 'passkey' }, title: 'Passkey stored' },
-              inlineSvgIcon('passkey', 'ico ico-xs'),
-            ),
-          );
-        }
-        badges.push(el('span', { className: 'palette-type-pill' }, typeLabel));
+            el('span', { className: 'palette-type-tag', textContent: 'Command' })
+          )
+        );
+        return;
+      }
 
-        nodes.push(
+      const entry = item.data;
+      const totp = totpMap?.get(entry.id);
+      const aud = auditMap?.get(entry.id);
+      const copyActions = [];
+      if (entry.username) {
+        copyActions.push(
           el(
             'button',
             {
-              id: optId,
               type: 'button',
-              className: 'palette-item',
-              role: 'option',
-              dataset: { kind: 'entry', index: String(idx) },
-              ariaSelected: isSelected ? 'true' : 'false',
-              onMouseEnter: () => setActiveIndex(idx, false),
-              onClick: () => executeItem(item),
+              className: 'qa-quick-btn',
+              tabindex: -1,
+              title: 'Copy Username',
+              onClick: (e) => {
+                e.stopPropagation();
+                onCopyEntryField(entry.id, 'username', entry);
+                close();
+              },
             },
-            el(
-              'div',
-              { className: 'palette-item-left' },
-              av,
-              el(
-                'div',
-                { className: 'entry-text-col' },
-                el('span', { className: 'entry-title' }, entry.title || `#${entry.id}`),
-                el('span', { className: 'entry-subtitle' }, subText),
-              ),
-            ),
-            el('div', { className: 'palette-item-right', ariaHidden: 'true' }, ...badges),
-          ),
+            'User'
+          )
         );
-      } else {
-        nodes.push(
+      }
+      if (aud?.hasPassword) {
+        copyActions.push(
           el(
             'button',
             {
-              id: optId,
               type: 'button',
-              className: 'palette-item',
-              role: 'option',
-              dataset: { kind: 'action', index: String(idx) },
-              ariaSelected: isSelected ? 'true' : 'false',
-              onMouseEnter: () => setActiveIndex(idx, false),
-              onClick: () => executeItem(item),
+              className: 'qa-quick-btn qa-primary',
+              tabindex: -1,
+              title: 'Copy Password',
+              onClick: (e) => {
+                e.stopPropagation();
+                onCopyEntryField(entry.id, 'password', entry);
+                close();
+              },
             },
-            el(
-              'div',
-              { className: 'palette-item-left' },
-              createActionAvatar(item.icon),
-              el(
-                'div',
-                { className: 'entry-text-col' },
-                el('span', { className: 'entry-title' }, item.title),
-                el('span', { className: 'entry-subtitle' }, item.sub),
-              ),
-            ),
-            el(
-              'div',
-              { className: 'palette-item-right', ariaHidden: 'true' },
-              item.kbd ? el('kbd', null, item.kbd) : el('span', { className: 'palette-type-pill' }, 'Action'),
-            ),
-          ),
+            'Pass'
+          )
         );
       }
-    });
-
-    mount(resultsEl, nodes);
-  }
-
-  function setActiveIndex(nextIdx, scroll = true) {
-    if (matches.length === 0) return;
-    const bounded = ((nextIdx % matches.length) + matches.length) % matches.length;
-    activeIdx = bounded;
-    const optionButtons = resultsEl.querySelectorAll('.palette-item');
-    optionButtons.forEach((btn, i) => {
-      const active = i === bounded;
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-      if (active) {
-        input.setAttribute('aria-activedescendant', btn.id);
-        if (scroll) btn.scrollIntoView({ block: 'nearest' });
+      if (totp) {
+        copyActions.push(
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'qa-quick-btn qa-totp',
+              tabindex: -1,
+              title: 'Copy 2FA Code',
+              textContent: formatTotpCode(totp.totpCode),
+              onClick: (e) => {
+                e.stopPropagation();
+                onCopyEntryField(entry.id, 'totp', entry);
+                close();
+              },
+            }
+          )
+        );
       }
+
+      resultsList.appendChild(
+        el(
+          'div',
+          {
+            id: optId,
+            role: 'option',
+            tabindex: '-1',
+            className: `palette-row${isSelected ? ' active' : ''}`,
+            'aria-selected': isSelected ? 'true' : 'false',
+            onClick: () => runResult(item),
+          },
+          createSquircleAvatar({ entry, auditInfo: aud }),
+          el(
+            'div',
+            { className: 'palette-row-body' },
+            el('strong', { textContent: entry.title || 'Untitled' }),
+            el('span', { className: 'muted', textContent: entry.username || entry.url || entry.folder || 'Vault Item' })
+          ),
+          copyActions.length > 0 ? el('div', { className: 'qa-row-actions' }, ...copyActions) : null
+        )
+      );
     });
   }
 
-  function close(restoreFocus = true) {
-    restoreFocusOnClose = restoreFocus;
-    if (dialog.open) dialog.close();
-  }
-
-  function executeItem(item) {
+  function runResult(item) {
+    close();
     if (!item) return;
-    if (item.kind === 'entry') {
-      close(false);
-      onInspectEntry(item.entry.id);
+    if (item.kind === 'command') {
+      item.data.run();
+    } else if (activeTab === 'totp' || input.value.trim().toLowerCase().startsWith('2fa:')) {
+      onCopyEntryField(item.data.id, 'totp', item.data);
     } else {
-      close(Boolean(item.restoresFocus));
-      onRunAction(item.id);
+      onSelectEntry(item.data.id);
     }
   }
 
-  function open() {
-    lastFocusedEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    restoreFocusOnClose = true;
-    input.value = '';
-    activeIdx = 0;
-    buildResults();
-    if (!dialog.open) dialog.showModal();
-    input.focus();
-  }
-
-  dialog.addEventListener('cancel', () => {
-    restoreFocusOnClose = true;
-  });
-
-  dialog.addEventListener('close', () => {
-    if (restoreFocusOnClose && lastFocusedEl && lastFocusedEl.isConnected) {
-      requestAnimationFrame(() => {
-        if (lastFocusedEl && lastFocusedEl.isConnected && !document.querySelector('dialog[open]')) {
-          lastFocusedEl.focus();
-        }
-      });
+  function refresh() {
+    for (const [k, btn] of tabBtns) {
+      const sel = activeTab === k;
+      btn.classList.toggle('active', sel);
+      btn.setAttribute('aria-selected', sel ? 'true' : 'false');
     }
-    restoreFocusOnClose = true;
-  });
+    visibleResults = computeResults();
+    renderResults();
+  }
 
   input.addEventListener('input', () => {
-    activeIdx = 0;
-    buildResults();
+    activeIndex = 0;
+    refresh();
   });
 
   dialog.addEventListener('keydown', (e) => {
-    const key = e.key;
-    if (key === 'Escape') {
+    if (e.isComposing) return;
+    if (e.key === 'ArrowDown') {
       e.preventDefault();
-      close(true);
-      return;
-    }
-
-    const isCtrlN = e.ctrlKey && !e.metaKey && !e.altKey && key.toLowerCase() === 'n';
-    const isCtrlP = e.ctrlKey && !e.metaKey && !e.altKey && key.toLowerCase() === 'p';
-
-    if (key === 'ArrowDown' || isCtrlN) {
-      e.preventDefault();
-      if (matches.length > 0) setActiveIndex(activeIdx + 1, true);
-      return;
-    }
-
-    if (key === 'ArrowUp' || isCtrlP) {
-      e.preventDefault();
-      if (matches.length > 0) setActiveIndex(activeIdx - 1, true);
-      return;
-    }
-
-    if (key === 'Enter') {
-      const sel = matches[activeIdx];
-      if (!sel) return;
-      e.preventDefault();
-      if (e.shiftKey && sel.kind === 'entry') {
-        close(true);
-        onCopyPassword(sel.entry.id);
-      } else if (e.altKey && sel.kind === 'entry') {
-        close(true);
-        onCopyTotp(sel.entry.id);
-      } else {
-        executeItem(sel);
+      if (visibleResults.length > 0) {
+        activeIndex = (activeIndex + 1) % visibleResults.length;
+        renderResults();
+        resultsList.children[activeIndex]?.scrollIntoView({ block: 'nearest' });
       }
-      return;
-    }
-
-    if ((e.ctrlKey || e.metaKey) && key.toLowerCase() === 'c') {
-      const sel = matches[activeIdx];
-      if (sel && sel.kind === 'entry' && !window.getSelection()?.toString()) {
-        e.preventDefault();
-        close(true);
-        onCopyPassword(sel.entry.id);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (visibleResults.length > 0) {
+        activeIndex = (activeIndex - 1 + visibleResults.length) % visibleResults.length;
+        renderResults();
+        resultsList.children[activeIndex]?.scrollIntoView({ block: 'nearest' });
+      }
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      if (visibleResults[activeIndex]) {
+        runResult(visibleResults[activeIndex]);
       }
     }
   });
 
-  return {
-    open,
-    close,
-    refresh: () => {
-      if (dialog.open) buildResults();
-    },
-  };
+  clear(dialog);
+  mount(
+    dialog,
+    el(
+      'div',
+      { className: 'palette-shell' },
+      el('h1', { id: 'palette-title', className: 'visually-hidden', textContent: 'Quick Access Command Palette' }),
+      el('div', { className: 'palette-search-row' }, icon('search', 'ico ico-sm'), input),
+      tabsWrap,
+      resultsList,
+      el(
+        'div',
+        { className: 'palette-footer muted' },
+        el('span', null, el('kbd', null, '↑ ↓'), ' Navigate'),
+        el('span', null, el('kbd', null, 'Enter'), ' Open'),
+        el('span', null, el('kbd', null, '>'), ' Commands'),
+        el('span', null, el('kbd', null, '2fa:'), ' Quick 2FA'),
+        el('span', null, el('kbd', null, 'Esc'), ' Close')
+      )
+    )
+  );
+
+  function open(initialMode = 'all') {
+    activeTab = initialMode;
+    input.value = '';
+    activeIndex = 0;
+    refresh();
+    if (!dialog.open) dialog.showModal();
+    requestAnimationFrame(() => input.focus());
+  }
+
+  function close() {
+    if (dialog.open) dialog.close();
+    onClose?.();
+  }
+
+  dialog.addEventListener('close', () => {
+    onClose?.();
+  });
+
+  return { open, close, refresh };
 }

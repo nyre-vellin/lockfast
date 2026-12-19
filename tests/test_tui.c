@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE
 
 #include "crypto.h"
+#include "model.h"
 #include "term.h"
 #include "tui_util.h"
 #include "vault.h"
@@ -347,6 +348,36 @@ static void test_tui_wrapped_field_segmentation(void) {
     printf("PASS: test_tui_wrapped_field_segmentation\n");
 }
 
+static void test_tui_canonical_queries_and_categories(void) {
+    VaultSummary rows[3];
+    memset(rows, 0, sizeof(rows));
+    rows[0].id = 1;
+    snprintf(rows[0].title, sizeof(rows[0].title), "Prod DB");
+    snprintf(rows[0].folder, sizeof(rows[0].folder), "Infra");
+    rows[1].id = 2;
+    snprintf(rows[1].title, sizeof(rows[1].title), "Hardware Wallet");
+    rows[2].id = 3;
+    snprintf(rows[2].title, sizeof(rows[2].title), "Old Server");
+
+    const char *m0 = "{\"itemType\":\"database\",\"favorite\":true,\"tags\":[\"prod\",\"sql\"]}";
+    const char *m1 = "{\"itemType\":\"crypto_wallet\",\"tags\":[\"cold\"]}";
+    const char *m2 = "{\"itemType\":\"server\",\"archived\":true,\"tags\":[\"prod\"]}";
+
+    ModelQuery mq;
+    model_query_parse("type:database tag:prod is:favorite", &mq);
+    ASSERT_TRUE(model_query_matches(&mq, &rows[0], m0, true, false));
+    ASSERT_TRUE(!model_query_matches(&mq, &rows[1], m1, false, false));
+    ASSERT_TRUE(!model_query_matches(&mq, &rows[2], m2, false, false));
+
+    model_query_parse("status:archived tag:prod", &mq);
+    ASSERT_TRUE(!model_query_matches(&mq, &rows[0], m0, true, false));
+    ASSERT_TRUE(model_query_matches(&mq, &rows[2], m2, false, false));
+
+    ASSERT_TRUE(model_category_find("crypto_wallet") != NULL);
+    ASSERT_TRUE(strcmp(model_category_normalize("ssh key"), "ssh") == 0);
+    printf("PASS: test_tui_canonical_queries_and_categories\n");
+}
+
 int main(void) {
     if (!setlocale(LC_CTYPE, "C.UTF-8")) {
         (void)setlocale(LC_CTYPE, "");
@@ -356,6 +387,7 @@ int main(void) {
     test_term_parse_key_seq();
     test_tui_summary_filter_and_helpers();
     test_tui_wrapped_field_segmentation();
+    test_tui_canonical_queries_and_categories();
     printf("ALL TUI TESTS PASSED\n");
     return 0;
 }

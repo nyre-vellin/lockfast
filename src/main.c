@@ -4,8 +4,11 @@
 #include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
+#include "json_mini.h"
+#include "model.h"
 #include "runtime.h"
 #include "sandbox.h"
+#include "service.h"
 #include "session.h"
 #include "sss.h"
 #include "totp.h"
@@ -58,6 +61,11 @@ static volatile sig_atomic_t g_term_signal = 0;
 static bool g_timed_out = false;
 static int g_idle_timeout_sec = DEFAULT_IDLE_TIMEOUT_SEC;
 static LockfastSession *g_active_session = NULL;
+static bool g_prompt_to_stderr = false;
+
+static FILE *cli_prompt_out(void) {
+    return g_prompt_to_stderr ? stderr : stdout;
+}
 
 #ifndef _WIN32
 static int g_sig_pipe[2] = {-1, -1};
@@ -461,8 +469,8 @@ static InputStatus read_password(const char *prompt, char *buf, size_t size) {
     }
     buf[0] = '\0';
 
-    printf("%s", prompt);
-    fflush(stdout);
+    fprintf(cli_prompt_out(), "%s", prompt);
+    fflush(cli_prompt_out());
 
 #ifdef _WIN32
     size_t idx = 0;
@@ -470,7 +478,7 @@ static InputStatus read_password(const char *prompt, char *buf, size_t size) {
     int ch;
     while ((ch = _getch()) != '\r' && ch != '\n' && ch != EOF) {
         if (ch == 3) {
-            printf("\n");
+            fputc('\n', cli_prompt_out());
             crypto_wipe(buf, size);
             return INPUT_INTERRUPTED;
         }
@@ -490,7 +498,7 @@ static InputStatus read_password(const char *prompt, char *buf, size_t size) {
             }
         }
     }
-    printf("\n");
+    fputc('\n', cli_prompt_out());
     if (ch == EOF && idx == 0 && !overflow) {
         return INPUT_EOF;
     }
@@ -545,7 +553,7 @@ static InputStatus read_password(const char *prompt, char *buf, size_t size) {
     }
     (void)sigprocmask(SIG_SETMASK, &orig_sigs, NULL);
 
-    printf("\n");
+    fputc('\n', cli_prompt_out());
     return status;
 #endif
 }
@@ -762,7 +770,28 @@ static bool handle_add(LockfastSession *session) {
     }
 
     int64_t new_id = 0;
-    bool saved = session_add_entry(session, entry, &new_id);
+    ServiceItemInput svc_in;
+    memset(&svc_in, 0, sizeof(svc_in));
+    svc_in.has_title = true;
+    svc_in.title = entry->title;
+    svc_in.has_username = true;
+    svc_in.username = entry->username;
+    svc_in.has_url = true;
+    svc_in.url = entry->url;
+    svc_in.has_folder = true;
+    svc_in.folder = entry->folder;
+    svc_in.has_collection = true;
+    svc_in.collection = entry->collection;
+    svc_in.has_password = true;
+    svc_in.password = entry->password;
+    svc_in.has_notes = true;
+    svc_in.notes = entry->notes;
+    svc_in.has_totp = true;
+    svc_in.totp = entry->totp;
+    ServiceStatus svc_st = SVC_OK;
+    char svc_err[256] = {0};
+    bool saved = service_save_item(session, 0, NULL, &svc_in, &new_id, NULL, 0U,
+                                   &svc_st, svc_err, sizeof(svc_err));
     if (saved) {
         printf("Saved '");
         print_sanitized(entry->title);
@@ -771,7 +800,7 @@ static bool handle_add(LockfastSession *session) {
             keep_running = present_secret_password(entry->password);
         }
     } else {
-        printf("Error: could not save entry.\n");
+        printf("Error: %s\n", svc_err[0] != '\0' ? svc_err : "could not save entry.");
     }
 
     if (g_term_signal != 0 || g_timed_out) {
@@ -971,10 +1000,12 @@ static bool handle_edit(LockfastSession *session) {
     memset(upd, 0, sizeof(*upd));
 
     bool keep_running = true;
+    char orig_rev[DB_REVISION_CAP] = {0};
     if (!session_get_entry(session, id, cur)) {
         printf("Entry #%" PRId64 " not found or decryption failed.\n", id);
         goto cleanup;
     }
+    (void)db_entry_revision(session->db, id, orig_rev);
 
     upd->id = cur->id;
     memcpy(&upd->passkey, &cur->passkey, sizeof(upd->passkey));
@@ -997,7 +1028,8 @@ static bool handle_edit(LockfastSession *session) {
     }
 
     bool generated = false;
-    if (choice[0] == 'y' || choice[0] == 'Y') {
+    bool pw_updated = (choice[0] == 'y' || choice[0] == 'Y');
+    if (pw_updated) {
         printf("Generate strong random password? [Y/n]: ");
         fflush(stdout);
         st = read_line(choice, sizeof(choice));
@@ -1023,10 +1055,12 @@ static bool handle_edit(LockfastSession *session) {
         goto cleanup;
     }
 
+    bool totp_updated = false;
     if (cur->totp[0] == '\0') {
         if (!prompt_totp_spec(upd->totp, sizeof(upd->totp), &keep_running)) {
             goto cleanup;
         }
+        totp_updated = (upd->totp[0] != '\0');
     } else {
         printf("TOTP is configured. [k] Keep  [u] Update  [c] Clear: ");
         fflush(stdout);
@@ -1039,15 +1073,38 @@ static bool handle_edit(LockfastSession *session) {
             if (!prompt_totp_spec(upd->totp, sizeof(upd->totp), &keep_running)) {
                 goto cleanup;
             }
+            totp_updated = true;
         } else if (choice[0] == 'c' || choice[0] == 'C') {
             upd->totp[0] = '\0';
+            totp_updated = true;
         } else {
             memcpy(upd->totp, cur->totp, sizeof(upd->totp));
         }
     }
 
-    bool updated = false;
-    if (session_update_entry(session, upd, &updated) && updated) {
+    ServiceItemInput svc_in;
+    memset(&svc_in, 0, sizeof(svc_in));
+    svc_in.has_title = true;
+    svc_in.title = upd->title;
+    svc_in.has_username = true;
+    svc_in.username = upd->username;
+    svc_in.has_url = true;
+    svc_in.url = upd->url;
+    svc_in.has_folder = true;
+    svc_in.folder = upd->folder;
+    svc_in.has_collection = true;
+    svc_in.collection = upd->collection;
+    svc_in.has_password = pw_updated;
+    svc_in.password = upd->password;
+    svc_in.has_notes = (strcmp(cur->notes, upd->notes) != 0);
+    svc_in.notes = upd->notes;
+    svc_in.has_totp = totp_updated;
+    svc_in.totp = upd->totp;
+
+    ServiceStatus svc_st = SVC_OK;
+    char svc_err[256] = {0};
+    if (service_save_item(session, upd->id, orig_rev[0] != '\0' ? orig_rev : NULL,
+                          &svc_in, NULL, NULL, 0U, &svc_st, svc_err, sizeof(svc_err))) {
         printf("Updated entry #%" PRId64 " ('", upd->id);
         print_sanitized(upd->title);
         printf("').\n");
@@ -1055,7 +1112,7 @@ static bool handle_edit(LockfastSession *session) {
             keep_running = present_secret_password(upd->password);
         }
     } else {
-        printf("Error: could not update entry #%" PRId64 ".\n", upd->id);
+        printf("Error: %s\n", svc_err[0] != '\0' ? svc_err : "could not update entry.");
     }
 
 cleanup:
@@ -1249,9 +1306,15 @@ cleanup:
 
 typedef enum {
     CMD_INTERACTIVE = 0,
+    CMD_SCHEMA,
     CMD_GEN,
+    CMD_LIST,
     CMD_GET,
     CMD_TOTP,
+    CMD_ADD,
+    CMD_EDIT,
+    CMD_ITEM,
+    CMD_MIGRATE,
     CMD_EXPORT,
     CMD_IMPORT,
     CMD_AGENT,
@@ -1293,10 +1356,32 @@ typedef struct {
     bool            show_help;
     bool            show_version;
     bool            reveal;
+    bool            json_out;
     bool            no_agent;
     bool            no_sandbox;
     int             gen_len;
     const char     *target;
+    const char     *item_action;
+    const char     *opt_title;
+    const char     *opt_user;
+    const char     *opt_url;
+    const char     *opt_folder;
+    const char     *opt_collection;
+    const char     *opt_password;
+    const char     *opt_notes;
+    const char     *opt_totp;
+    const char     *opt_type;
+    const char     *opt_tags;
+    const char     *opt_expected_rev;
+    const char     *opt_backup;
+    bool            opt_gen_pass;
+    bool            opt_clear_pass;
+    bool            opt_clear_totp;
+    bool            opt_fav_set;
+    bool            opt_fav_val;
+    bool            opt_arch_set;
+    bool            opt_arch_val;
+    bool            opt_yes;
     CliTransferFmt  xfer_fmt;
     AgentSubCmd     agent_sub;
     EmergencySubCmd em_sub;
@@ -1903,10 +1988,21 @@ static bool handle_import(LockfastSession *session) {
 static void print_usage(const char *prog) {
     printf("Usage:\n");
     printf("  %s [OPTIONS]                       Launch interactive vault session\n", prog);
-    printf("  %s gen [length] [--reveal]         Generate random password (%d..%d, default %d)\n",
+    printf("  %s schema [--json]                 Emit canonical v%u item/field JSON schema\n", prog, MODEL_SCHEMA_VERSION);
+    printf("  %s gen [length] [--reveal] [--json] Generate random password (%d..%d, default %d)\n",
            prog, GEN_PASS_MIN, GEN_PASS_MAX, GEN_PASS_DEFAULT);
-    printf("  %s get <query> [--reveal]          Copy (or reveal) password for single match\n", prog);
-    printf("  %s totp <query> [--reveal]         Copy (or reveal) TOTP code for single match\n", prog);
+    printf("  %s list [query] [--json]           List items matching canonical query (e.g. type:login tag:work)\n", prog);
+    printf("  %s get <id|uuid|query> [--reveal] [--json]\n", prog);
+    printf("                                     Copy password (or output JSON details with --json)\n");
+    printf("  %s totp <id|uuid|query> [--reveal] [--json]\n", prog);
+    printf("                                     Copy (or reveal) TOTP code for single match\n");
+    printf("  %s add --title <T> [FIELDS] [--json]\n", prog);
+    printf("                                     Create item (--category, --username, --password|--generate, --url, --folder, --collection, --tags, --totp, --notes, --favorite)\n");
+    printf("  %s edit <id|uuid|query> [FIELDS] [--expected-rev REV] [--json]\n", prog);
+    printf("                                     Update item atomically (supports --clear-password, --clear-totp, --no-favorite)\n");
+    printf("  %s item <id|uuid|query> <archive|unarchive|trash|restore|delete> [--expected-rev REV] [--yes] [--json]\n", prog);
+    printf("                                     Transition item lifecycle state or permanently delete\n");
+    printf("  %s migrate [--backup PATH] [--json] Verify backup round-trip and migrate vault to ext schema v4\n", prog);
     printf("  %s export <file> [--format lockfast|bitwarden-json|bitwarden-enc-json|bitwarden-org-json|bitwarden-org-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n", prog);
     printf("                                     Export encrypted .lockfast (default), Bitwarden Personal/Org JSON, or Proton Pass PGP/ZIP/JSON\n");
     printf("  %s import <file> [--format lockfast|csv|bitwarden-json|bitwarden-enc-json|proton-pgp-zip|proton-pgp|proton-zip|proton-json]\n", prog);
@@ -1922,7 +2018,8 @@ static void print_usage(const char *prog) {
     printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/lockfast/vault.db)\n");
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
-    printf("  --reveal             Print generated/fetched secret to stdout instead of clipboard\n");
+    printf("  --reveal             Reveal/include secret values on stdout instead of clipboard\n");
+    printf("  --json               Emit machine-readable JSON on stdout (exit codes: 0 ok, 1 err, 2 invalid, 3 locked, 4 not_found, 5 conflict)\n");
     printf("  --format <type>      Transfer format: lockfast, csv (import), bitwarden-json, bitwarden-enc-json, bitwarden-org-json, bitwarden-org-enc-json, proton-pgp-zip, proton-pgp, proton-zip, or proton-json\n");
     printf("  --threshold <M>      Threshold shares required for 'emergency setup' (1 or 2..%u, default: 2)\n", SSS_MAX_SHARES);
     printf("  --shares <N>         Total shares generated by 'emergency setup' (1 or 2..%u, default: 3)\n", SSS_MAX_SHARES);
@@ -1932,6 +2029,19 @@ static void print_usage(const char *prog) {
     printf("  --no-sandbox         Disable Linux Landlock sandbox (or set LOCKFAST_NO_SANDBOX=1)\n");
     printf("  -V, --version        Show version information and exit\n");
     printf("  -h, --help           Show this help message and exit\n");
+}
+
+static const char *parse_str_flag_val(int argc, char **argv, int *io_i, const char *flag, size_t prefix_len) {
+    const char *arg = argv[*io_i];
+    if (arg[prefix_len - 1U] == '=') {
+        return arg + prefix_len;
+    }
+    if (*io_i + 1 >= argc) {
+        fprintf(stderr, "Option %s requires a value.\n", flag);
+        return NULL;
+    }
+    (*io_i)++;
+    return argv[*io_i];
 }
 
 static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
@@ -1956,7 +2066,7 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
     }
     out_opts->no_sandbox = lockfast_sandbox_disabled_by_env();
 
-    const char *pos[4];
+    const char *pos[8];
     size_t pos_count = 0;
     bool has_format_flag = false;
     bool has_thresh_flag = false;
@@ -1972,49 +2082,26 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
             out_opts->show_version = true;
             return true;
         }
-        if (strcmp(arg, "--vault") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        if (strcmp(arg, "--vault") == 0 || strncmp(arg, "--vault=", 8) == 0) {
+            const char *v = parse_str_flag_val(argc, argv, &i, "--vault", 8U);
+            if (!v || v[0] == '\0') {
                 fprintf(stderr, "Option --vault requires a non-empty path.\n");
                 return false;
             }
-            out_opts->vault_override = argv[++i];
-        } else if (strncmp(arg, "--vault=", 8) == 0) {
-            if (arg[8] == '\0') {
-                fprintf(stderr, "Option --vault= requires a non-empty path.\n");
-                return false;
-            }
-            out_opts->vault_override = arg + 8;
-        } else if (strcmp(arg, "--timeout") == 0) {
+            out_opts->vault_override = v;
+        } else if (strcmp(arg, "--timeout") == 0 || strncmp(arg, "--timeout=", 10) == 0) {
+            const char *tv = parse_str_flag_val(argc, argv, &i, "--timeout", 10U);
             int val = 0;
-            if (i + 1 >= argc || !vault_parse_nonneg_int(argv[i + 1], MAX_IDLE_TIMEOUT_SEC, &val)) {
+            if (!tv || !vault_parse_nonneg_int(tv, MAX_IDLE_TIMEOUT_SEC, &val)) {
                 fprintf(stderr, "Option --timeout requires an integer between 0 and %d.\n",
                         MAX_IDLE_TIMEOUT_SEC);
                 return false;
             }
             g_idle_timeout_sec = val;
-            i++;
-        } else if (strncmp(arg, "--timeout=", 10) == 0) {
-            int val = 0;
-            if (!vault_parse_nonneg_int(arg + 10, MAX_IDLE_TIMEOUT_SEC, &val)) {
-                fprintf(stderr, "Option --timeout= requires an integer between 0 and %d.\n",
-                        MAX_IDLE_TIMEOUT_SEC);
-                return false;
-            }
-            g_idle_timeout_sec = val;
         } else if (strcmp(arg, "--threshold") == 0 || strncmp(arg, "--threshold=", 12) == 0) {
-            const char *tval = NULL;
-            if (strncmp(arg, "--threshold=", 12) == 0) {
-                tval = arg + 12;
-            } else {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Option --threshold requires an integer between 1 and %u.\n",
-                            SSS_MAX_SHARES);
-                    return false;
-                }
-                tval = argv[++i];
-            }
+            const char *tval = parse_str_flag_val(argc, argv, &i, "--threshold", 12U);
             int val = 0;
-            if (!vault_parse_nonneg_int(tval, (int)SSS_MAX_SHARES, &val) || val < 1) {
+            if (!tval || !vault_parse_nonneg_int(tval, (int)SSS_MAX_SHARES, &val) || val < 1) {
                 fprintf(stderr, "Option --threshold requires an integer between 1 and %u.\n",
                         SSS_MAX_SHARES);
                 return false;
@@ -2022,19 +2109,9 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
             out_opts->em_threshold = val;
             has_thresh_flag = true;
         } else if (strcmp(arg, "--shares") == 0 || strncmp(arg, "--shares=", 9) == 0) {
-            const char *sval = NULL;
-            if (strncmp(arg, "--shares=", 9) == 0) {
-                sval = arg + 9;
-            } else {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Option --shares requires an integer between 1 and %u.\n",
-                            SSS_MAX_SHARES);
-                    return false;
-                }
-                sval = argv[++i];
-            }
+            const char *sval = parse_str_flag_val(argc, argv, &i, "--shares", 9U);
             int val = 0;
-            if (!vault_parse_nonneg_int(sval, (int)SSS_MAX_SHARES, &val) || val < 1) {
+            if (!sval || !vault_parse_nonneg_int(sval, (int)SSS_MAX_SHARES, &val) || val < 1) {
                 fprintf(stderr, "Option --shares requires an integer between 1 and %u.\n",
                         SSS_MAX_SHARES);
                 return false;
@@ -2042,17 +2119,8 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
             out_opts->em_shares = val;
             has_shares_flag = true;
         } else if (strcmp(arg, "--label") == 0 || strncmp(arg, "--label=", 8) == 0) {
-            const char *lval = NULL;
-            if (strncmp(arg, "--label=", 8) == 0) {
-                lval = arg + 8;
-            } else {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Option --label requires non-empty text.\n");
-                    return false;
-                }
-                lval = argv[++i];
-            }
-            if (lval[0] == '\0' || strlen(lval) >= DB_KEYSLOT_LABEL_MAX) {
+            const char *lval = parse_str_flag_val(argc, argv, &i, "--label", 8U);
+            if (!lval || lval[0] == '\0' || strlen(lval) >= DB_KEYSLOT_LABEL_MAX) {
                 fprintf(stderr, "Option --label must be 1..%u bytes.\n", DB_KEYSLOT_LABEL_MAX - 1U);
                 return false;
             }
@@ -2061,20 +2129,73 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
             out_opts->em_rotate_dek = true;
         } else if (strcmp(arg, "--reveal") == 0) {
             out_opts->reveal = true;
+        } else if (strcmp(arg, "--json") == 0) {
+            out_opts->json_out = true;
         } else if (strcmp(arg, "--no-agent") == 0) {
             out_opts->no_agent = true;
         } else if (strcmp(arg, "--no-sandbox") == 0) {
             out_opts->no_sandbox = true;
+        } else if (strcmp(arg, "--generate") == 0) {
+            out_opts->opt_gen_pass = true;
+        } else if (strcmp(arg, "--clear-password") == 0) {
+            out_opts->opt_clear_pass = true;
+        } else if (strcmp(arg, "--clear-totp") == 0) {
+            out_opts->opt_clear_totp = true;
+        } else if (strcmp(arg, "--favorite") == 0) {
+            out_opts->opt_fav_set = true;
+            out_opts->opt_fav_val = true;
+        } else if (strcmp(arg, "--no-favorite") == 0) {
+            out_opts->opt_fav_set = true;
+            out_opts->opt_fav_val = false;
+        } else if (strcmp(arg, "--archived") == 0) {
+            out_opts->opt_arch_set = true;
+            out_opts->opt_arch_val = true;
+        } else if (strcmp(arg, "--yes") == 0) {
+            out_opts->opt_yes = true;
+        } else if (strcmp(arg, "--title") == 0 || strncmp(arg, "--title=", 8) == 0) {
+            out_opts->opt_title = parse_str_flag_val(argc, argv, &i, "--title", 8U);
+            if (!out_opts->opt_title) return false;
+        } else if (strcmp(arg, "--username") == 0 || strncmp(arg, "--username=", 11) == 0) {
+            out_opts->opt_user = parse_str_flag_val(argc, argv, &i, "--username", 11U);
+            if (!out_opts->opt_user) return false;
+        } else if (strcmp(arg, "--url") == 0 || strncmp(arg, "--url=", 6) == 0) {
+            out_opts->opt_url = parse_str_flag_val(argc, argv, &i, "--url", 6U);
+            if (!out_opts->opt_url) return false;
+        } else if (strcmp(arg, "--folder") == 0 || strncmp(arg, "--folder=", 9) == 0) {
+            out_opts->opt_folder = parse_str_flag_val(argc, argv, &i, "--folder", 9U);
+            if (!out_opts->opt_folder) return false;
+        } else if (strcmp(arg, "--collection") == 0 || strncmp(arg, "--collection=", 13) == 0) {
+            out_opts->opt_collection = parse_str_flag_val(argc, argv, &i, "--collection", 13U);
+            if (!out_opts->opt_collection) return false;
+        } else if (strcmp(arg, "--password") == 0 || strncmp(arg, "--password=", 11) == 0) {
+            out_opts->opt_password = parse_str_flag_val(argc, argv, &i, "--password", 11U);
+            if (!out_opts->opt_password) return false;
+        } else if (strcmp(arg, "--notes") == 0 || strncmp(arg, "--notes=", 8) == 0) {
+            out_opts->opt_notes = parse_str_flag_val(argc, argv, &i, "--notes", 8U);
+            if (!out_opts->opt_notes) return false;
+        } else if (strcmp(arg, "--totp") == 0 || strncmp(arg, "--totp=", 7) == 0) {
+            out_opts->opt_totp = parse_str_flag_val(argc, argv, &i, "--totp", 7U);
+            if (!out_opts->opt_totp) return false;
+        } else if (strcmp(arg, "--category") == 0 || strncmp(arg, "--category=", 11) == 0) {
+            out_opts->opt_type = parse_str_flag_val(argc, argv, &i, "--category", 11U);
+            if (!out_opts->opt_type) return false;
+        } else if (strcmp(arg, "--type") == 0 || strncmp(arg, "--type=", 7) == 0) {
+            out_opts->opt_type = parse_str_flag_val(argc, argv, &i, "--type", 7U);
+            if (!out_opts->opt_type) return false;
+        } else if (strcmp(arg, "--tags") == 0 || strncmp(arg, "--tags=", 7) == 0) {
+            out_opts->opt_tags = parse_str_flag_val(argc, argv, &i, "--tags", 7U);
+            if (!out_opts->opt_tags) return false;
+        } else if (strcmp(arg, "--expected-rev") == 0 || strncmp(arg, "--expected-rev=", 15) == 0) {
+            out_opts->opt_expected_rev = parse_str_flag_val(argc, argv, &i, "--expected-rev", 15U);
+            if (!out_opts->opt_expected_rev) return false;
+        } else if (strcmp(arg, "--backup") == 0 || strncmp(arg, "--backup=", 9) == 0) {
+            out_opts->opt_backup = parse_str_flag_val(argc, argv, &i, "--backup", 9U);
+            if (!out_opts->opt_backup) return false;
         } else if (strcmp(arg, "--format") == 0 || strncmp(arg, "--format=", 9) == 0) {
-            const char *fval = NULL;
-            if (strncmp(arg, "--format=", 9) == 0) {
-                fval = arg + 9;
-            } else {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Option --format requires 'lockfast', 'csv', 'bitwarden-json', 'bitwarden-enc-json', 'bitwarden-org-json', 'bitwarden-org-enc-json', 'proton-pgp-zip', 'proton-pgp', 'proton-zip', or 'proton-json'.\n");
-                    return false;
-                }
-                fval = argv[++i];
+            const char *fval = parse_str_flag_val(argc, argv, &i, "--format", 9U);
+            if (!fval) {
+                fprintf(stderr, "Option --format requires 'lockfast', 'csv', 'bitwarden-json', 'bitwarden-enc-json', 'bitwarden-org-json', 'bitwarden-org-enc-json', 'proton-pgp-zip', 'proton-pgp', 'proton-zip', or 'proton-json'.\n");
+                return false;
             }
             if (ascii_streq_ci(fval, "lockfast")) {
                 out_opts->xfer_fmt = XFER_FMT_LOCKFAST;
@@ -2119,7 +2240,7 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
                         (out_opts->em_label != NULL) || out_opts->em_rotate_dek;
 
     if (pos_count == 0) {
-        if (out_opts->reveal || has_format_flag || has_em_flags) {
+        if (out_opts->reveal || out_opts->json_out || has_format_flag || has_em_flags) {
             fprintf(stderr, "Subcommand flags require a subcommand.\n");
             return false;
         }
@@ -2186,10 +2307,16 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
         return false;
     }
 
-    if (strcmp(sub, "gen") == 0) {
+    if (strcmp(sub, "schema") == 0) {
+        out_opts->cmd = CMD_SCHEMA;
+        if (has_format_flag || pos_count != 1U) {
+            fprintf(stderr, "Usage: lockfast schema [--json]\n");
+            return false;
+        }
+    } else if (strcmp(sub, "gen") == 0) {
         out_opts->cmd = CMD_GEN;
         if (has_format_flag || pos_count > 2U) {
-            fprintf(stderr, "Usage: lockfast gen [length] [--reveal]\n");
+            fprintf(stderr, "Usage: lockfast gen [length] [--reveal] [--json]\n");
             return false;
         }
         if (pos_count == 2U) {
@@ -2201,13 +2328,47 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
             }
             out_opts->gen_len = len;
         }
+    } else if (strcmp(sub, "list") == 0) {
+        out_opts->cmd = CMD_LIST;
+        if (has_format_flag || pos_count > 2U) {
+            fprintf(stderr, "Usage: lockfast list [query] [--json]\n");
+            return false;
+        }
+        out_opts->target = (pos_count == 2U && pos[1][0] != '\0') ? pos[1] : NULL;
     } else if (strcmp(sub, "get") == 0 || strcmp(sub, "totp") == 0) {
         out_opts->cmd = (strcmp(sub, "get") == 0) ? CMD_GET : CMD_TOTP;
         if (has_format_flag || pos_count != 2U || pos[1][0] == '\0') {
-            fprintf(stderr, "Usage: lockfast %s <query> [--reveal]\n", sub);
+            fprintf(stderr, "Usage: lockfast %s <id|uuid|query> [--reveal] [--json]\n", sub);
             return false;
         }
         out_opts->target = pos[1];
+    } else if (strcmp(sub, "add") == 0) {
+        out_opts->cmd = CMD_ADD;
+        if (has_format_flag || pos_count > 1U) {
+            fprintf(stderr, "Usage: lockfast add --title <TITLE> [FIELDS] [--json]\n");
+            return false;
+        }
+    } else if (strcmp(sub, "edit") == 0) {
+        out_opts->cmd = CMD_EDIT;
+        if (has_format_flag || pos_count != 2U || pos[1][0] == '\0') {
+            fprintf(stderr, "Usage: lockfast edit <id|uuid|query> [FIELDS] [--expected-rev REV] [--json]\n");
+            return false;
+        }
+        out_opts->target = pos[1];
+    } else if (strcmp(sub, "item") == 0) {
+        out_opts->cmd = CMD_ITEM;
+        if (has_format_flag || pos_count != 3U || pos[1][0] == '\0' || pos[2][0] == '\0') {
+            fprintf(stderr, "Usage: lockfast item <id|uuid|query> <archive|unarchive|trash|restore|delete> [--expected-rev REV] [--yes] [--json]\n");
+            return false;
+        }
+        out_opts->target = pos[1];
+        out_opts->item_action = pos[2];
+    } else if (strcmp(sub, "migrate") == 0) {
+        out_opts->cmd = CMD_MIGRATE;
+        if (has_format_flag || pos_count != 1U) {
+            fprintf(stderr, "Usage: lockfast migrate [--backup PATH] [--json]\n");
+            return false;
+        }
     } else if (strcmp(sub, "export") == 0) {
         out_opts->cmd = CMD_EXPORT;
         if (out_opts->reveal || out_opts->xfer_fmt == XFER_FMT_CSV ||
@@ -2247,48 +2408,272 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
     return true;
 }
 
-static bool resolve_single_entry(LockfastSession *session,
-                                 const char *query,
-                                 VaultEntry *out_entry) {
-    int64_t exact_id = 0;
-    if (vault_parse_entry_id(query, &exact_id) && session_get_entry(session, exact_id, out_entry)) {
+static int cli_print_service_err(bool json_out, ServiceStatus svc_st, const char *err_msg) {
+    const char *msg = (err_msg && err_msg[0] != '\0') ? err_msg : "Operation failed";
+    if (json_out) {
+        fputs("{\"ok\":false,\"code\":", stdout);
+        bj_fprint_json_str(stdout, service_status_code_str(svc_st));
+        printf(",\"status\":%d,\"error\":", (int)svc_st);
+        bj_fprint_json_str(stdout, msg);
+        fputs("}\n", stdout);
+        fflush(stdout);
+    } else {
+        fprintf(stderr, "Error (%s): %s\n", service_status_code_str(svc_st), msg);
+    }
+    return (int)svc_st;
+}
+
+static bool cli_build_meta_patch(const CliOptions *opts,
+                                 BjBuf *out_buf,
+                                 bool *out_has_patch,
+                                 char *err_buf,
+                                 size_t err_cap) {
+    *out_has_patch = false;
+    if (!opts->opt_type && !opts->opt_tags && !opts->opt_fav_set && !opts->opt_arch_set) {
         return true;
     }
-
-    VaultSummary *list = NULL;
-    size_t count = 0;
-    if (!session_list_entries(session, query, &list, &count)) {
-        fprintf(stderr, "Error reading vault entries.\n");
+    memset(out_buf, 0, sizeof(*out_buf));
+    if (!bj_buf_ch(out_buf, '{')) {
+        snprintf(err_buf, err_cap, "Out of memory serializing metadata");
         return false;
     }
+    bool first = true;
 
-    if (count == 0) {
-        fprintf(stderr, "No entries match '");
-        fprint_sanitized(stderr, query);
-        fprintf(stderr, "'.\n");
-        free(list);
+    if (opts->opt_type) {
+        const char *norm = model_category_normalize(opts->opt_type);
+        if (!norm) {
+            bj_buf_free(out_buf);
+            snprintf(err_buf, err_cap, "Unsupported category: %s", opts->opt_type);
+            return false;
+        }
+        if (!bj_buf_cstr(out_buf, "\"itemType\":") || !bj_buf_json_str(out_buf, norm)) {
+            bj_buf_free(out_buf);
+            return false;
+        }
+        first = false;
+    }
+    if (opts->opt_fav_set) {
+        if ((!first && !bj_buf_ch(out_buf, ',')) ||
+            !bj_buf_fmt(out_buf, "\"favorite\":%s", opts->opt_fav_val ? "true" : "false")) {
+            bj_buf_free(out_buf);
+            return false;
+        }
+        first = false;
+    }
+    if (opts->opt_arch_set) {
+        if ((!first && !bj_buf_ch(out_buf, ',')) ||
+            !bj_buf_fmt(out_buf, "\"archived\":%s", opts->opt_arch_val ? "true" : "false")) {
+            bj_buf_free(out_buf);
+            return false;
+        }
+        first = false;
+    }
+    if (opts->opt_tags) {
+        if ((!first && !bj_buf_ch(out_buf, ',')) || !bj_buf_cstr(out_buf, "\"tags\":[")) {
+            bj_buf_free(out_buf);
+            return false;
+        }
+        const char *p = opts->opt_tags;
+        bool first_tag = true;
+        while (*p != '\0') {
+            while (*p == ',' || *p == ' ' || *p == '\t') p++;
+            if (*p == '\0') break;
+            const char *start = p;
+            while (*p != '\0' && *p != ',') p++;
+            size_t tlen = (size_t)(p - start);
+            while (tlen > 0U && (start[tlen - 1U] == ' ' || start[tlen - 1U] == '\t')) tlen--;
+            if (tlen > MODEL_TAG_MAX) {
+                bj_buf_free(out_buf);
+                snprintf(err_buf, err_cap, "Tag exceeds %u bytes", MODEL_TAG_MAX);
+                return false;
+            }
+            if (tlen > 0U) {
+                char tag_tmp[MODEL_TAG_MAX + 1U];
+                memcpy(tag_tmp, start, tlen);
+                tag_tmp[tlen] = '\0';
+                if ((!first_tag && !bj_buf_ch(out_buf, ',')) || !bj_buf_json_str(out_buf, tag_tmp)) {
+                    bj_buf_free(out_buf);
+                    return false;
+                }
+                first_tag = false;
+            }
+        }
+        if (!bj_buf_ch(out_buf, ']')) {
+            bj_buf_free(out_buf);
+            return false;
+        }
+    }
+    if (!bj_buf_ch(out_buf, '}')) {
+        bj_buf_free(out_buf);
         return false;
     }
-
-    if (count > 1U) {
-        fprintf(stderr, "Multiple entries match '");
-        fprint_sanitized(stderr, query);
-        fprintf(stderr, "':\n");
-        print_summary_table(list, count);
-        crypto_wipe(list, count * sizeof(VaultSummary));
-        free(list);
-        return false;
-    }
-
-    int64_t matched_id = list[0].id;
-    crypto_wipe(list, count * sizeof(VaultSummary));
-    free(list);
-
-    if (!session_get_entry(session, matched_id, out_entry)) {
-        fprintf(stderr, "Failed to decrypt matching entry #%" PRId64 ".\n", matched_id);
-        return false;
-    }
+    *out_has_patch = true;
     return true;
+}
+
+static void cli_emit_ext_array_or_empty(const char *ext_meta, const char *key) {
+    if (ext_meta) {
+        const char *val = NULL;
+        size_t vl = 0U;
+        if (bjson_member(ext_meta, strlen(ext_meta), key, &val, &vl) && vl >= 2U && val[0] == '[') {
+            fwrite(val, 1U, vl, stdout);
+            return;
+        }
+    }
+    fputs("[]", stdout);
+}
+
+static void cli_emit_sections_json(const char *ext_sec, bool reveal) {
+    fputs("[", stdout);
+    if (!ext_sec) {
+        fputs("]", stdout);
+        return;
+    }
+    const char *secs = NULL;
+    size_t sl = 0U;
+    if (!bjson_member(ext_sec, strlen(ext_sec), "sections", &secs, &sl) || sl < 2U || secs[0] != '[') {
+        fputs("]", stdout);
+        return;
+    }
+    for (size_t s = 0U; s < MODEL_SECTIONS_MAX; s++) {
+        const char *sec_el = NULL;
+        size_t sec_l = 0U;
+        if (!bjson_arr_get(secs, sl, s, &sec_el, &sec_l)) break;
+        if (s > 0U) putchar(',');
+        const char *tp = NULL, *flds = NULL;
+        size_t tl = 0U, fl = 0U;
+        char *title = bjson_member(sec_el, sec_l, "title", &tp, &tl) ? bjson_unquote_alloc(tp, tl) : NULL;
+        fputs("{\"title\":", stdout);
+        bj_fprint_json_str(stdout, title ? title : "Details");
+        if (title) { crypto_wipe(title, strlen(title)); free(title); }
+        fputs(",\"fields\":[", stdout);
+
+        if (bjson_member(sec_el, sec_l, "fields", &flds, &fl)) {
+            for (size_t f = 0U; f < MODEL_FIELDS_PER_SEC_MAX; f++) {
+                const char *fel = NULL, *idp = NULL, *lp = NULL, *ftp = NULL, *vp = NULL;
+                size_t fell = 0U, idl = 0U, ll = 0U, ftl = 0U, vl = 0U;
+                if (!bjson_arr_get(flds, fl, f, &fel, &fell)) break;
+                if (f > 0U) putchar(',');
+                char *fid = bjson_member(fel, fell, "id", &idp, &idl) ? bjson_unquote_alloc(idp, idl) : NULL;
+                char *flbl = bjson_member(fel, fell, "label", &lp, &ll) ? bjson_unquote_alloc(lp, ll) : NULL;
+                char *ftype = bjson_member(fel, fell, "type", &ftp, &ftl) ? bjson_unquote_alloc(ftp, ftl) : NULL;
+                char *fval = bjson_member(fel, fell, "value", &vp, &vl) ? bjson_unquote_alloc(vp, vl) : NULL;
+                const char *ft = (ftype && ftype[0] != '\0') ? ftype : "text";
+                bool is_secret = (strcmp(ft, "concealed") == 0 || strcmp(ft, "totp") == 0 || strcmp(ft, "sshKey") == 0);
+                fputs("{\"id\":", stdout);
+                bj_fprint_json_str(stdout, fid ? fid : "");
+                fputs(",\"label\":", stdout);
+                bj_fprint_json_str(stdout, flbl ? flbl : "Field");
+                fputs(",\"type\":", stdout);
+                bj_fprint_json_str(stdout, ft);
+                if (is_secret && !reveal) {
+                    printf(",\"masked\":true,\"valueLen\":%zu}", fval ? strlen(fval) : 0U);
+                } else {
+                    fputs(",\"masked\":false,\"value\":", stdout);
+                    bj_fprint_json_str(stdout, fval ? fval : "");
+                    putchar('}');
+                }
+                if (fid) { crypto_wipe(fid, strlen(fid)); free(fid); }
+                if (flbl) { crypto_wipe(flbl, strlen(flbl)); free(flbl); }
+                if (ftype) { crypto_wipe(ftype, strlen(ftype)); free(ftype); }
+                if (fval) { crypto_wipe(fval, strlen(fval)); free(fval); }
+            }
+        }
+        fputs("]}", stdout);
+    }
+    putchar(']');
+}
+
+static void cli_emit_summary_json(const ServiceItemSummary *it) {
+    printf("{\"id\":%" PRId64 ",\"uuid\":", it->base.id);
+    bj_fprint_json_str(stdout, it->uuid_hex);
+    fputs(",\"title\":", stdout);
+    bj_fprint_json_str(stdout, it->base.title);
+    fputs(",\"username\":", stdout);
+    bj_fprint_json_str(stdout, it->base.username);
+    fputs(",\"url\":", stdout);
+    bj_fprint_json_str(stdout, it->base.url);
+    fputs(",\"folder\":", stdout);
+    bj_fprint_json_str(stdout, it->base.folder);
+    fputs(",\"collection\":", stdout);
+    bj_fprint_json_str(stdout, it->base.collection);
+    fputs(",\"revision\":", stdout);
+    bj_fprint_json_str(stdout, it->revision);
+    fputs(",\"createdAt\":", stdout);
+    bj_fprint_json_str(stdout, it->created_at);
+    fputs(",\"itemType\":", stdout);
+    bj_fprint_json_str(stdout, it->meta.id);
+    printf(",\"favorite\":%s,\"archived\":%s,\"trashedAt\":%" PRId64 ",\"updatedAt\":%" PRId64
+           ",\"hasTotp\":%s,\"hasPasskey\":%s,\"tags\":",
+           it->meta.favorite ? "true" : "false",
+           it->meta.archived ? "true" : "false",
+           it->meta.trashed_at,
+           it->meta.updated_at,
+           it->has_totp ? "true" : "false",
+           it->has_passkey ? "true" : "false");
+    cli_emit_ext_array_or_empty(it->ext_meta_json, "tags");
+    fputs(",\"extraUrls\":", stdout);
+    cli_emit_ext_array_or_empty(it->ext_meta_json, "extraUrls");
+    putchar('}');
+}
+
+static void cli_emit_detail_json(const ServiceItemDetail *d, bool reveal) {
+    uint32_t ent = 0U, score = 0U;
+    const char *tier = "empty";
+    model_eval_password_strength(d->entry.password, &ent, &score, &tier);
+
+    printf("{\"ok\":true,\"item\":{\"id\":%" PRId64 ",\"uuid\":", d->entry.id);
+    bj_fprint_json_str(stdout, d->uuid_hex);
+    fputs(",\"title\":", stdout);
+    bj_fprint_json_str(stdout, d->entry.title);
+    fputs(",\"username\":", stdout);
+    bj_fprint_json_str(stdout, d->entry.username);
+    fputs(",\"url\":", stdout);
+    bj_fprint_json_str(stdout, d->entry.url);
+    fputs(",\"folder\":", stdout);
+    bj_fprint_json_str(stdout, d->entry.folder);
+    fputs(",\"collection\":", stdout);
+    bj_fprint_json_str(stdout, d->entry.collection);
+    fputs(",\"revision\":", stdout);
+    bj_fprint_json_str(stdout, d->revision);
+    fputs(",\"createdAt\":", stdout);
+    bj_fprint_json_str(stdout, d->created_at);
+    fputs(",\"itemType\":", stdout);
+    bj_fprint_json_str(stdout, d->meta.id);
+    printf(",\"favorite\":%s,\"archived\":%s,\"trashedAt\":%" PRId64 ",\"updatedAt\":%" PRId64,
+           d->meta.favorite ? "true" : "false",
+           d->meta.archived ? "true" : "false",
+           d->meta.trashed_at,
+           d->meta.updated_at);
+    printf(",\"hasPassword\":%s,\"passwordLen\":%zu,\"entropyBits\":%u,\"strengthScore\":%u,\"strengthTier\":",
+           d->entry.password[0] != '\0' ? "true" : "false",
+           strlen(d->entry.password),
+           ent,
+           score);
+    bj_fprint_json_str(stdout, tier);
+    printf(",\"hasNotes\":%s,\"hasTotp\":%s,\"hasPasskey\":%s",
+           d->entry.notes[0] != '\0' ? "true" : "false",
+           d->entry.totp[0] != '\0' ? "true" : "false",
+           d->entry.passkey.present ? "true" : "false");
+    fputs(",\"tags\":", stdout);
+    cli_emit_ext_array_or_empty(d->ext_meta_json, "tags");
+    fputs(",\"extraUrls\":", stdout);
+    cli_emit_ext_array_or_empty(d->ext_meta_json, "extraUrls");
+    fputs(",\"sections\":", stdout);
+    cli_emit_sections_json(d->ext_sec_json, reveal);
+
+    if (reveal) {
+        char *ln = d->ext_sec_json ? bjson_get_str_alloc(d->ext_sec_json, "longNotes") : NULL;
+        fputs(",\"password\":", stdout);
+        bj_fprint_json_str(stdout, d->entry.password);
+        fputs(",\"notes\":", stdout);
+        bj_fprint_json_str(stdout, (ln && ln[0] != '\0') ? ln : d->entry.notes);
+        fputs(",\"totp\":", stdout);
+        bj_fprint_json_str(stdout, d->entry.totp);
+        if (ln) { crypto_wipe(ln, strlen(ln)); free(ln); }
+    }
+    fputs("}}\n", stdout);
+    fflush(stdout);
 }
 
 static int run_cmd_agent(const CliOptions *opts) {
@@ -2310,8 +2695,8 @@ static int run_cmd_agent(const CliOptions *opts) {
             fprintf(stderr, "lockfast-agent is not running.\n");
             return 1;
         }
-        printf("lockfast-agent running (PID %u): cached_vaults=%u idle_timeout=%us max_ttl=%us\n",
-               info.daemon_pid, info.cached_count, info.idle_timeout_sec, info.max_ttl_sec);
+        printf("lockfast-agent running (PID %u): cached_vaults=%u max_slots=%u idle_timeout=%us max_ttl=%us\n",
+               info.daemon_pid, info.cached_count, info.max_slots, info.idle_timeout_sec, info.max_ttl_sec);
         return 0;
     }
     if (opts->agent_sub == AGENT_SUB_LOCK) {
@@ -2330,16 +2715,50 @@ static int run_cmd_agent(const CliOptions *opts) {
     return 0;
 }
 
+static int run_cmd_schema(void) {
+    if (!model_emit_schema_json(stdout)) {
+        return 1;
+    }
+    putchar('\n');
+    fflush(stdout);
+    return 0;
+}
+
 static int run_cmd_gen(const CliOptions *opts) {
     char *gen = sodium_malloc((size_t)opts->gen_len + 1U);
     if (!gen) {
-        fprintf(stderr, "Fatal: failed to allocate locked memory.\n");
-        return 1;
+        return cli_print_service_err(opts->json_out, SVC_ERR, "Out of locked memory");
     }
 
-    crypto_generate_password(gen, (size_t)opts->gen_len);
+    ModelGenOptions mopt;
+    model_gen_options_default(&mopt);
+    mopt.length = opts->gen_len;
+    uint32_t ent = 0U, score = 0U;
+    const char *tier = "strong";
+    if (!model_generate_secret(&mopt, gen, (size_t)opts->gen_len + 1U, &ent)) {
+        free_secret(gen);
+        return cli_print_service_err(opts->json_out, SVC_ERR, "Password generation failed");
+    }
+    uint32_t eval_ent = 0U;
+    model_eval_password_strength(gen, &eval_ent, &score, &tier);
+    if (ent == 0U) ent = eval_ent;
+
     int rc = 0;
-    if (opts->reveal) {
+    if (opts->json_out) {
+        fputs("{\"ok\":true", stdout);
+        if (opts->reveal) {
+            fputs(",\"password\":", stdout);
+            bj_fprint_json_str(stdout, gen);
+        } else {
+            bool copied = clipboard_copy_secret(gen);
+            printf(",\"copied\":%s", copied ? "true" : "false");
+            if (!copied) rc = 1;
+        }
+        printf(",\"entropyBits\":%u,\"strengthScore\":%u,\"strengthTier\":", ent, score);
+        bj_fprint_json_str(stdout, tier);
+        fputs("}\n", stdout);
+        fflush(stdout);
+    } else if (opts->reveal) {
         printf("%s\n", gen);
     } else if (clipboard_copy_secret(gen)) {
         printf("Generated password copied to clipboard (will auto-clear in %d seconds).\n",
@@ -2738,19 +3157,324 @@ cleanup:
     return g_timed_out ? 0 : rc;
 }
 
+static int run_cmd_list(LockfastSession *session, const CliOptions *opts) {
+    ServiceItemSummary *items = NULL;
+    size_t count = 0U;
+    ServiceStatus svc_st = SVC_OK;
+    char err_buf[256] = {0};
+    if (!service_list_items(session, opts->target, &items, &count, &svc_st, err_buf, sizeof(err_buf))) {
+        return cli_print_service_err(opts->json_out, svc_st, err_buf);
+    }
+
+    if (opts->json_out) {
+        fputs("{\"ok\":true,\"items\":[", stdout);
+        for (size_t k = 0U; k < count; k++) {
+            if (k > 0U) putchar(',');
+            cli_emit_summary_json(&items[k]);
+        }
+        fputs("]}\n", stdout);
+        fflush(stdout);
+        service_list_free(items, count);
+        return 0;
+    }
+
+    if (count == 0U) {
+        printf("No entries found.\n");
+        service_list_free(items, count);
+        return 0;
+    }
+
+    printf("\n%-5s | %-15s | %-22s | %-24s | %s\n", "ID", "Category", "Title", "Username", "URL");
+    printf("------+-----------------+------------------------+--------------------------+--------------------\n");
+    for (size_t k = 0U; k < count; k++) {
+        printf("%-5" PRId64 " | ", items[k].base.id);
+        print_utf8_col(items[k].meta.id, 15U);
+        printf(" | ");
+        print_utf8_col(items[k].base.title, 22U);
+        printf(" | ");
+        print_utf8_col(items[k].base.username, 24U);
+        printf(" | ");
+        print_sanitized(items[k].base.url);
+        printf("\n");
+    }
+    printf("\n");
+    service_list_free(items, count);
+    return 0;
+}
+
+static int run_cmd_add(LockfastSession *session, const CliOptions *opts) {
+    if (!opts->opt_title || opts->opt_title[0] == '\0') {
+        return cli_print_service_err(opts->json_out, SVC_INVALID, "Option --title is required");
+    }
+    char err_buf[256] = {0};
+    BjBuf meta_buf = {0};
+    bool has_meta = false;
+    if (!cli_build_meta_patch(opts, &meta_buf, &has_meta, err_buf, sizeof(err_buf))) {
+        return cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+    }
+
+    char *gen_pw = NULL;
+    const char *pw_ptr = opts->opt_password ? opts->opt_password : "";
+    if (opts->opt_gen_pass) {
+        gen_pw = sodium_malloc((size_t)opts->gen_len + 1U);
+        if (!gen_pw) {
+            bj_buf_free(&meta_buf);
+            return cli_print_service_err(opts->json_out, SVC_ERR, "Out of locked memory");
+        }
+        ModelGenOptions mopt;
+        model_gen_options_default(&mopt);
+        mopt.length = opts->gen_len;
+        if (!model_generate_secret(&mopt, gen_pw, (size_t)opts->gen_len + 1U, NULL)) {
+            free_secret(gen_pw);
+            bj_buf_free(&meta_buf);
+            return cli_print_service_err(opts->json_out, SVC_ERR, "Password generation failed");
+        }
+        pw_ptr = gen_pw;
+    }
+
+    ServiceItemInput in;
+    memset(&in, 0, sizeof(in));
+    in.has_title = true;
+    in.title = opts->opt_title;
+    in.has_username = true;
+    in.username = opts->opt_user ? opts->opt_user : "";
+    in.has_url = true;
+    in.url = opts->opt_url ? opts->opt_url : "";
+    in.has_folder = true;
+    in.folder = opts->opt_folder ? opts->opt_folder : "";
+    in.has_collection = true;
+    in.collection = opts->opt_collection ? opts->opt_collection : "";
+    in.has_password = true;
+    in.password = pw_ptr;
+    in.has_notes = true;
+    in.notes = opts->opt_notes ? opts->opt_notes : "";
+    in.has_totp = true;
+    in.totp = opts->opt_totp ? opts->opt_totp : "";
+    in.ext_meta_patch = has_meta ? meta_buf.data : NULL;
+
+    int64_t new_id = 0;
+    char rev_out[DB_REVISION_CAP] = {0};
+    ServiceStatus svc_st = SVC_OK;
+    bool svc_ok = service_save_item(session, 0, NULL, &in, &new_id, rev_out, sizeof(rev_out),
+                                    &svc_st, err_buf, sizeof(err_buf));
+    if (gen_pw) free_secret(gen_pw);
+    bj_buf_free(&meta_buf);
+
+    if (!svc_ok) {
+        return cli_print_service_err(opts->json_out, svc_st, err_buf);
+    }
+
+    ServiceItemDetail detail;
+    if (opts->json_out && service_get_item(session, new_id, &detail, &svc_st, err_buf, sizeof(err_buf))) {
+        cli_emit_detail_json(&detail, opts->reveal);
+        service_detail_free(&detail);
+        return 0;
+    }
+    if (opts->json_out) {
+        printf("{\"ok\":true,\"id\":%" PRId64 ",\"revision\":", new_id);
+        bj_fprint_json_str(stdout, rev_out);
+        fputs("}\n", stdout);
+        fflush(stdout);
+    } else {
+        printf("Created item #%" PRId64 " ('", new_id);
+        print_sanitized(opts->opt_title);
+        printf("').\n");
+    }
+    return 0;
+}
+
+static int run_cmd_edit(LockfastSession *session, const CliOptions *opts) {
+    int64_t id = 0;
+    ServiceStatus svc_st = SVC_OK;
+    char err_buf[256] = {0};
+    if (!service_resolve_item_id(session, opts->target, &id, &svc_st, err_buf, sizeof(err_buf))) {
+        return cli_print_service_err(opts->json_out, svc_st, err_buf);
+    }
+
+    BjBuf meta_buf = {0};
+    bool has_meta = false;
+    if (!cli_build_meta_patch(opts, &meta_buf, &has_meta, err_buf, sizeof(err_buf))) {
+        return cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+    }
+
+    char *gen_pw = NULL;
+    ServiceItemInput in;
+    memset(&in, 0, sizeof(in));
+    if (opts->opt_title) { in.has_title = true; in.title = opts->opt_title; }
+    if (opts->opt_user) { in.has_username = true; in.username = opts->opt_user; }
+    if (opts->opt_url) { in.has_url = true; in.url = opts->opt_url; }
+    if (opts->opt_folder) { in.has_folder = true; in.folder = opts->opt_folder; }
+    if (opts->opt_collection) { in.has_collection = true; in.collection = opts->opt_collection; }
+    if (opts->opt_notes) { in.has_notes = true; in.notes = opts->opt_notes; }
+    if (opts->opt_clear_pass) {
+        in.has_password = true;
+        in.password = "";
+    } else if (opts->opt_gen_pass) {
+        gen_pw = sodium_malloc((size_t)opts->gen_len + 1U);
+        if (!gen_pw) {
+            bj_buf_free(&meta_buf);
+            return cli_print_service_err(opts->json_out, SVC_ERR, "Out of locked memory");
+        }
+        ModelGenOptions mopt;
+        model_gen_options_default(&mopt);
+        mopt.length = opts->gen_len;
+        if (!model_generate_secret(&mopt, gen_pw, (size_t)opts->gen_len + 1U, NULL)) {
+            free_secret(gen_pw);
+            bj_buf_free(&meta_buf);
+            return cli_print_service_err(opts->json_out, SVC_ERR, "Password generation failed");
+        }
+        in.has_password = true;
+        in.password = gen_pw;
+    } else if (opts->opt_password) {
+        in.has_password = true;
+        in.password = opts->opt_password;
+    }
+
+    if (opts->opt_clear_totp) {
+        in.has_totp = true;
+        in.totp = "";
+    } else if (opts->opt_totp) {
+        in.has_totp = true;
+        in.totp = opts->opt_totp;
+    }
+    in.ext_meta_patch = has_meta ? meta_buf.data : NULL;
+
+    char rev_out[DB_REVISION_CAP] = {0};
+    bool svc_ok = service_save_item(session, id, opts->opt_expected_rev, &in, NULL, rev_out, sizeof(rev_out),
+                                    &svc_st, err_buf, sizeof(err_buf));
+    if (gen_pw) free_secret(gen_pw);
+    bj_buf_free(&meta_buf);
+
+    if (!svc_ok) {
+        return cli_print_service_err(opts->json_out, svc_st, err_buf);
+    }
+
+    ServiceItemDetail detail;
+    if (opts->json_out && service_get_item(session, id, &detail, &svc_st, err_buf, sizeof(err_buf))) {
+        cli_emit_detail_json(&detail, opts->reveal);
+        service_detail_free(&detail);
+        return 0;
+    }
+    if (opts->json_out) {
+        printf("{\"ok\":true,\"id\":%" PRId64 ",\"revision\":", id);
+        bj_fprint_json_str(stdout, rev_out);
+        fputs("}\n", stdout);
+        fflush(stdout);
+    } else {
+        printf("Updated item #%" PRId64 ".\n", id);
+    }
+    return 0;
+}
+
+static int run_cmd_item(LockfastSession *session, const CliOptions *opts) {
+    int64_t id = 0;
+    ServiceStatus svc_st = SVC_OK;
+    char err_buf[256] = {0};
+    if (!service_resolve_item_id(session, opts->target, &id, &svc_st, err_buf, sizeof(err_buf))) {
+        return cli_print_service_err(opts->json_out, svc_st, err_buf);
+    }
+    if (strcmp(opts->item_action, "delete") == 0 && !opts->opt_yes) {
+        return cli_print_service_err(opts->json_out, SVC_INVALID,
+                                     "Permanent deletion requires --yes");
+    }
+
+    char rev_out[DB_REVISION_CAP] = {0};
+    if (!service_set_lifecycle(session, id, opts->opt_expected_rev, opts->item_action,
+                               rev_out, sizeof(rev_out), &svc_st, err_buf, sizeof(err_buf))) {
+        return cli_print_service_err(opts->json_out, svc_st, err_buf);
+    }
+    if (opts->json_out) {
+        printf("{\"ok\":true,\"id\":%" PRId64 ",\"action\":", id);
+        bj_fprint_json_str(stdout, opts->item_action);
+        fputs(",\"revision\":", stdout);
+        bj_fprint_json_str(stdout, rev_out);
+        fputs("}\n", stdout);
+        fflush(stdout);
+    } else {
+        printf("Item #%" PRId64 ": %s complete.\n", id, opts->item_action);
+    }
+    return 0;
+}
+
+static int run_cmd_migrate(LockfastSession *session,
+                           const CliOptions *opts,
+                           const char *vault_path,
+                           const char *verified_pw) {
+    char *pw = sodium_malloc(MAX_PASS_LEN);
+    if (!pw) {
+        return cli_print_service_err(opts->json_out, SVC_ERR, "Out of locked memory");
+    }
+    memset(pw, 0, MAX_PASS_LEN);
+    if (verified_pw && verified_pw[0] != '\0') {
+        snprintf(pw, MAX_PASS_LEN, "%s", verified_pw);
+    } else {
+        InputStatus ist = read_password("Confirm master password: ", pw, MAX_PASS_LEN);
+        if (ist != INPUT_OK || pw[0] == '\0') {
+            free_secret(pw);
+            return cli_print_service_err(opts->json_out, SVC_LOCKED, "Master password confirmation required");
+        }
+    }
+
+    char bk_buf[1400] = {0};
+    const char *bk_path = opts->opt_backup;
+    if (!bk_path || bk_path[0] == '\0') {
+        uint32_t rnd = randombytes_random();
+        time_t now = time(NULL);
+        int bn = snprintf(bk_buf, sizeof(bk_buf), "%s.pre-v4-%" PRId64 "-%08" PRIx32 ".bk4",
+                          vault_path, (int64_t)(now > 0 ? now : 0), rnd);
+        if (bn > 0 && (size_t)bn < sizeof(bk_buf)) bk_path = bk_buf;
+    }
+
+    size_t backfilled = 0U;
+    ServiceStatus svc_st = SVC_OK;
+    char err_buf[256] = {0};
+    bool svc_ok = service_migrate_v4(session, pw, bk_path, &backfilled, &svc_st, err_buf, sizeof(err_buf));
+    free_secret(pw);
+
+    if (!svc_ok) {
+        return cli_print_service_err(opts->json_out, svc_st, err_buf);
+    }
+    if (opts->json_out) {
+        printf("{\"ok\":true,\"extSchemaVersion\":4,\"backfilled\":%zu,\"backupPath\":", backfilled);
+        bj_fprint_json_str(stdout, bk_path ? bk_path : "");
+        fputs("}\n", stdout);
+        fflush(stdout);
+    } else {
+        printf("Migrated vault to v4 schema (%zu items backfilled, backup: %s).\n",
+               backfilled, bk_path ? bk_path : "in-memory verified");
+    }
+    return 0;
+}
+
 static int run_cmd_get_or_totp(LockfastSession *session, const CliOptions *opts) {
+    int64_t id = 0;
+    ServiceStatus svc_st = SVC_OK;
+    char err_buf[256] = {0};
+    if (!service_resolve_item_id(session, opts->target, &id, &svc_st, err_buf, sizeof(err_buf))) {
+        return cli_print_service_err(opts->json_out, svc_st, err_buf);
+    }
+
+    if (opts->cmd == CMD_GET && opts->json_out) {
+        ServiceItemDetail detail;
+        if (!service_get_item(session, id, &detail, &svc_st, err_buf, sizeof(err_buf))) {
+            return cli_print_service_err(true, svc_st, err_buf);
+        }
+        cli_emit_detail_json(&detail, opts->reveal);
+        service_detail_free(&detail);
+        return 0;
+    }
+
     VaultEntry *entry = sodium_malloc(sizeof(*entry));
     if (!entry) {
-        fprintf(stderr, "Fatal: out of locked memory.\n");
-        return 1;
+        return cli_print_service_err(opts->json_out, SVC_ERR, "Out of locked memory");
     }
     memset(entry, 0, sizeof(*entry));
-
-    int rc = 1;
-    if (!resolve_single_entry(session, opts->target, entry)) {
-        goto cleanup;
+    if (!session_get_entry(session, id, entry)) {
+        free_secret(entry);
+        return cli_print_service_err(opts->json_out, SVC_NOT_FOUND, "Entry not found or decryption failed");
     }
 
+    int rc = 1;
     if (opts->cmd == CMD_GET) {
         if (opts->reveal) {
             print_sanitized(entry->password);
@@ -2767,21 +3491,34 @@ static int run_cmd_get_or_totp(LockfastSession *session, const CliOptions *opts)
         }
     } else {
         if (entry->totp[0] == '\0') {
-            fprintf(stderr, "Entry #%" PRId64 " ('", entry->id);
-            fprint_sanitized(stderr, entry->title);
-            fprintf(stderr, "') has no TOTP secret configured.\n");
-            goto cleanup;
+            free_secret(entry);
+            return cli_print_service_err(opts->json_out, SVC_NOT_FOUND, "No TOTP secret configured");
         }
         char code[16];
         memset(code, 0, sizeof(code));
         uint32_t rem_sec = 0;
         time_t now = time(NULL);
         if (now < 0 || !totp_generate(entry->totp, (int64_t)now, code, sizeof(code), &rem_sec)) {
-            fprintf(stderr, "Error: failed to compute TOTP code for entry #%" PRId64 ".\n", entry->id);
             crypto_wipe(code, sizeof(code));
-            goto cleanup;
+            free_secret(entry);
+            return cli_print_service_err(opts->json_out, SVC_ERR, "Failed to compute TOTP code");
         }
-        if (opts->reveal) {
+        if (opts->json_out) {
+            printf("{\"ok\":true,\"id\":%" PRId64 ",\"totpRemainingSec\":%u", entry->id, rem_sec);
+            if (opts->reveal) {
+                fputs(",\"code\":", stdout);
+                bj_fprint_json_str(stdout, code);
+            } else {
+                bool copied = clipboard_copy_secret(code);
+                printf(",\"copied\":%s", copied ? "true" : "false");
+                if (copied) rc = 0;
+                goto totp_json_end;
+            }
+            rc = 0;
+        totp_json_end:
+            fputs("}\n", stdout);
+            fflush(stdout);
+        } else if (opts->reveal) {
             printf("%s (%us left)\n", code, rem_sec);
             rc = 0;
         } else if (clipboard_copy_secret(code)) {
@@ -2796,13 +3533,13 @@ static int run_cmd_get_or_totp(LockfastSession *session, const CliOptions *opts)
         crypto_wipe(code, sizeof(code));
     }
 
-cleanup:
     free_secret(entry);
     return rc;
 }
 
 static bool unlock_existing_vault(LockfastSession *session,
                                   char *pass1,
+                                  char *opt_keep_pw,
                                   int *out_exit_code) {
     bool unlocked = false;
     for (int attempt = 0; attempt < MAX_UNLOCK_ATTEMPTS; attempt++) {
@@ -2814,7 +3551,7 @@ static bool unlock_existing_vault(LockfastSession *session,
                 } else if (g_timed_out) {
                     *out_exit_code = 0;
                 } else {
-                    *out_exit_code = 1;
+                    *out_exit_code = (int)SVC_LOCKED;
                 }
                 return false;
             }
@@ -2823,6 +3560,9 @@ static bool unlock_existing_vault(LockfastSession *session,
         }
 
         unlocked = session_unlock(session, pass1);
+        if (unlocked && opt_keep_pw) {
+            snprintf(opt_keep_pw, MAX_PASS_LEN, "%s", pass1);
+        }
         crypto_wipe(pass1, MAX_PASS_LEN);
 
         if (g_term_signal != 0) {
@@ -2835,13 +3575,14 @@ static bool unlock_existing_vault(LockfastSession *session,
 
         int remaining = MAX_UNLOCK_ATTEMPTS - attempt - 1;
         if (remaining > 0) {
-            printf("Access denied: wrong master password (%d attempt%s remaining).\n",
-                   remaining, remaining == 1 ? "" : "s");
+            fprintf(cli_prompt_out(),
+                    "Access denied: wrong master password (%d attempt%s remaining).\n",
+                    remaining, remaining == 1 ? "" : "s");
         }
     }
 
-    printf("Access denied: maximum unlock attempts exceeded.\n");
-    *out_exit_code = 1;
+    fprintf(cli_prompt_out(), "Access denied: maximum unlock attempts exceeded.\n");
+    *out_exit_code = (int)SVC_LOCKED;
     return false;
 }
 
@@ -2862,28 +3603,27 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    g_prompt_to_stderr = opts.json_out;
+
     if (!harden_process()) {
-        fprintf(stderr, "Fatal: failed to apply process security hardening.\n");
-        return 1;
+        return cli_print_service_err(opts.json_out, SVC_ERR, "Failed to apply process security hardening");
     }
 
     if (!crypto_init()) {
-        fprintf(stderr, "Fatal: failed to initialize libsodium.\n");
         cleanup_signal_pipe();
-        return 1;
+        return cli_print_service_err(opts.json_out, SVC_ERR, "Failed to initialize libsodium");
     }
 
-    if (opts.cmd == CMD_GEN) {
+    if (opts.cmd == CMD_SCHEMA || opts.cmd == CMD_GEN) {
         if (!opts.no_sandbox &&
             lockfast_sandbox_apply_client(NULL, NULL, NULL, NULL) == SANDBOX_ERROR) {
-            fprintf(stderr, "Fatal: failed to apply Landlock sandbox.\n");
             cleanup_signal_pipe();
-            return 1;
+            return cli_print_service_err(opts.json_out, SVC_ERR, "Failed to apply Landlock sandbox");
         }
-        int gen_rc = run_cmd_gen(&opts);
+        int cmd_rc = (opts.cmd == CMD_SCHEMA) ? run_cmd_schema() : run_cmd_gen(&opts);
         cleanup_signal_pipe();
         clipboard_reap_cleaner(false);
-        return gen_rc;
+        return cmd_rc;
     }
     if (opts.cmd == CMD_AGENT) {
         int agent_rc = run_cmd_agent(&opts);
@@ -2897,7 +3637,7 @@ int main(int argc, char **argv) {
     if (!vault_path) {
         if (!db_default_vault_path(default_vault_path, sizeof(default_vault_path))) {
             cleanup_signal_pipe();
-            return 1;
+            return cli_print_service_err(opts.json_out, SVC_ERR, "Failed resolving vault path");
         }
         vault_path = default_vault_path;
     }
@@ -2909,19 +3649,16 @@ int main(int argc, char **argv) {
     session_init(&session, g_idle_timeout_sec);
     bool initialized = false;
     if (!session_open(&session, vault_path, &initialized)) {
-        fprintf(stderr, "Fatal: failed to open or inspect %s.\n", vault_path);
         cleanup_signal_pipe();
-        return 1;
+        return cli_print_service_err(opts.json_out, SVC_ERR, "Failed to open vault");
     }
     g_active_session = &session;
 
     if (!initialized && opts.cmd != CMD_INTERACTIVE) {
-        fprintf(stderr, "Vault '%s' is not initialized. Run 'lockfast' interactively first to create it.\n",
-                vault_path);
         g_active_session = NULL;
         session_lock(&session);
         cleanup_signal_pipe();
-        return 1;
+        return cli_print_service_err(opts.json_out, SVC_LOCKED, "Vault is not initialized");
     }
 
     if (opts.cmd != CMD_INTERACTIVE && !opts.no_sandbox) {
@@ -2941,30 +3678,34 @@ int main(int argc, char **argv) {
         } else if (opts.cmd == CMD_EXPORT &&
                    lockfast_sandbox_parent_dir(opts.target, target_dir, sizeof(target_dir))) {
             extra_rw = target_dir;
+        } else if (opts.cmd == CMD_MIGRATE && opts.opt_backup &&
+                   lockfast_sandbox_parent_dir(opts.opt_backup, target_dir, sizeof(target_dir))) {
+            extra_rw = target_dir;
         }
         if (lockfast_sandbox_apply_client(vdir, sdir, extra_ro, extra_rw) == SANDBOX_ERROR) {
-            fprintf(stderr, "Fatal: failed to apply Landlock sandbox.\n");
             g_active_session = NULL;
             session_lock(&session);
             cleanup_signal_pipe();
-            return 1;
+            return cli_print_service_err(opts.json_out, SVC_ERR, "Failed to apply Landlock sandbox");
         }
     }
 
     char *pass1 = sodium_malloc(MAX_PASS_LEN);
     char *pass2 = sodium_malloc(MAX_PASS_LEN);
-    if (!pass1 || !pass2) {
-        fprintf(stderr, "Fatal: failed to allocate locked memory.\n");
+    char *mig_pw = (opts.cmd == CMD_MIGRATE) ? sodium_malloc(MAX_PASS_LEN) : NULL;
+    if (!pass1 || !pass2 || (opts.cmd == CMD_MIGRATE && !mig_pw)) {
+        free_secret(mig_pw);
         free_secret(pass2);
         free_secret(pass1);
         g_active_session = NULL;
         session_lock(&session);
         cleanup_signal_pipe();
-        return 1;
+        return cli_print_service_err(opts.json_out, SVC_ERR, "Out of locked memory");
     }
 
     memset(pass1, 0, MAX_PASS_LEN);
     memset(pass2, 0, MAX_PASS_LEN);
+    if (mig_pw) memset(mig_pw, 0, MAX_PASS_LEN);
 
     int exit_code = 0;
 
@@ -3023,10 +3764,13 @@ int main(int argc, char **argv) {
                 printf("Vault unlocked via lockfast-agent.\n");
             }
         } else {
-            bool ok = unlock_existing_vault(&session, pass1, &exit_code);
+            bool ok = unlock_existing_vault(&session, pass1, mig_pw, &exit_code);
             free_secret(pass1);
             pass1 = NULL;
             if (!ok) {
+                if (opts.json_out) {
+                    (void)cli_print_service_err(true, SVC_LOCKED, "Vault unlock failed");
+                }
                 goto shutdown;
             }
             if (use_agent) {
@@ -3038,8 +3782,30 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (opts.cmd == CMD_LIST) {
+        exit_code = run_cmd_list(&session, &opts);
+        goto shutdown;
+    }
     if (opts.cmd == CMD_GET || opts.cmd == CMD_TOTP) {
         exit_code = run_cmd_get_or_totp(&session, &opts);
+        goto shutdown;
+    }
+    if (opts.cmd == CMD_ADD) {
+        exit_code = run_cmd_add(&session, &opts);
+        goto shutdown;
+    }
+    if (opts.cmd == CMD_EDIT) {
+        exit_code = run_cmd_edit(&session, &opts);
+        goto shutdown;
+    }
+    if (opts.cmd == CMD_ITEM) {
+        exit_code = run_cmd_item(&session, &opts);
+        goto shutdown;
+    }
+    if (opts.cmd == CMD_MIGRATE) {
+        exit_code = run_cmd_migrate(&session, &opts, vault_path, mig_pw);
+        free_secret(mig_pw);
+        mig_pw = NULL;
         goto shutdown;
     }
     if (opts.cmd == CMD_EMERGENCY) {
@@ -3216,6 +3982,7 @@ int main(int argc, char **argv) {
     }
 
 shutdown:
+    free_secret(mig_pw);
     free_secret(pass2);
     free_secret(pass1);
     int sig = (int)g_term_signal;

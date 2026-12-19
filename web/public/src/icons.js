@@ -1,228 +1,355 @@
 import { svgEl } from './dom.js';
 
 export const AVATAR_PALETTE = [
-  ['#0572EC', '#0284C7', '#E0F2FE', '#075985'],
-  ['#0F766E', '#0D9488', '#CCFBF1', '#115E59'],
-  ['#4F46E5', '#6366F1', '#E0E7FF', '#3730A3'],
-  ['#7C3AED', '#9333EA', '#F3E8FF', '#6B21A8'],
-  ['#BE185D', '#DB2777', '#FCE7F3', '#9D174D'],
-  ['#B45309', '#D97706', '#FEF3C7', '#92400E'],
-  ['#0369A1', '#0891B2', '#CFFAFE', '#155E75'],
-  ['#15803D', '#059669', '#DCFCE7', '#166534'],
-  ['#B91C1C', '#DC2626', '#FEE2E2', '#991B1B'],
-  ['#334155', '#475569', '#E2E8F0', '#1E293B'],
-  ['#1D4ED8', '#2563EB', '#DBEAFE', '#1E40AF'],
-  ['#6D28D9', '#7C3AED', '#EDE9FE', '#5B21B6'],
+  ['#2563eb', '#1d4ed8'],
+  ['#0ea5e9', '#0369a1'],
+  ['#7c3aed', '#5b21b6'],
+  ['#db2777', '#9d174d'],
+  ['#ea580c', '#c2410c'],
+  ['#059669', '#047857'],
+  ['#0891b2', '#155e75'],
+  ['#4f46e5', '#3730a3'],
+  ['#d97706', '#b45309'],
+  ['#e11d48', '#be123c'],
+  ['#0284c7', '#075985'],
+  ['#16a34a', '#15803d'],
 ];
 
-const INLINE_ICON_SHAPES = {
-  lock: () => [
-    svgEl('rect', { x: 4, y: 11, width: 16, height: 10, rx: 2.5 }),
-    svgEl('path', { d: 'M8 11V7a4 4 0 0 1 8 0v4' }),
-    svgEl('circle', { cx: 12, cy: 16, r: 1.2, fill: 'currentColor' }),
+const CATEGORY_COLORS = {
+  note: ['#f59e0b', '#d97706'],
+  card: ['#2563eb', '#1e40af'],
+  identity: ['#7c3aed', '#5b21b6'],
+  passkey: ['#0891b2', '#0e7490'],
+  ssh: ['#334155', '#0f172a'],
+  api: ['#059669', '#047857'],
+  license: ['#db2777', '#9d174d'],
+  wifi: ['#0284c7', '#0369a1'],
+  bank: ['#0d9488', '#115e59'],
+  password: ['#4f46e5', '#3730a3'],
+  document: ['#d97706', '#b45309'],
+  crypto_wallet: ['#ea580c', '#c2410c'],
+  database: ['#0f766e', '#115e59'],
+  driver_license: ['#2563eb', '#1d4ed8'],
+  email_account: ['#0ea5e9', '#0369a1'],
+  medical_record: ['#e11d48', '#be123c'],
+  membership: ['#9333ea', '#7e22ce'],
+  outdoor_license: ['#16a34a', '#15803d'],
+  passport: ['#1d4ed8', '#1e3a8a'],
+  reward_program: ['#eab308', '#ca8a04'],
+  server: ['#475569', '#1e293b'],
+  ssn: ['#dc2626', '#991b1b'],
+};
+
+const BRAND_RULES = [
+  { match: /(^|\.)github\./i, from: '#24292e', to: '#0d1117', icon: 'brand-github' },
+  { match: /(^|\.)gitlab\./i, from: '#fc6d26', to: '#e24329', icon: 'brand-gitlab' },
+  { match: /(^|\.)google\./i, from: '#4285f4', to: '#1a73e8', icon: 'brand-google' },
+  { match: /(^|\.)cloudflare\./i, from: '#f48120', to: '#d95b00', icon: 'brand-cloud' },
+  { match: /(^|\.)aws\.amazon\./i, from: '#f59e0b', to: '#c2410c', icon: 'brand-cloud' },
+  { match: /(^|\.)proton\./i, from: '#6d4aff', to: '#4c2cc7', icon: 'brand-proton' },
+  { match: /(^|\.)tailscale\./i, from: '#2b2d3c', to: '#111827', icon: 'brand-nodes' },
+  { match: /(^|\.)apple\./i, from: '#374151', to: '#111827', icon: 'brand-apple' },
+  { match: /(^|\.)microsoft\.|live\.com$/i, from: '#0078d4', to: '#005a9e', icon: 'brand-grid' },
+  { match: /(^|\.)stripe\./i, from: '#635bff', to: '#4338ca', icon: 'brand-card' },
+  { match: /(^|\.)discord\./i, from: '#5865f2', to: '#404eed', icon: 'brand-chat' },
+  { match: /(^|\.)openai\.|chatgpt\./i, from: '#10a37f', to: '#047857', icon: 'brand-spark' },
+  { match: /(^|\.)anthropic\.|claude\.ai$/i, from: '#d97757', to: '#b45309', icon: 'brand-spark' },
+  { match: /(^|\.)fastmail\./i, from: '#2f65d9', to: '#1d4ed8', icon: 'brand-mail' },
+  { match: /(^|\.)docker\./i, from: '#0db7ed', to: '#0284c7', icon: 'brand-box' },
+];
+
+const INLINE_ICONS = {
+  star: [
+    ['polygon', { points: '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2' }],
   ],
-  unlock: () => [
-    svgEl('rect', { x: 4, y: 11, width: 16, height: 10, rx: 2.5 }),
-    svgEl('path', { d: 'M8 11V7a4 4 0 0 1 7.6-1.7' }),
+  'star-filled': [
+    ['polygon', { points: '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2', fill: 'currentColor' }],
   ],
-  search: () => [
-    svgEl('circle', { cx: 11, cy: 11, r: 7 }),
-    svgEl('path', { d: 'm20 20-3.5-3.5' }),
+  key: [
+    ['circle', { cx: '7.5', cy: '15.5', r: '4.5' }],
+    ['path', { d: 'm21 2-9.6 9.6M15.5 7.5l3 3M18 5l2.5 2.5' }],
   ],
-  clock: () => [
-    svgEl('circle', { cx: 12, cy: 12, r: 9 }),
-    svgEl('path', { d: 'M12 7v5l3 2' }),
+  passkey: [
+    ['circle', { cx: '9', cy: '7', r: '4' }],
+    ['path', { d: 'M3 21v-2a4 4 0 0 1 4-4h2' }],
+    ['circle', { cx: '17', cy: '15', r: '2.5' }],
+    ['path', { d: 'M17 17.5V22h2m-2-2h1.5' }],
   ],
-  passkey: () => [
-    svgEl('circle', { cx: 9.5, cy: 7.5, r: 3.5 }),
-    svgEl('path', { d: 'M3 20c0-3.3 2.9-6 6.5-6 1.2 0 2.3.3 3.2.8' }),
-    svgEl('circle', { cx: 17, cy: 17, r: 2.2 }),
-    svgEl('path', { d: 'M18.8 15.2 22 12m-1.5 1.5 1.5 1.5' }),
+  note: [
+    ['path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' }],
+    ['polyline', { points: '14 2 14 8 20 8' }],
+    ['line', { x1: '8', y1: '13', x2: '16', y2: '13' }],
+    ['line', { x1: '8', y1: '17', x2: '13', y2: '17' }],
   ],
-  folder: () => [
-    svgEl('path', { d: 'M3 6.5A2.5 2.5 0 0 1 5.5 4H9l2 2.5h7.5A2.5 2.5 0 0 1 21 9v8.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5V6.5Z' }),
+  file: [
+    ['path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' }],
+    ['polyline', { points: '14 2 14 8 20 8' }],
   ],
-  tag: () => [
-    svgEl('path', { d: 'M4 12V5a1 1 0 0 1 1-1h7l8 8-7 7-9-7Z' }),
-    svgEl('circle', { cx: 8.5, cy: 8.5, r: 1.2, fill: 'currentColor' }),
+  database: [
+    ['ellipse', { cx: '12', cy: '5', rx: '8', ry: '3' }],
+    ['path', { d: 'M4 5v14c0 1.66 3.58 3 8 3s8-1.34 8-3V5' }],
+    ['path', { d: 'M4 12c0 1.66 3.58 3 8 3s8-1.34 8-3' }],
   ],
-  copy: () => [
-    svgEl('rect', { x: 9, y: 9, width: 11, height: 11, rx: 2 }),
-    svgEl('path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }),
+  mail: [
+    ['rect', { x: '3', y: '5', width: '18', height: '14', rx: '2' }],
+    ['polyline', { points: '3 7 12 13 21 7' }],
   ],
-  check: () => [
-    svgEl('path', { d: 'm5 12.5 4.5 4.5 9.5-10' }),
+  globe: [
+    ['circle', { cx: '12', cy: '12', r: '9' }],
+    ['line', { x1: '3', y1: '12', x2: '21', y2: '12' }],
+    ['path', { d: 'M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18z' }],
   ],
-  shield: () => [
-    svgEl('path', { d: 'M12 3l7 3v5c0 5-3.2 8.8-7 10-3.8-1.2-7-5-7-10V6l7-3Z' }),
-    svgEl('path', { d: 'm9.5 12 1.8 1.8 3.5-3.8' }),
+  card: [
+    ['rect', { x: '2', y: '5', width: '20', height: '14', rx: '2.5' }],
+    ['line', { x1: '2', y1: '10', x2: '22', y2: '10' }],
+    ['line', { x1: '6', y1: '15', x2: '10', y2: '15' }],
   ],
-  key: () => [
-    svgEl('circle', { cx: 8, cy: 15, r: 4 }),
-    svgEl('path', { d: 'M11 12l8-8m-3 3l2.5 2.5M14 9l2 2' }),
+  user: [
+    ['circle', { cx: '12', cy: '8', r: '4' }],
+    ['path', { d: 'M5 20a7 7 0 0 1 14 0' }],
   ],
-  star: () => [
-    svgEl('path', { d: 'm12 3.5 2.6 5.3 5.9.9-4.3 4.2 1 5.9L12 17l-5.2 2.8 1-5.9-4.3-4.2 5.9-.9L12 3.5Z' }),
+  terminal: [
+    ['polyline', { points: '4 17 10 11 4 5' }],
+    ['line', { x1: '12', y1: '19', x2: '20', y2: '19' }],
   ],
-  note: () => [
-    svgEl('path', { d: 'M6 3h9l4 4v14H6V3Z' }),
-    svgEl('path', { d: 'M15 3v4h4M9 12h6M9 16h4' }),
+  code: [
+    ['polyline', { points: '16 18 22 12 16 6' }],
+    ['polyline', { points: '8 6 2 12 8 18' }],
   ],
-  plus: () => [
-    svgEl('path', { d: 'M12 5v14M5 12h14' }),
+  award: [
+    ['circle', { cx: '12', cy: '8', r: '5' }],
+    ['path', { d: 'M8.5 12.5 7 22l5-3 5 3-1.5-9.5' }],
   ],
-  vault: () => [
-    svgEl('rect', { x: 3, y: 4, width: 18, height: 16, rx: 3 }),
-    svgEl('circle', { cx: 12, cy: 12, r: 3.5 }),
-    svgEl('path', { d: 'M12 8.5V7m0 10v-1.5M8.5 12H7m10 0h-1.5' }),
+  wifi: [
+    ['path', { d: 'M5 12.55a11 11 0 0 1 14 0' }],
+    ['path', { d: 'M8.53 16.11a6 6 0 0 1 6.95 0' }],
+    ['circle', { cx: '12', cy: '20', r: '1', fill: 'currentColor' }],
   ],
-  'chevron-down': () => [
-    svgEl('path', { d: 'm6 9 6 6 6-6' }),
+  bank: [
+    ['polygon', { points: '12 3 3 8 21 8 12 3' }],
+    ['line', { x1: '5', y1: '10', x2: '5', y2: '18' }],
+    ['line', { x1: '10', y1: '10', x2: '10', y2: '18' }],
+    ['line', { x1: '14', y1: '10', x2: '14', y2: '18' }],
+    ['line', { x1: '19', y1: '10', x2: '19', y2: '18' }],
+    ['line', { x1: '3', y1: '20', x2: '21', y2: '20' }],
   ],
-  'chevron-left': () => [
-    svgEl('path', { d: 'm15 18-6-6 6-6' }),
+  vault: [
+    ['rect', { x: '3', y: '3', width: '18', height: '18', rx: '3' }],
+    ['circle', { cx: '12', cy: '12', r: '3.5' }],
   ],
-  more: () => [
-    svgEl('circle', { cx: 6, cy: 12, r: 1.5, fill: 'currentColor' }),
-    svgEl('circle', { cx: 12, cy: 12, r: 1.5, fill: 'currentColor' }),
-    svgEl('circle', { cx: 18, cy: 12, r: 1.5, fill: 'currentColor' }),
+  shield: [
+    ['path', { d: 'M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z' }],
   ],
-  edit: () => [
-    svgEl('path', { d: 'M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5Z' }),
+  clock: [
+    ['circle', { cx: '12', cy: '12', r: '9' }],
+    ['polyline', { points: '12 7 12 12 15.5 14' }],
   ],
-  trash: () => [
-    svgEl('path', { d: 'M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5' }),
+  archive: [
+    ['rect', { x: '3', y: '4', width: '18', height: '4', rx: '1' }],
+    ['path', { d: 'M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8' }],
+    ['line', { x1: '10', y1: '12', x2: '14', y2: '12' }],
   ],
-  eye: () => [
-    svgEl('path', { d: 'M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12Z' }),
-    svgEl('circle', { cx: 12, cy: 12, r: 2.8 }),
+  restore: [
+    ['polyline', { points: '1 4 1 10 7 10' }],
+    ['path', { d: 'M3.51 15a9 9 0 1 0 2.13-9.36L1 10' }],
   ],
-  'eye-off': () => [
-    svgEl('path', { d: 'M3 3l18 18M10.6 10.6a2.5 2.5 0 0 0 3.4 3.4M6.5 6.8C4 8.5 2 12 2 12s3.8 6.5 10 6.5c2.2 0 4.2-.7 5.8-1.7M9.9 5.3A10.7 10.7 0 0 1 12 5.5c6.2 0 10 6.5 10 6.5a15.3 15.3 0 0 1-2.8 3.6' }),
+  duplicate: [
+    ['rect', { x: '9', y: '9', width: '11', height: '11', rx: '2' }],
+    ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }],
   ],
-  expand: () => [
-    svgEl('path', { d: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7' }),
+  qr: [
+    ['rect', { x: '3', y: '3', width: '7', height: '7', rx: '1' }],
+    ['rect', { x: '14', y: '3', width: '7', height: '7', rx: '1' }],
+    ['rect', { x: '3', y: '14', width: '7', height: '7', rx: '1' }],
+    ['path', { d: 'M14 14h3v3h-3zM18 18h3v3h-3zM14 20h2M20 14v2' }],
   ],
-  external: () => [
-    svgEl('path', { d: 'M14 4h6v6M10 14 20 4M18 13v6a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h6' }),
+  folder: [
+    ['path', { d: 'M3 7v11a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-7l-2-2H5a2 2 0 0 0-2 2z' }],
   ],
-  dice: () => [
-    svgEl('rect', { x: 4, y: 4, width: 16, height: 16, rx: 3.5 }),
-    svgEl('circle', { cx: 9, cy: 9, r: 1, fill: 'currentColor' }),
-    svgEl('circle', { cx: 15, cy: 9, r: 1, fill: 'currentColor' }),
-    svgEl('circle', { cx: 12, cy: 12, r: 1, fill: 'currentColor' }),
-    svgEl('circle', { cx: 9, cy: 15, r: 1, fill: 'currentColor' }),
-    svgEl('circle', { cx: 15, cy: 15, r: 1, fill: 'currentColor' }),
+  tag: [
+    ['path', { d: 'M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z' }],
+    ['circle', { cx: '7', cy: '7', r: '1.2', fill: 'currentColor' }],
   ],
-  'arrow-right': () => [
-    svgEl('path', { d: 'M5 12h14m-6-6 6 6-6 6' }),
+  bolt: [
+    ['polygon', { points: '13 2 3 14 12 14 11 22 21 10 12 10 13 2' }],
   ],
-  refresh: () => [
-    svgEl('path', { d: 'M21 12a9 9 0 0 0-15.5-6.3L3 8m0-5v5h5M3 12a9 9 0 0 0 15.5 6.3L21 16m0 5v-5h-5' }),
+  dots: [
+    ['circle', { cx: '12', cy: '5', r: '1.4', fill: 'currentColor' }],
+    ['circle', { cx: '12', cy: '12', r: '1.4', fill: 'currentColor' }],
+    ['circle', { cx: '12', cy: '19', r: '1.4', fill: 'currentColor' }],
   ],
-  'alert-triangle': () => [
-    svgEl('path', { d: 'M10.3 3.9 2.4 17.5a2 2 0 0 0 1.7 3h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z' }),
-    svgEl('path', { d: 'M12 9v4m0 4h.01' }),
+  'chevron-down': [
+    ['polyline', { points: '6 9 12 15 18 9' }],
   ],
-  globe: () => [
-    svgEl('circle', { cx: 12, cy: 12, r: 9 }),
-    svgEl('path', { d: 'M3.6 9h16.8M3.6 15h16.8M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18' }),
+  'chevron-right': [
+    ['polyline', { points: '9 6 15 12 9 18' }],
   ],
-  lifebuoy: () => [
-    svgEl('circle', { cx: 12, cy: 12, r: 9 }),
-    svgEl('circle', { cx: 12, cy: 12, r: 3.5 }),
-    svgEl('path', { d: 'm6.5 6.5 3 3M14.5 14.5l3 3M17.5 6.5l-3 3M9.5 14.5l-3 3' }),
+  'brand-github': [
+    ['path', { d: 'M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21' }],
+  ],
+  'brand-gitlab': [
+    ['polygon', { points: '12 20 3 13 6 4 9 11 15 11 18 4 21 13 12 20' }],
+  ],
+  'brand-google': [
+    ['path', { d: 'M20.5 12.2c0-.7-.1-1.4-.2-2H12v3.8h4.8c-.2 1.1-.8 2-1.7 2.6v2.2h2.8c1.6-1.5 2.6-3.7 2.6-6.6z' }],
+    ['path', { d: 'M12 21c2.4 0 4.5-.8 6-2.2l-2.8-2.2c-.8.5-1.8.9-3.2.9-2.4 0-4.5-1.6-5.2-3.9H3.9v2.3A9 9 0 0 0 12 21z' }],
+    ['path', { d: 'M6.8 13.6a5.4 5.4 0 0 1 0-3.2V8.1H3.9a9 9 0 0 0 0 7.8l2.9-2.3z' }],
+    ['path', { d: 'M12 6.5c1.3 0 2.5.5 3.4 1.3l2.6-2.6A9 9 0 0 0 3.9 8.1l2.9 2.3C7.5 8.1 9.6 6.5 12 6.5z' }],
+  ],
+  'brand-cloud': [
+    ['path', { d: 'M6.5 19h11a4.5 4.5 0 0 0 .9-8.9A5.5 5.5 0 0 0 7.8 9.2 3.8 3.8 0 0 0 6.5 19z' }],
+  ],
+  'brand-proton': [
+    ['path', { d: 'M6 20V5h6.5a4.5 4.5 0 0 1 0 9H6' }],
+  ],
+  'brand-nodes': [
+    ['circle', { cx: '6', cy: '7', r: '1.6', fill: 'currentColor' }],
+    ['circle', { cx: '12', cy: '7', r: '1.6', fill: 'currentColor' }],
+    ['circle', { cx: '18', cy: '7', r: '1.6', fill: 'currentColor' }],
+    ['circle', { cx: '9', cy: '13', r: '1.6', fill: 'currentColor' }],
+    ['circle', { cx: '15', cy: '13', r: '1.6', fill: 'currentColor' }],
+    ['circle', { cx: '12', cy: '18', r: '1.6', fill: 'currentColor' }],
+  ],
+  'brand-apple': [
+    ['path', { d: 'M16.5 12.5c0-2.1 1.7-3.1 1.8-3.2a3.9 3.9 0 0 0-3.1-1.6c-1.3-.1-2.5.8-3.2.8-.7 0-1.7-.8-2.8-.8A4.1 4.1 0 0 0 5.7 10c-1.5 2.6-.4 6.5 1.1 8.6.7 1 1.6 2.2 2.7 2.1 1.1 0 1.5-.7 2.8-.7 1.3 0 1.7.7 2.8.7 1.2 0 1.9-1 2.6-2.1.8-1.2 1.2-2.4 1.2-2.5-.1-.1-2.4-.9-2.4-3.6z' }],
+    ['path', { d: 'M14 5.5A3.5 3.5 0 0 0 14.8 3a3.6 3.6 0 0 0-2.4 1.2 3.3 3.3 0 0 0-.8 2.4 2.9 2.9 0 0 0 2.4-1.1z' }],
+  ],
+  'brand-grid': [
+    ['rect', { x: '4', y: '4', width: '7', height: '7' }],
+    ['rect', { x: '13', y: '4', width: '7', height: '7' }],
+    ['rect', { x: '4', y: '13', width: '7', height: '7' }],
+    ['rect', { x: '13', y: '13', width: '7', height: '7' }],
+  ],
+  'brand-card': [
+    ['rect', { x: '3', y: '5', width: '18', height: '14', rx: '2.5' }],
+    ['line', { x1: '3', y1: '10', x2: '21', y2: '10' }],
+  ],
+  'brand-chat': [
+    ['path', { d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' }],
+  ],
+  'brand-spark': [
+    ['path', { d: 'M12 3l1.9 5.9L20 11l-6.1 2.1L12 19l-1.9-5.9L4 11l6.1-2.1z' }],
+  ],
+  'brand-mail': [
+    ['rect', { x: '3', y: '5', width: '18', height: '14', rx: '2' }],
+    ['polyline', { points: '3 7 12 13 21 7' }],
+  ],
+  'brand-box': [
+    ['path', { d: 'M12 3 4 7.5v9L12 21l8-4.5v-9L12 3z' }],
+    ['polyline', { points: '4 7.5 12 12 20 7.5' }],
+    ['line', { x1: '12', y1: '12', x2: '12', y2: '21' }],
   ],
 };
 
 export function hashString(str) {
-  const input = String(str ?? '');
-  let hash = 2166136261;
-  for (let i = 0; i < input.length; i++) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
+  let h = 2166136261;
+  const s = String(str || '');
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
   }
-  return hash >>> 0;
+  return h >>> 0;
 }
 
 export function safeHttpUrl(raw) {
-  if (!raw) return null;
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
   try {
-    const parsed = new URL(raw);
-    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-      return parsed;
-    }
-  } catch {}
+    const u = new URL(/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) ? trimmed : `https://${trimmed}`);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u;
+  } catch {
+    return null;
+  }
   return null;
 }
 
 export function extractHost(url) {
   const parsed = safeHttpUrl(url);
-  return parsed ? parsed.hostname.replace(/^www\./, '') : '';
+  if (parsed) return parsed.hostname.replace(/^www\./, '');
+  return String(url || '').replace(/^[a-zA-Z]+:\/\//, '').split('/')[0];
 }
 
 export function isInsecureHttp(parsedUrl) {
-  if (!parsedUrl || parsedUrl.protocol !== 'http:') return false;
-  const h = parsedUrl.hostname;
-  return h !== 'localhost' && h !== '127.0.0.1' && h !== '::1' && h !== '[::1]';
+  if (!parsedUrl) return false;
+  const h = parsedUrl.hostname.toLowerCase();
+  return parsedUrl.protocol === 'http:' && h !== 'localhost' && h !== '127.0.0.1' && h !== '::1';
 }
 
-export function getSquircleAvatarData(title, url) {
-  const host = extractHost(url);
-  const seedStr = (host || title || 'L').toLowerCase();
-  const h = hashString(seedStr);
-  const palette = AVATAR_PALETTE[h % AVATAR_PALETTE.length];
-  const clean = (title || host || '?').trim();
-  const parts = clean.split(/[\s._/-]+/).filter(Boolean);
-  let initials = clean.slice(0, 2).toUpperCase();
-  if (parts.length >= 2) {
-    initials = (parts[0][0] + parts[1][0]).toUpperCase();
-  } else if (parts.length === 1 && parts[0].length >= 2) {
-    initials = parts[0].slice(0, 2).toUpperCase();
+export function getSquircleAvatarData(title, url, itemType = 'login') {
+  const host = extractHost(url || '');
+  if (itemType === 'login' && host) {
+    const rule = BRAND_RULES.find((r) => r.match.test(host));
+    if (rule) {
+      return {
+        initials: '',
+        from: rule.from,
+        to: rule.to,
+        brandIcon: rule.icon,
+        brandClass: 'is-brand',
+      };
+    }
   }
-  return {
-    initials: initials || 'L',
-    c1: palette[0],
-    c2: palette[1],
-    pastelBg: palette[2],
-    pastelFg: palette[3],
-  };
+  if (itemType && itemType !== 'login' && CATEGORY_COLORS[itemType]) {
+    const [from, to] = CATEGORY_COLORS[itemType];
+    return { initials: '', from, to, brandIcon: null, brandClass: '' };
+  }
+  const cleanTitle = (title || host || '?').trim();
+  const words = cleanTitle.split(/[\s._-]+/).filter(Boolean);
+  let initials = '?';
+  if (words.length >= 2) {
+    initials = (words[0][0] + words[1][0]).toUpperCase();
+  } else if (words.length === 1) {
+    initials = words[0].slice(0, 2).toUpperCase();
+  }
+  const idx = hashString((host || cleanTitle).toLowerCase()) % AVATAR_PALETTE.length;
+  const [from, to] = AVATAR_PALETTE[idx];
+  return { initials, from, to, brandIcon: null, brandClass: '' };
 }
 
-export function applyAvatar(node, title, url) {
-  const av = getSquircleAvatarData(title, url);
-  node.textContent = av.initials;
-  node.style.setProperty('--av-c1', av.c1);
-  node.style.setProperty('--av-c2', av.c2);
-  node.style.setProperty('--av-pastel-bg', av.pastelBg);
-  node.style.setProperty('--av-pastel-fg', av.pastelFg);
-  return av;
+export function applyAvatar(node, title, url, itemType = 'login') {
+  if (!node) return;
+  const data = getSquircleAvatarData(title, url, itemType);
+  node.style.background = `linear-gradient(135deg, ${data.from}, ${data.to})`;
+  if (data.brandIcon) {
+    node.replaceChildren(inlineSvgIcon(data.brandIcon, 'ico avatar-glyph'));
+  } else {
+    node.textContent = data.initials;
+  }
 }
 
 export function icon(name, className = 'ico') {
-  const id = name.startsWith('ico-') ? name : `ico-${name}`;
+  if (INLINE_ICONS[name]) {
+    return inlineSvgIcon(name, className);
+  }
   return svgEl(
     'svg',
-    { className, 'aria-hidden': 'true' },
-    svgEl('use', { href: `#${id}` }),
+    { class: className, 'aria-hidden': 'true' },
+    svgEl('use', { href: `#ico-${name}` })
   );
 }
 
 export function inlineSvgIcon(name, className = 'ico') {
-  const factory = INLINE_ICON_SHAPES[name];
-  if (!factory) return icon(name, className);
+  const shapes = INLINE_ICONS[name];
+  if (!shapes) {
+    return svgEl(
+      'svg',
+      { class: className, 'aria-hidden': 'true' },
+      svgEl('use', { href: `#ico-${name}` })
+    );
+  }
   return svgEl(
     'svg',
     {
-      className,
+      class: className,
       viewBox: '0 0 24 24',
       fill: 'none',
       stroke: 'currentColor',
-      'stroke-width': '1.8',
+      'stroke-width': '1.85',
       'stroke-linecap': 'round',
       'stroke-linejoin': 'round',
       'aria-hidden': 'true',
     },
-    factory(),
+    ...shapes.map(([tag, attrs]) => svgEl(tag, attrs))
   );
 }

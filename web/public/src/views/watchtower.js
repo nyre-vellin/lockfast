@@ -1,141 +1,201 @@
-import { el, clear, mount } from '../dom.js';
-import { inlineSvgIcon, extractHost } from '../icons.js';
-import { createSquircleAvatar } from '../format.js';
+import { clear, el, mount, svgEl } from '../dom.js';
+import { createSquircleAvatar, formatRelativeDate } from '../format.js';
+import { icon } from '../icons.js';
 
-function getHealthHeadline(score, total) {
-  if (total === 0) return 'Empty Vault';
-  if (score >= 85) return 'Strong';
-  if (score >= 60) return 'Good';
-  return 'Needs Attention';
+function scoreTierColor(score) {
+  if (score >= 85) return 'good';
+  if (score >= 60) return 'fair';
+  return 'bad';
 }
 
-function getScoreUrgency(score) {
-  if (score < 60) return 'danger';
-  if (score < 85) return 'warning';
-  return 'strong';
+function buildScoreGauge(score) {
+  const s = Math.max(0, Math.min(100, Number(score || 0)));
+  const r = 46;
+  const circ = 2 * Math.PI * r;
+  const dash = circ * (1 - s / 100);
+  const tier = scoreTierColor(s);
+
+  const svg = svgEl(
+    'svg',
+    { class: 'wt-gauge-svg', width: '112', height: '112', viewBox: '0 0 112 112', 'aria-hidden': 'true' },
+    svgEl('circle', { class: 'wt-gauge-track', cx: '56', cy: '56', r: String(r), fill: 'none', 'stroke-width': '9' }),
+    svgEl('circle', {
+      class: `wt-gauge-fill tier-${tier}`,
+      cx: '56',
+      cy: '56',
+      r: String(r),
+      fill: 'none',
+      'stroke-width': '9',
+      'stroke-linecap': 'round',
+      'stroke-dasharray': circ.toFixed(2),
+      'stroke-dashoffset': dash.toFixed(2),
+      transform: 'rotate(-90 56 56)',
+    })
+  );
+
+  return el(
+    'div',
+    { className: 'wt-gauge' },
+    svg,
+    el(
+      'div',
+      { className: 'wt-gauge-center' },
+      el('strong', { textContent: String(s) }),
+      el('span', { textContent: 'Score' })
+    )
+  );
 }
 
-function buildSeverityCard({
-  key,
-  title,
-  countId,
-  count,
-  subtitle,
-  severity,
-  wide = false,
-  onDrillDown,
-}) {
-  const isClear = count === 0;
-  const cls = ['wt-severity-card', wide ? 'wt-card-wide' : ''].filter(Boolean).join(' ');
-  const footerText = isClear
-    ? (key === 'passkey' ? 'None stored' : 'All clear')
-    : (key === 'passkey' ? 'Browse passkeys' : 'Fix in item list');
-
+function buildStatCard({ key, label, count, hint, activeFilter, tone, onSelect }) {
   return el(
     'button',
     {
       type: 'button',
-      className: cls,
-      disabled: isClear,
-      dataset: {
-        wtFilter: key,
-        severity: isClear ? 'clear' : severity,
-        clear: isClear ? 'true' : 'false',
-      },
-      onClick: () => {
-        if (!isClear) onDrillDown(key);
-      },
+      className: `wt-metric-card tone-${tone}${activeFilter === key ? ' active' : ''}`,
+      'aria-pressed': activeFilter === key ? 'true' : 'false',
+      onClick: () => onSelect(activeFilter === key ? 'all' : key),
     },
-    el(
-      'div',
-      { className: 'wt-sev-top' },
-      el('span', { className: 'wt-sev-label' }, title),
-      el(
-        'span',
-        { className: 'wt-sev-status' },
-        footerText,
-        !isClear ? inlineSvgIcon('arrow-right', 'ico ico-xs') : null,
-      ),
-    ),
-    el(
-      'div',
-      { className: 'wt-sev-bottom' },
-      el('strong', { id: countId, className: 'wt-sev-count' }, String(count)),
-      el('span', { className: 'wt-sev-sub' }, subtitle),
-    ),
+    el('span', { className: 'wt-metric-count', textContent: String(count) }),
+    el('strong', { className: 'wt-metric-label', textContent: label }),
+    el('span', { className: 'wt-metric-hint', textContent: hint })
   );
 }
 
-function buildFindingRows({ auditCache, allEntries, wtFilter, onInspectItem }) {
-  const entryMap = new Map((allEntries || []).map((e) => [e.id, e]));
-  const findings = [];
-
-  for (const it of auditCache.itemsList || []) {
-    const meta = entryMap.get(it.id);
-    if (!meta) continue;
-    const isWeak = it.hasPassword && it.strengthScore < 60;
-    const isReused = Boolean(it.reused);
-    const isNo2fa = Boolean(it.missingTwoFactor);
-    const isHttp = Boolean(it.insecureHttp);
-
-    if (wtFilter === 'reused' && !isReused) continue;
-    if (wtFilter === 'weak' && !isWeak) continue;
-    if (wtFilter === 'no2fa' && !isNo2fa) continue;
-    if (wtFilter === 'http' && !isHttp) continue;
-    if (wtFilter === 'issues' && !isWeak && !isReused && !isNo2fa && !isHttp) continue;
-
-    findings.push({ meta, audit: it, isWeak, isReused, isNo2fa, isHttp });
-  }
-
-  if (findings.length === 0) {
-    return [el('p', { className: 'wt-all-clear-note' }, 'All clear — no issues in this category.')];
-  }
-
-  return findings.map((f) => {
-    const av = createSquircleAvatar({ entry: f.meta, auditInfo: f.audit });
-    const tags = el(
-      'div',
-      { className: 'wt-finding-tags' },
-      f.isReused
-        ? el('span', { className: 'issue-chip', dataset: { kind: 'danger' } }, `Reused (${f.audit.reuseTag.slice(0, 6)})`)
-        : null,
-      f.isWeak
-        ? el('span', { className: 'issue-chip', dataset: { kind: 'danger' } }, `Weak (${f.audit.entropyBits} bits)`)
-        : null,
-      f.isHttp
-        ? el('span', { className: 'issue-chip', dataset: { kind: 'warn' } }, 'HTTP URL')
-        : null,
-      f.isNo2fa
-        ? el('span', { className: 'issue-chip', dataset: { kind: 'info' } }, 'Missing 2FA')
-        : null,
-    );
-
-    return el(
-      'div',
-      { className: 'wt-finding-row' },
+function buildFindingRow(entry, item, reasonLabel, badges, { showQuickFix, onInspectItem, onQuickReplace }) {
+  return el(
+    'div',
+    { className: 'wt-finding-row' },
+    el(
+      'button',
+      {
+        type: 'button',
+        className: 'wt-finding-main',
+        onClick: () => onInspectItem(entry.id),
+      },
+      createSquircleAvatar({ entry, auditInfo: item }),
       el(
         'div',
-        { className: 'wt-finding-left' },
-        av,
-        el(
-          'div',
-          { className: 'wt-finding-info' },
-          el('strong', { className: 'wt-finding-title' }, f.meta.title || `#${f.meta.id}`),
-          el('div', { className: 'muted wt-finding-sub' }, f.meta.username || extractHost(f.meta.url) || `#${f.meta.id}`),
-          tags,
-        ),
+        { className: 'wt-finding-body' },
+        el('strong', { textContent: entry.title || 'Untitled' }),
+        el('span', { className: 'muted', textContent: entry.username || entry.url || reasonLabel })
       ),
-      el(
-        'button',
-        {
-          type: 'button',
-          className: 'btn btn-secondary btn-sm',
-          onClick: () => onInspectItem(f.meta.id),
-        },
-        'Inspect & Fix',
-      ),
+      el('div', { className: 'wt-finding-tags' }, ...badges)
+    ),
+    showQuickFix && onQuickReplace
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-secondary btn-xs wt-fix-btn',
+            title: 'Generate unique strong password and update item',
+            onClick: (e) => onQuickReplace(entry, e.currentTarget),
+          },
+          'Generate & Replace'
+        )
+      : null
+  );
+}
+
+function buildFindingContent({
+  auditCache,
+  allEntries,
+  wtFilter,
+  onInspectItem,
+  onQuickReplacePassword,
+}) {
+  const entryMap = new Map(allEntries.map((e) => [e.id, e]));
+  const items = auditCache?.items || [];
+
+  const nodes = [];
+  const showReusedGroups = wtFilter === 'all' || wtFilter === 'reused';
+
+  if (showReusedGroups) {
+    const groups = new Map();
+    for (const item of items) {
+      if (item.archived || !item.reused || !item.reuseTag) continue;
+      const entry = entryMap.get(item.id);
+      if (!entry) continue;
+      if (!groups.has(item.reuseTag)) groups.set(item.reuseTag, []);
+      groups.get(item.reuseTag).push({ entry, item });
+    }
+    if (groups.size > 0) {
+      let groupIdx = 1;
+      for (const [, members] of groups) {
+        if (members.length < 2) continue;
+        nodes.push(
+          el(
+            'div',
+            { className: 'wt-reuse-group' },
+            el(
+              'div',
+              { className: 'wt-reuse-head' },
+              el('span', { className: 'badge badge-bad', textContent: `Reused Cluster #${groupIdx++}` }),
+              el('span', {
+                className: 'muted',
+                textContent: `${members.length} items share the exact same password`,
+              })
+            ),
+            el(
+              'div',
+              { className: 'wt-reuse-list' },
+              ...members.map(({ entry, item }) =>
+                buildFindingRow(
+                  entry,
+                  item,
+                  'Shared password',
+                  [
+                    item.strengthScore < 60
+                      ? el('span', { className: 'badge badge-bad', textContent: `${item.strengthScore}%` })
+                      : null,
+                  ],
+                  {
+                    showQuickFix: true,
+                    onInspectItem,
+                    onQuickReplace: onQuickReplacePassword,
+                  }
+                )
+              )
+            )
+          )
+        );
+      }
+    }
+  }
+
+  for (const item of items) {
+    if (item.archived) continue;
+    const entry = entryMap.get(item.id);
+    if (!entry) continue;
+
+    const isWeak = item.hasPassword && item.strengthScore < 60;
+    const isReused = Boolean(item.reused);
+    const isStale = Boolean(item.isStale);
+    const isHttp = Boolean(item.insecureHttp);
+    const isNo2fa = Boolean(item.missingTwoFactor);
+
+    if (wtFilter === 'reused') continue; // handled in grouped view above
+    if (wtFilter === 'weak' && !isWeak) continue;
+    if (wtFilter === 'stale' && !isStale) continue;
+    if (wtFilter === 'http' && !isHttp) continue;
+    if (wtFilter === 'mfa' && !isNo2fa) continue;
+    if (wtFilter === 'all' && !(isWeak || isStale || isHttp || isNo2fa)) continue;
+
+    const badges = [];
+    if (isWeak) badges.push(el('span', { className: 'badge badge-bad', textContent: `Weak ${item.strengthScore}%` }));
+    if (isStale) badges.push(el('span', { className: 'badge badge-warn', textContent: `${item.ageDays}d old` }));
+    if (isHttp) badges.push(el('span', { className: 'badge badge-warn', textContent: 'HTTP' }));
+    if (isNo2fa) badges.push(el('span', { className: 'badge badge-muted', textContent: 'No saved OTP or passkey' }));
+
+    nodes.push(
+      buildFindingRow(entry, item, formatRelativeDate(entry.updatedAt || entry.createdAt), badges, {
+        showQuickFix: isWeak || isStale,
+        onInspectItem,
+        onQuickReplace: onQuickReplacePassword,
+      })
     );
-  });
+  }
+
+  return nodes;
 }
 
 export function renderWatchtowerView({
@@ -145,189 +205,168 @@ export function renderWatchtowerView({
   wtFilter,
   handlers,
 }) {
-  if (!container) return;
+  const sum = auditCache?.summary || {};
+  const filterTabs = [
+    ['all', 'All Recommendations'],
+    ['weak', `Weak (${sum.weakCount || 0})`],
+    ['reused', `Reused (${sum.reusedGroupCount || 0} groups)`],
+    ['stale', `Aged > 1 Yr (${sum.staleCount || 0})`],
+    ['http', `HTTP (${sum.insecureUrlCount || 0})`],
+    ['mfa', `No saved OTP or passkey (${sum.missing2faCount || 0})`],
+  ];
 
-  const s = auditCache?.summary || {
-    total: allEntries?.length || 0,
-    healthScore: 100,
-    reusedEntryCount: 0,
-    reusedGroupCount: 0,
-    weakCount: 0,
-    insecureUrlCount: 0,
-    missing2faCount: 0,
-    totpCount: 0,
-    passkeyCount: 0,
-  };
-
-  const scoreVal = Math.max(0, Math.min(100, Number(s.healthScore ?? 100)));
-  const scoreUrgency = getScoreUrgency(scoreVal);
-  const headline = getHealthHeadline(scoreVal, s.total);
-  const msNum = Number(auditCache?.elapsedUs || 0) / 1000;
-  const msText = msNum < 1 ? `${msNum.toFixed(2)} ms` : `${msNum.toFixed(1)} ms`;
-
-  const header = el(
-    'header',
-    { className: 'dashboard-header' },
-    el(
-      'div',
-      null,
-      el('h1', { id: 'wt-heading' }, 'Watchtower'),
-      el('p', { id: 'wt-subtitle', className: 'muted' }, 'In-memory security audit using ephemeral-keyed BLAKE2b.'),
-    ),
-    el(
-      'div',
-      { className: 'wt-header-actions' },
-      el('span', { id: 'wt-latency-pill', className: 'speed-badge' }, msText),
-      el(
-        'button',
-        {
-          type: 'button',
-          id: 'wt-refresh-btn',
-          className: 'btn btn-secondary btn-sm',
-          onClick: handlers.onRescan,
-        },
-        inlineSvgIcon('refresh', 'ico ico-xs'),
-        el('span', null, 'Rescan'),
-      ),
-    ),
-  );
-
-  const scoreRing = el('progress', {
-    id: 'wt-score-ring',
-    className: 'progress-ring',
-    max: '100',
-    value: String(scoreVal),
-    ariaLabel: 'Vault security score',
-    dataset: { tier: scoreUrgency, urgent: scoreVal < 60 ? 'true' : 'false' },
-    style: { '--value': String(scoreVal) },
-  });
-
-  const banner = el(
+  const tabBar = el(
     'div',
-    { className: 'wt-score-card' },
-    el(
-      'div',
-      { className: 'progress-ring-wrap progress-ring-lg' },
-      scoreRing,
-      el(
-        'div',
-        { className: 'progress-ring-center', ariaHidden: 'true' },
-        el('strong', { id: 'wt-score-num' }, String(scoreVal)),
-        el('span', null, 'Score'),
-      ),
-    ),
-    el(
-      'div',
-      { className: 'wt-score-meta' },
-      el('h2', { id: 'wt-score-verdict' }, headline),
-      el(
-        'p',
-        { id: 'wt-benchmark', className: 'muted' },
-        `${s.total} item${s.total === 1 ? '' : 's'} scanned · ${s.totpCount} with 2FA · ${s.passkeyCount} passkey${s.passkeyCount === 1 ? '' : 's'}`,
-      ),
-    ),
-  );
-
-  const severityGrid = el(
-    'div',
-    { className: 'wt-severity-grid' },
-    buildSeverityCard({
-      key: 'reused',
-      title: 'Reused Passwords',
-      countId: 'wt-reused-count',
-      count: s.reusedEntryCount,
-      subtitle: `${s.reusedGroupCount} duplicate group${s.reusedGroupCount === 1 ? '' : 's'}`,
-      severity: 'danger',
-      onDrillDown: handlers.onDrillDown,
-    }),
-    buildSeverityCard({
-      key: 'weak',
-      title: 'Weak Passwords',
-      countId: 'wt-weak-count',
-      count: s.weakCount,
-      subtitle: 'Strength score < 60',
-      severity: 'warning',
-      onDrillDown: handlers.onDrillDown,
-    }),
-    buildSeverityCard({
-      key: 'http',
-      title: 'Unsecured HTTP',
-      countId: 'wt-http-count',
-      count: s.insecureUrlCount,
-      subtitle: 'Non-HTTPS websites',
-      severity: 'warning',
-      onDrillDown: handlers.onDrillDown,
-    }),
-    buildSeverityCard({
-      key: 'no2fa',
-      title: 'Missing Two-Factor Auth',
-      countId: 'wt-no2fa-count',
-      count: s.missing2faCount,
-      subtitle: 'Logins without TOTP or Passkey',
-      severity: 'accent',
-      onDrillDown: handlers.onDrillDown,
-    }),
-    buildSeverityCard({
-      key: 'passkey',
-      title: 'Passkey Inventory',
-      countId: 'wt-passkey-count',
-      count: s.passkeyCount,
-      subtitle: 'FIDO2 / WebAuthn credentials ready',
-      severity: 'success',
-      wide: true,
-      onDrillDown: handlers.onDrillDown,
-    }),
-  );
-
-  const tabs = [
-    ['issues', 'All Findings'],
-    ['reused', 'Reused'],
-    ['weak', 'Weak'],
-    ['no2fa', 'Missing 2FA'],
-    ['http', 'HTTP'],
-  ].map(([k, lbl]) =>
-    el(
-      'button',
-      {
+    { className: 'wt-filter-pills', role: 'tablist', 'aria-label': 'Watchtower finding filter' },
+    ...filterTabs.map(([k, lbl]) =>
+      el('button', {
         type: 'button',
         role: 'tab',
-        ariaSelected: wtFilter === k ? 'true' : 'false',
-        dataset: { wtTab: k },
-        onClick: () => handlers.onFilterTab(k),
-      },
-      lbl,
-    ),
+        className: `wt-pill${wtFilter === k ? ' active' : ''}`,
+        'aria-selected': wtFilter === k ? 'true' : 'false',
+        dataset: { wtFilter: k },
+        textContent: lbl,
+        onClick: () => handlers.onFilterChange(k),
+      })
+    )
   );
 
-  const findingsList = el(
+  const findings = buildFindingContent({
+    auditCache,
+    allEntries,
+    wtFilter,
+    onInspectItem: handlers.onInspectItem,
+    onQuickReplacePassword: handlers.onQuickReplacePassword,
+  });
+
+  const findingsWrap = el(
     'div',
     { id: 'wt-findings-list', className: 'wt-findings-list' },
-    ...(auditCache
-      ? buildFindingRows({ auditCache, allEntries, wtFilter, onInspectItem: handlers.onInspectItem })
-      : [el('p', { className: 'muted' }, 'Running Watchtower scan…')]),
-  );
-
-  const findingsSection = el(
-    'div',
-    { className: 'wt-findings-section' },
-    el(
-      'div',
-      { className: 'wt-findings-bar' },
-      el('h3', { className: 'wt-findings-heading' }, 'Affected Items'),
-      el('div', { className: 'wt-filter-tabs', role: 'tablist', ariaLabel: 'Watchtower findings filter' }, ...tabs),
-    ),
-    findingsList,
+    findings.length > 0
+      ? findings
+      : el(
+          'div',
+          { className: 'empty-list-card dash-empty' },
+          icon('shield', 'ico'),
+          el('h3', { textContent: 'No issues in this Watchtower category' }),
+          el('p', {
+            className: 'muted',
+            textContent: 'All checked items in your vault meet offline strength and hygiene rules.',
+          })
+        )
   );
 
   clear(container);
-  mount(container, header, banner, severityGrid, findingsSection);
+  mount(
+    container,
+    el(
+      'header',
+      { className: 'dash-header' },
+      el(
+        'div',
+        null,
+        el('h1', { id: 'wt-heading', className: 'dash-title', textContent: 'Watchtower Security Audit' }),
+        el('p', {
+          className: 'muted',
+          textContent: '100% offline evaluation in locked C11 memory — zero external breach-API leaks.',
+        })
+      ),
+      el(
+        'button',
+        { type: 'button', className: 'btn btn-secondary btn-sm', onClick: () => handlers.onRefresh?.() },
+        'Re-scan Vault'
+      )
+    ),
+    el(
+      'div',
+      { className: 'wt-hero-card' },
+      buildScoreGauge(sum.healthScore),
+      el(
+        'div',
+        { className: 'wt-metrics-grid' },
+        buildStatCard({
+          key: 'weak',
+          label: 'Weak Passwords',
+          count: sum.weakCount || 0,
+          hint: 'Under 60% entropy score',
+          activeFilter: wtFilter,
+          tone: (sum.weakCount || 0) > 0 ? 'bad' : 'good',
+          onSelect: handlers.onFilterChange,
+        }),
+        buildStatCard({
+          key: 'reused',
+          label: 'Reused Passwords',
+          count: sum.reusedEntryCount || 0,
+          hint: `${sum.reusedGroupCount || 0} shared cluster(s)`,
+          activeFilter: wtFilter,
+          tone: (sum.reusedEntryCount || 0) > 0 ? 'bad' : 'good',
+          onSelect: handlers.onFilterChange,
+        }),
+        buildStatCard({
+          key: 'stale',
+          label: 'Items unchanged over a year',
+          count: sum.staleCount || 0,
+          hint: 'Over 365 days old',
+          activeFilter: wtFilter,
+          tone: (sum.staleCount || 0) > 0 ? 'warn' : 'good',
+          onSelect: handlers.onFilterChange,
+        }),
+        buildStatCard({
+          key: 'http',
+          label: 'Unsecured HTTP',
+          count: sum.insecureUrlCount || 0,
+          hint: 'Non-HTTPS login URL',
+          activeFilter: wtFilter,
+          tone: (sum.insecureUrlCount || 0) > 0 ? 'warn' : 'good',
+          onSelect: handlers.onFilterChange,
+        }),
+        buildStatCard({
+          key: 'mfa',
+          label: 'No saved OTP or passkey',
+          count: sum.missing2faCount || 0,
+          hint: 'No TOTP or Passkey',
+          activeFilter: wtFilter,
+          tone: (sum.missing2faCount || 0) > 0 ? 'muted' : 'good',
+          onSelect: handlers.onFilterChange,
+        })
+      )
+    ),
+    tabBar,
+    findingsWrap
+  );
+
+  return { findingsContainer: findingsWrap };
 }
 
-export function updateWatchtowerFindings({ listContainer, auditCache, allEntries, wtFilter, onInspectItem }) {
-  if (!listContainer || !auditCache) return;
+export function updateWatchtowerFindings({
+  listContainer,
+  auditCache,
+  allEntries,
+  wtFilter,
+  onInspectItem,
+  onQuickReplacePassword,
+}) {
+  if (!listContainer) return;
+  const findings = buildFindingContent({
+    auditCache,
+    allEntries,
+    wtFilter,
+    onInspectItem,
+    onQuickReplacePassword,
+  });
   clear(listContainer);
-  mount(
-    listContainer,
-    ...buildFindingRows({ auditCache, allEntries, wtFilter, onInspectItem }),
-  );
+  if (findings.length > 0) {
+    mount(listContainer, ...findings);
+  } else {
+    mount(
+      listContainer,
+      el(
+        'div',
+        { className: 'empty-list-card dash-empty' },
+        icon('shield', 'ico'),
+        el('h3', { textContent: 'No issues in this Watchtower category' }),
+        el('p', { className: 'muted', textContent: 'All items in this category are clean.' })
+      )
+    );
+  }
 }

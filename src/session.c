@@ -41,7 +41,23 @@ void session_init(LockfastSession *s, int timeout_sec) {
     }
     memset(s, 0, sizeof(*s));
     s->timeout_sec = (timeout_sec > 0) ? timeout_sec : 0;
+    s->hard_timeout_sec = 0;
     s->last_activity_ms = monotonic_now_ms();
+}
+
+void session_set_timeout(LockfastSession *s, int timeout_sec, int hard_timeout_sec) {
+    if (!s) {
+        return;
+    }
+    s->timeout_sec = (timeout_sec > 0) ? timeout_sec : 0;
+    s->hard_timeout_sec = (hard_timeout_sec > 0) ? hard_timeout_sec : 0;
+}
+
+void session_set_passive_read(LockfastSession *s, bool passive) {
+    if (!s) {
+        return;
+    }
+    s->passive_suppress_touch = passive;
 }
 
 bool session_open(LockfastSession *s, const char *vault_path, bool *out_initialized) {
@@ -88,6 +104,7 @@ bool session_create(LockfastSession *s, const char *master_password) {
 
     s->dek = dek;
     s->unlocked = true;
+    s->unlocked_at_ms = monotonic_now_ms();
     session_touch(s);
     return true;
 }
@@ -116,6 +133,7 @@ bool session_unlock(LockfastSession *s, const char *master_password) {
 
     s->dek = dek;
     s->unlocked = true;
+    s->unlocked_at_ms = monotonic_now_ms();
     session_touch(s);
     return true;
 }
@@ -145,6 +163,7 @@ bool session_unlock_with_dek(LockfastSession *s, const uint8_t dek[VAULT_KEY_LEN
 
     s->dek = copy;
     s->unlocked = true;
+    s->unlocked_at_ms = monotonic_now_ms();
     session_touch(s);
     return true;
 }
@@ -237,6 +256,9 @@ void session_lock(LockfastSession *s) {
     lockfast_secret_free(s->dek);
     s->dek = NULL;
     s->unlocked = false;
+    s->unlocked_at_ms = 0;
+    s->last_activity_ms = 0;
+    s->passive_suppress_touch = false;
     if (s->db) {
         db_close(s->db);
         s->db = NULL;
@@ -248,25 +270,45 @@ bool session_is_unlocked(const LockfastSession *s) {
 }
 
 void session_touch(LockfastSession *s) {
-    if (!s) {
+    if (!s || s->passive_suppress_touch) {
         return;
     }
     s->last_activity_ms = monotonic_now_ms();
 }
 
 int session_remaining_ms(const LockfastSession *s) {
-    if (!s || s->timeout_sec <= 0) {
+    if (!s || (s->timeout_sec <= 0 && s->hard_timeout_sec <= 0)) {
         return -1;
     }
-    int64_t limit_ms = (int64_t)s->timeout_sec * INT64_C(1000);
     int64_t now_ms = monotonic_now_ms();
-    int64_t elapsed = now_ms - s->last_activity_ms;
-    if (elapsed < 0) {
-        elapsed = 0;
+    int64_t rem = -1;
+    if (s->timeout_sec > 0) {
+        int64_t limit_ms = (int64_t)s->timeout_sec * INT64_C(1000);
+        int64_t elapsed = now_ms - s->last_activity_ms;
+        if (elapsed < 0) {
+            elapsed = 0;
+        }
+        int64_t idle_rem = limit_ms - elapsed;
+        rem = (idle_rem <= 0) ? 0 : idle_rem;
     }
-    int64_t rem = limit_ms - elapsed;
-    if (rem <= 0) {
+    if (s->hard_timeout_sec > 0 && s->unlocked && s->unlocked_at_ms > 0) {
+        int64_t hard_limit_ms = (int64_t)s->hard_timeout_sec * INT64_C(1000);
+        int64_t hard_elapsed = now_ms - s->unlocked_at_ms;
+        if (hard_elapsed < 0) {
+            hard_elapsed = 0;
+        }
+        int64_t hard_rem = hard_limit_ms - hard_elapsed;
+        if (hard_rem <= 0) {
+            rem = 0;
+        } else if (rem < 0 || hard_rem < rem) {
+            rem = hard_rem;
+        }
+    }
+    if (rem <= 0 && (s->timeout_sec > 0 || (s->hard_timeout_sec > 0 && s->unlocked))) {
         return 0;
+    }
+    if (rem < 0) {
+        return -1;
     }
     if (rem > (int64_t)INT_MAX) {
         return INT_MAX;
@@ -275,7 +317,7 @@ int session_remaining_ms(const LockfastSession *s) {
 }
 
 bool session_is_expired(const LockfastSession *s) {
-    if (!s || s->timeout_sec <= 0) {
+    if (!s || (s->timeout_sec <= 0 && s->hard_timeout_sec <= 0)) {
         return false;
     }
     return session_remaining_ms(s) == 0;
@@ -663,24 +705,25 @@ bool session_rotate_dek(LockfastSession *s,
     }
     memset(new_dek, 0, VAULT_KEY_LEN);
 
-    bool ok = db_rotate_dek(s->db, s->dek, master_password, new_dek);
-    if (ok) {
-        if (sodium_mprotect_readwrite(s->dek) == 0) {
+    bool ok = false;
+    if (sodium_mprotect_readwrite(s->dek) == 0) {
+        ok = db_rotate_dek(s->db, s->dek, master_password, new_dek);
+        if (ok) {
             memcpy(s->dek, new_dek, VAULT_KEY_LEN);
             if (sodium_mprotect_readonly(s->dek) != 0) {
                 session_lock(s);
                 ok = false;
             }
-        } else {
-            ok = false;
-        }
-        if (ok) {
             if (have_vid) {
                 (void)agent_lock_vault(sock_path, old_vid);
             } else if (sock_path && sock_path[0] != '\0') {
                 (void)agent_lock_all(sock_path);
             }
+        } else if (sodium_mprotect_readonly(s->dek) != 0) {
+            session_lock(s);
         }
+    } else {
+        session_lock(s);
     }
 
     crypto_wipe(old_vid, sizeof(old_vid));
@@ -688,4 +731,135 @@ bool session_rotate_dek(LockfastSession *s,
     lockfast_secret_free(new_dek);
     session_touch(s);
     return ok;
+}
+
+bool session_ext_set_entry(LockfastSession *s,
+                           int64_t entry_id,
+                           const char *ext_meta_json,
+                           const char *ext_sec_json) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = db_ext_set_entry(s->db, s->dek, entry_id, ext_meta_json, ext_sec_json);
+    session_touch(s);
+    return ok;
+}
+
+bool session_ext_get_entry(LockfastSession *s,
+                           int64_t entry_id,
+                           char **out_ext_meta,
+                           char **out_ext_sec,
+                           bool *out_present) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = db_ext_get_entry(s->db, s->dek, entry_id, out_ext_meta, out_ext_sec, out_present);
+    session_touch(s);
+    return ok;
+}
+
+bool session_ext_list_meta(LockfastSession *s,
+                           DbExtMetaItem **out_items,
+                           size_t *out_count) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = db_ext_list_meta(s->db, s->dek, out_items, out_count);
+    session_touch(s);
+    return ok;
+}
+
+bool session_ext_get_prefs(LockfastSession *s,
+                           char **out_prefs_json,
+                           bool *out_present) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = db_ext_get_prefs(s->db, s->dek, out_prefs_json, out_present);
+    session_touch(s);
+    return ok;
+}
+
+bool session_ext_set_prefs(LockfastSession *s,
+                           const char *prefs_json) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = db_ext_set_prefs(s->db, s->dek, prefs_json);
+    session_touch(s);
+    return ok;
+}
+
+bool session_import_1pux(LockfastSession *s,
+                         const char *in_path,
+                         TransferStats *out_stats,
+                         char *err_buf,
+                         size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_import_1pux(s->db, s->dek, in_path, out_stats, err_buf, err_cap);
+    session_touch(s);
+    return ok;
+}
+
+bool session_export_1pux(LockfastSession *s,
+                         const char *out_path,
+                         size_t *out_exported_count,
+                         char *err_buf,
+                         size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_export_1pux(s->db, s->dek, out_path, out_exported_count, err_buf, err_cap);
+    session_touch(s);
+    return ok;
+}
+
+bool session_import_1p_csv(LockfastSession *s,
+                           const char *in_path,
+                           TransferStats *out_stats,
+                           char *err_buf,
+                           size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_import_1p_csv(s->db, s->dek, in_path, out_stats, err_buf, err_cap);
+    session_touch(s);
+    return ok;
+}
+
+bool session_export_1p_csv(LockfastSession *s,
+                           const char *out_path,
+                           size_t *out_exported_count,
+                           char *err_buf,
+                           size_t err_cap) {
+    if (!session_ready(s)) {
+        return false;
+    }
+    bool ok = transfer_export_1p_csv(s->db, s->dek, out_path, out_exported_count, err_buf, err_cap);
+    session_touch(s);
+    return ok;
+}
+
+bool session_save_item(LockfastSession *s, const VaultEntry *entry, const char *meta,
+                       const char *secret, int64_t *out_id) {
+    if (out_id) *out_id = 0;
+    if (!session_ready(s) || !entry || entry->id < 0 || !meta || !secret ||
+        !vault_entry_is_valid(entry)) return false;
+
+    sqlite3 *db = s->db;
+    if (sqlite3_exec(db, "SAVEPOINT save_item", NULL, NULL, NULL) != SQLITE_OK) return false;
+    int64_t id = entry->id;
+    bool updated = false;
+    bool ok = id ? db_update_entry(db, s->dek, entry, &updated) && updated
+                 : db_add_entry(db, s->dek, entry, &id);
+    if (ok && db_ext_set_entry(db, s->dek, id, meta, secret) &&
+        sqlite3_exec(db, "RELEASE save_item", NULL, NULL, NULL) == SQLITE_OK) {
+        if (out_id) *out_id = id;
+        session_touch(s);
+        return true;
+    }
+    (void)sqlite3_exec(db, "ROLLBACK TO save_item; RELEASE save_item", NULL, NULL, NULL);
+    return false;
 }

@@ -1,0 +1,1045 @@
+{
+  "schemaVersion": 4,
+  "limits": {
+    "title": 127,
+    "username": 127,
+    "url": 255,
+    "folder": 127,
+    "collection": 255,
+    "password": 255,
+    "notes": 511,
+    "totp": 255,
+    "longNotes": 65536,
+    "extMeta": 65536,
+    "extSec": 131072,
+    "sections": 24,
+    "fieldsPerSection": 32,
+    "sectionTitle": 256,
+    "fieldLabel": 256,
+    "fieldValue": 8192,
+    "tags": 32,
+    "tagLength": 160,
+    "extraUrls": 16,
+    "pwHistory": 20
+  },
+  "fieldTypes": [
+    "text",
+    "concealed",
+    "url",
+    "totp",
+    "email",
+    "date",
+    "monthYear",
+    "phone",
+    "address",
+    "sshKey",
+    "reference"
+  ],
+  "categories": [
+    {
+      "id": "login",
+      "label": "Login",
+      "plural": "Logins",
+      "icon": "key",
+      "primaryUserLabel": "Username",
+      "primaryUserPlaceholder": "alice@example.com",
+      "primarySecretLabel": "Password",
+      "hasUrl": true,
+      "hasTotp": true,
+      "defaultSections": []
+    },
+    {
+      "id": "note",
+      "label": "Secure Note",
+      "plural": "Secure Notes",
+      "icon": "note",
+      "primaryUserLabel": "Subtitle",
+      "primaryUserPlaceholder": "Optional label or owner",
+      "primarySecretLabel": "Recovery Secret",
+      "hasUrl": false,
+      "hasTotp": false,
+      "defaultSections": []
+    },
+    {
+      "id": "card",
+      "label": "Credit Card",
+      "plural": "Credit Cards",
+      "icon": "card",
+      "primaryUserLabel": "Cardholder Name",
+      "primaryUserPlaceholder": "Alice Mercer",
+      "primarySecretLabel": "PIN / Card Secret",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Card Details",
+          "fields": [
+            {
+              "label": "Cardholder Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Type",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Number",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Verification Number",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Expiry Date",
+              "type": "monthYear",
+              "value": ""
+            },
+            {
+              "label": "Valid From",
+              "type": "monthYear",
+              "value": ""
+            },
+            {
+              "label": "Issuing Bank",
+              "type": "text",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "identity",
+      "label": "Identity",
+      "plural": "Identities",
+      "icon": "user",
+      "primaryUserLabel": "Full Name / Email",
+      "primaryUserPlaceholder": "alice@example.com",
+      "primarySecretLabel": "National ID / SSN",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Identification",
+          "fields": [
+            {
+              "label": "First Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Middle Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Last Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Birth Date",
+              "type": "date",
+              "value": ""
+            },
+            {
+              "label": "Email",
+              "type": "email",
+              "value": ""
+            },
+            {
+              "label": "Phone",
+              "type": "phone",
+              "value": ""
+            },
+            {
+              "label": "Address",
+              "type": "address",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "passkey",
+      "label": "Passkey",
+      "plural": "Passkeys",
+      "icon": "passkey",
+      "primaryUserLabel": "Account / User",
+      "primaryUserPlaceholder": "alice@example.com",
+      "primarySecretLabel": "Backup Secret",
+      "hasUrl": true,
+      "hasTotp": true,
+      "defaultSections": []
+    },
+    {
+      "id": "ssh",
+      "label": "SSH Key",
+      "plural": "SSH Keys",
+      "icon": "terminal",
+      "primaryUserLabel": "Host / Account",
+      "primaryUserPlaceholder": "git@github.com",
+      "primarySecretLabel": "Key Passphrase",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "SSH Key Material",
+          "fields": [
+            {
+              "label": "Public Key",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Private Key",
+              "type": "sshKey",
+              "value": ""
+            },
+            {
+              "label": "Fingerprint",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Key Type",
+              "type": "text",
+              "value": "ed25519"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "api",
+      "label": "API Credential",
+      "plural": "API Credentials",
+      "icon": "code",
+      "primaryUserLabel": "Key / Client ID",
+      "primaryUserPlaceholder": "pk_live_...",
+      "primarySecretLabel": "API Token / Secret",
+      "hasUrl": true,
+      "hasTotp": true,
+      "defaultSections": [
+        {
+          "title": "API Configuration",
+          "fields": [
+            {
+              "label": "Environment / Type",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Endpoint URL",
+              "type": "url",
+              "value": ""
+            },
+            {
+              "label": "Filename / Client Secret",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Valid From",
+              "type": "date",
+              "value": ""
+            },
+            {
+              "label": "Expires",
+              "type": "date",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "license",
+      "label": "Software License",
+      "plural": "Software Licenses",
+      "icon": "award",
+      "primaryUserLabel": "Licensed To",
+      "primaryUserPlaceholder": "alice@example.com",
+      "primarySecretLabel": "License Key",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "License Details",
+          "fields": [
+            {
+              "label": "Version",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Registered Email",
+              "type": "email",
+              "value": ""
+            },
+            {
+              "label": "Company",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Order Number",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Purchase Date",
+              "type": "date",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "wifi",
+      "label": "Wireless Router",
+      "plural": "Wireless Routers",
+      "icon": "wifi",
+      "primaryUserLabel": "Network Name (SSID)",
+      "primaryUserPlaceholder": "Studio-5G",
+      "primarySecretLabel": "Wi-Fi Password",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Router Config",
+          "fields": [
+            {
+              "label": "Base Station Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Base Station Password",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Security Type",
+              "type": "text",
+              "value": "WPA3-Personal"
+            },
+            {
+              "label": "Router IP",
+              "type": "text",
+              "value": "192.168.1.1"
+            },
+            {
+              "label": "Attached Storage Password",
+              "type": "concealed",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "bank",
+      "label": "Bank Account",
+      "plural": "Bank Accounts",
+      "icon": "bank",
+      "primaryUserLabel": "Bank / Owner",
+      "primaryUserPlaceholder": "Alice Mercer",
+      "primarySecretLabel": "Account PIN / Code",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Account Details",
+          "fields": [
+            {
+              "label": "Bank Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Account Type",
+              "type": "text",
+              "value": "Checking"
+            },
+            {
+              "label": "Routing Number",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Account Number",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "IBAN",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "SWIFT Code",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Branch Phone",
+              "type": "phone",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "password",
+      "label": "Password",
+      "plural": "Passwords",
+      "icon": "key",
+      "primaryUserLabel": "Account / Context",
+      "primaryUserPlaceholder": "Optional label",
+      "primarySecretLabel": "Password",
+      "hasUrl": true,
+      "hasTotp": true,
+      "defaultSections": []
+    },
+    {
+      "id": "document",
+      "label": "Document",
+      "plural": "Documents",
+      "icon": "file",
+      "primaryUserLabel": "Owner / Reference",
+      "primaryUserPlaceholder": "Document owner",
+      "primarySecretLabel": "Access Passcode",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Document Metadata",
+          "fields": [
+            {
+              "label": "Document Identifier",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Issuing Authority",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "File Reference",
+              "type": "reference",
+              "value": ""
+            },
+            {
+              "label": "SHA-256 Digest",
+              "type": "text",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "crypto_wallet",
+      "label": "Crypto Wallet",
+      "plural": "Crypto Wallets",
+      "icon": "vault",
+      "primaryUserLabel": "Wallet Name / Address",
+      "primaryUserPlaceholder": "0x...",
+      "primarySecretLabel": "Wallet PIN",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Wallet Details",
+          "fields": [
+            {
+              "label": "Recovery Phrase",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Wallet Password",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Wallet Address",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Network / Chain",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Derivation Path",
+              "type": "text",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "database",
+      "label": "Database",
+      "plural": "Databases",
+      "icon": "database",
+      "primaryUserLabel": "Username",
+      "primaryUserPlaceholder": "db_admin",
+      "primarySecretLabel": "Password",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Database Connection",
+          "fields": [
+            {
+              "label": "Database Type",
+              "type": "text",
+              "value": "PostgreSQL"
+            },
+            {
+              "label": "Server",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Port",
+              "type": "text",
+              "value": "5432"
+            },
+            {
+              "label": "Database Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "SID / Schema",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Connection Options",
+              "type": "text",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "driver_license",
+      "label": "Driver License",
+      "plural": "Driver Licenses",
+      "icon": "card",
+      "primaryUserLabel": "Full Name",
+      "primaryUserPlaceholder": "Alice Mercer",
+      "primarySecretLabel": "License Number",
+      "hasUrl": false,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "License Card",
+          "fields": [
+            {
+              "label": "Full Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Address",
+              "type": "address",
+              "value": ""
+            },
+            {
+              "label": "Birth Date",
+              "type": "date",
+              "value": ""
+            },
+            {
+              "label": "Sex",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Height",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Number",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Conditions / Restrictions",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "State / Country",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Issued On",
+              "type": "date",
+              "value": ""
+            },
+            {
+              "label": "Expires",
+              "type": "monthYear",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "email_account",
+      "label": "Email Account",
+      "plural": "Email Accounts",
+      "icon": "mail",
+      "primaryUserLabel": "Email Address",
+      "primaryUserPlaceholder": "alice@example.com",
+      "primarySecretLabel": "Password",
+      "hasUrl": true,
+      "hasTotp": true,
+      "defaultSections": [
+        {
+          "title": "Mail Server Configuration",
+          "fields": [
+            {
+              "label": "Type",
+              "type": "text",
+              "value": "IMAP"
+            },
+            {
+              "label": "IMAP/POP Server",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Port",
+              "type": "text",
+              "value": "993"
+            },
+            {
+              "label": "SMTP Server",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "SMTP Port",
+              "type": "text",
+              "value": "465"
+            },
+            {
+              "label": "SMTP Username",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "SMTP Password",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Provider Support URL",
+              "type": "url",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "medical_record",
+      "label": "Medical Record",
+      "plural": "Medical Records",
+      "icon": "shield",
+      "primaryUserLabel": "Patient Name",
+      "primaryUserPlaceholder": "Alice Mercer",
+      "primarySecretLabel": "Health ID / Secret",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Patient & Care Details",
+          "fields": [
+            {
+              "label": "Date",
+              "type": "date",
+              "value": ""
+            },
+            {
+              "label": "Location",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Healthcare Professional",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Patient Identifier",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Reason / Condition",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Medication / Dosage",
+              "type": "text",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "membership",
+      "label": "Membership",
+      "plural": "Memberships",
+      "icon": "user",
+      "primaryUserLabel": "Member Name",
+      "primaryUserPlaceholder": "Alice Mercer",
+      "primarySecretLabel": "Member PIN",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Membership Info",
+          "fields": [
+            {
+              "label": "Group / Organization",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Telephone",
+              "type": "phone",
+              "value": ""
+            },
+            {
+              "label": "Member Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Member Since",
+              "type": "monthYear",
+              "value": ""
+            },
+            {
+              "label": "Expires",
+              "type": "monthYear",
+              "value": ""
+            },
+            {
+              "label": "Membership ID",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "PIN",
+              "type": "concealed",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "outdoor_license",
+      "label": "Outdoor License",
+      "plural": "Outdoor Licenses",
+      "icon": "award",
+      "primaryUserLabel": "Holder Name",
+      "primaryUserPlaceholder": "Alice Mercer",
+      "primarySecretLabel": "Permit Secret",
+      "hasUrl": false,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "License Details",
+          "fields": [
+            {
+              "label": "Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "License Number",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Approved Wildlife",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Maximum Quantity",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Valid From",
+              "type": "date",
+              "value": ""
+            },
+            {
+              "label": "Expires",
+              "type": "date",
+              "value": ""
+            },
+            {
+              "label": "State / Country",
+              "type": "text",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "passport",
+      "label": "Passport",
+      "plural": "Passports",
+      "icon": "globe",
+      "primaryUserLabel": "Full Name",
+      "primaryUserPlaceholder": "Alice Mercer",
+      "primarySecretLabel": "Passport Number",
+      "hasUrl": false,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Passport Data",
+          "fields": [
+            {
+              "label": "Type",
+              "type": "text",
+              "value": "P"
+            },
+            {
+              "label": "Issuing Country",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Passport Number",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Full Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Nationality",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Birth Date",
+              "type": "date",
+              "value": ""
+            },
+            {
+              "label": "Birth Place",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Issued On",
+              "type": "date",
+              "value": ""
+            },
+            {
+              "label": "Expires On",
+              "type": "date",
+              "value": ""
+            },
+            {
+              "label": "Issuing Authority",
+              "type": "text",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "reward_program",
+      "label": "Reward Program",
+      "plural": "Reward Programs",
+      "icon": "star",
+      "primaryUserLabel": "Member Name",
+      "primaryUserPlaceholder": "Alice Mercer",
+      "primarySecretLabel": "PIN / Passcode",
+      "hasUrl": true,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "Program Details",
+          "fields": [
+            {
+              "label": "Company Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Member Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Membership ID",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "PIN",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Additional Number",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Customer Service Phone",
+              "type": "phone",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "server",
+      "label": "Server",
+      "plural": "Servers",
+      "icon": "terminal",
+      "primaryUserLabel": "Admin Username",
+      "primaryUserPlaceholder": "root",
+      "primarySecretLabel": "Admin Password",
+      "hasUrl": true,
+      "hasTotp": true,
+      "defaultSections": [
+        {
+          "title": "Server Details",
+          "fields": [
+            {
+              "label": "Hostname / IP",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Admin Console URL",
+              "type": "url",
+              "value": ""
+            },
+            {
+              "label": "Admin Username",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Admin Console Password",
+              "type": "concealed",
+              "value": ""
+            },
+            {
+              "label": "Hosting Provider",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Support URL",
+              "type": "url",
+              "value": ""
+            },
+            {
+              "label": "Operating System",
+              "type": "text",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "ssn",
+      "label": "Social Security Number",
+      "plural": "Social Security Numbers",
+      "icon": "shield",
+      "primaryUserLabel": "Full Name",
+      "primaryUserPlaceholder": "Alice Mercer",
+      "primarySecretLabel": "SSN",
+      "hasUrl": false,
+      "hasTotp": false,
+      "defaultSections": [
+        {
+          "title": "SSN Details",
+          "fields": [
+            {
+              "label": "Full Name",
+              "type": "text",
+              "value": ""
+            },
+            {
+              "label": "Number",
+              "type": "concealed",
+              "value": ""
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "lifecycleStates": [
+    "active",
+    "archived",
+    "trashed"
+  ],
+  "queryOperators": [
+    "status:",
+    "type:",
+    "tag:",
+    "folder:",
+    "fav:",
+    "is:",
+    "has:"
+  ],
+  "generatorPolicy": {
+    "randomMin": 8,
+    "randomMax": 128,
+    "randomDefault": 22,
+    "passphraseMinWords": 3,
+    "passphraseMaxWords": 12,
+    "passphraseDefaultWords": 4,
+    "pinMin": 4,
+    "pinMax": 24,
+    "pinDefault": 6
+  }
+}

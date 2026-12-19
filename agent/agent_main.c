@@ -25,7 +25,10 @@
 #define PATH_MAX 4096
 #endif
 
-#define AGENT_IO_TIMEOUT_MS 2000
+#define AGENT_IO_TIMEOUT_MS    2000
+#define AGENT_MISS_WINDOW_MS   INT64_C(10000)
+#define AGENT_MISS_MAX_BURST   16U
+#define AGENT_MISS_COOLDOWN_MS INT64_C(2000)
 
 typedef enum {
     CMD_SERVE = 0,
@@ -37,6 +40,7 @@ typedef enum {
 typedef struct {
     AgentCmd    cmd;
     const char *socket_override;
+    size_t      max_slots;
     int         idle_timeout_sec;
     int         max_ttl_sec;
     bool        daemonize;
@@ -62,6 +66,10 @@ typedef struct {
     uint8_t         *io_buf;
     bool             slot_active[AGENT_MAX_SLOTS];
     int64_t          slot_expires_ms[AGENT_MAX_SLOTS];
+    size_t           max_slots;
+    int64_t          miss_window_start_ms;
+    uint32_t         miss_burst_count;
+    int64_t          rate_limit_until_ms;
     int              idle_timeout_sec;
     int              max_ttl_sec;
     bool             running;
@@ -87,6 +95,8 @@ static void print_usage(const char *prog) {
            AGENT_MAX_TIMEOUT_SEC, AGENT_DEFAULT_IDLE_SEC);
     printf("  --max-ttl <sec>        Hard max vault lifetime (1..%d, default %d)\n",
            AGENT_MAX_TIMEOUT_SEC, AGENT_DEFAULT_MAX_TTL_SEC);
+    printf("  --max-slots <n>        Max concurrently cached vaults (1..%u, default %u; env LOCKFAST_AGENT_MAX_SLOTS)\n",
+           (unsigned)AGENT_MAX_SLOTS, (unsigned)AGENT_DEFAULT_SLOTS);
     printf("  -f, --foreground       Run in foreground (default)\n");
     printf("  -d, --daemon           Fork into background after socket is listening\n");
     printf("  --no-sandbox           Disable Linux Landlock sandbox (or set LOCKFAST_NO_SANDBOX=1)\n");
@@ -106,6 +116,17 @@ static bool parse_pos_timeout(const char *s, int *out_val) {
 static bool parse_args(int argc, char **argv, AgentOptions *out) {
     memset(out, 0, sizeof(*out));
     out->cmd = CMD_SERVE;
+    out->max_slots = AGENT_DEFAULT_SLOTS;
+    const char *env_slots = getenv("LOCKFAST_AGENT_MAX_SLOTS");
+    if (env_slots && env_slots[0] != '\0') {
+        int eval = 0;
+        if (!vault_parse_nonneg_int(env_slots, (int)AGENT_MAX_SLOTS, &eval) || eval < 1) {
+            fprintf(stderr, "LOCKFAST_AGENT_MAX_SLOTS must be an integer between 1 and %u.\n",
+                    (unsigned)AGENT_MAX_SLOTS);
+            return false;
+        }
+        out->max_slots = (size_t)eval;
+    }
     out->idle_timeout_sec = AGENT_DEFAULT_IDLE_SEC;
     out->max_ttl_sec = AGENT_DEFAULT_MAX_TTL_SEC;
     out->no_sandbox = lockfast_sandbox_disabled_by_env();
@@ -170,6 +191,23 @@ static bool parse_args(int argc, char **argv, AgentOptions *out) {
                 return false;
             }
             out->max_ttl_sec = val;
+        } else if (strcmp(arg, "--max-slots") == 0) {
+            int val = 0;
+            if (i + 1 >= argc || !vault_parse_nonneg_int(argv[i + 1], (int)AGENT_MAX_SLOTS, &val) || val < 1) {
+                fprintf(stderr, "Option --max-slots requires an integer between 1 and %u.\n",
+                        (unsigned)AGENT_MAX_SLOTS);
+                return false;
+            }
+            out->max_slots = (size_t)val;
+            i++;
+        } else if (strncmp(arg, "--max-slots=", 12) == 0) {
+            int val = 0;
+            if (!vault_parse_nonneg_int(arg + 12, (int)AGENT_MAX_SLOTS, &val) || val < 1) {
+                fprintf(stderr, "Option --max-slots= requires an integer between 1 and %u.\n",
+                        (unsigned)AGENT_MAX_SLOTS);
+                return false;
+            }
+            out->max_slots = (size_t)val;
         } else if (strcmp(arg, "-f") == 0 || strcmp(arg, "--foreground") == 0) {
             seen_fg = true;
             out->daemonize = false;
@@ -216,6 +254,13 @@ static bool parse_args(int argc, char **argv, AgentOptions *out) {
     return true;
 }
 
+static size_t agent_slot_limit(const AgentServer *srv) {
+    if (!srv || srv->max_slots < 1U || srv->max_slots > AGENT_MAX_SLOTS) {
+        return AGENT_DEFAULT_SLOTS;
+    }
+    return srv->max_slots;
+}
+
 static int64_t slot_compute_expiry(const AgentServer *srv, const AgentSlot *slot) {
     int64_t idle_dl = slot->last_used_ms + (int64_t)srv->idle_timeout_sec * INT64_C(1000);
     int64_t max_dl = slot->created_ms + (int64_t)srv->max_ttl_sec * INT64_C(1000);
@@ -223,8 +268,9 @@ static int64_t slot_compute_expiry(const AgentServer *srv, const AgentSlot *slot
 }
 
 static void agent_sweep_expired(AgentServer *srv, int64_t now_ms) {
+    size_t limit = agent_slot_limit(srv);
     bool any_expired = false;
-    for (size_t i = 0U; i < AGENT_MAX_SLOTS; i++) {
+    for (size_t i = 0U; i < limit; i++) {
         if (srv->slot_active[i] && now_ms >= srv->slot_expires_ms[i]) {
             any_expired = true;
             break;
@@ -237,7 +283,7 @@ static void agent_sweep_expired(AgentServer *srv, int64_t now_ms) {
     if (sodium_mprotect_readwrite(srv->table) != 0) {
         return;
     }
-    for (size_t i = 0U; i < AGENT_MAX_SLOTS; i++) {
+    for (size_t i = 0U; i < limit; i++) {
         AgentSlot *slot = &srv->table->slots[i];
         if (!slot->active) {
             srv->slot_active[i] = false;
@@ -258,8 +304,9 @@ static void agent_sweep_expired(AgentServer *srv, int64_t now_ms) {
 }
 
 static uint32_t count_active_slots(const AgentServer *srv) {
+    size_t limit = agent_slot_limit(srv);
     uint32_t count = 0U;
-    for (size_t i = 0U; i < AGENT_MAX_SLOTS; i++) {
+    for (size_t i = 0U; i < limit; i++) {
         if (srv->slot_active[i]) {
             count++;
         }
@@ -268,8 +315,9 @@ static uint32_t count_active_slots(const AgentServer *srv) {
 }
 
 static int compute_poll_timeout_ms(const AgentServer *srv, int64_t now_ms) {
+    size_t limit = agent_slot_limit(srv);
     int64_t min_rem = -1;
-    for (size_t i = 0U; i < AGENT_MAX_SLOTS; i++) {
+    for (size_t i = 0U; i < limit; i++) {
         if (!srv->slot_active[i]) {
             continue;
         }
@@ -310,14 +358,20 @@ static void handle_get_dek(AgentServer *srv, int cfd, const uint8_t *req, uint32
     int64_t now_ms = monotonic_now_ms();
     agent_sweep_expired(srv, now_ms);
 
+    if (srv->rate_limit_until_ms > now_ms) {
+        (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_DENIED, NULL, 0U);
+        return;
+    }
+
     if (sodium_mprotect_readwrite(srv->table) != 0) {
         (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_ERR, NULL, 0U);
         return;
     }
 
+    size_t limit = agent_slot_limit(srv);
     bool found = false;
     uint32_t rem_sec = 0U;
-    for (size_t i = 0U; i < AGENT_MAX_SLOTS; i++) {
+    for (size_t i = 0U; i < limit; i++) {
         AgentSlot *slot = &srv->table->slots[i];
         if (!slot->active) {
             continue;
@@ -354,11 +408,76 @@ static void handle_get_dek(AgentServer *srv, int cfd, const uint8_t *req, uint32
     (void)sodium_mprotect_noaccess(srv->table);
 
     if (found) {
+        srv->miss_burst_count = 0U;
+        srv->miss_window_start_ms = 0;
+        srv->rate_limit_until_ms = 0;
         (void)agent_send_frame(cfd,
                                (uint8_t)AGENT_STATUS_OK,
                                srv->io_buf,
                                (uint32_t)(VAULT_KEY_LEN + 4U));
         crypto_wipe(srv->io_buf, AGENT_MAX_PAYLOAD_LEN);
+    } else {
+        if (srv->miss_window_start_ms == 0 ||
+            (now_ms - srv->miss_window_start_ms) > AGENT_MISS_WINDOW_MS) {
+            srv->miss_window_start_ms = now_ms;
+            srv->miss_burst_count = 1U;
+        } else {
+            srv->miss_burst_count++;
+        }
+        if (srv->miss_burst_count >= AGENT_MISS_MAX_BURST) {
+            srv->rate_limit_until_ms = now_ms + AGENT_MISS_COOLDOWN_MS;
+            srv->miss_burst_count = 0U;
+            srv->miss_window_start_ms = 0;
+        }
+        (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_MISS, NULL, 0U);
+    }
+}
+
+static void handle_peek_vault(AgentServer *srv, int cfd, const uint8_t *req, uint32_t req_len) {
+    if (req_len != (uint32_t)AGENT_VAULT_ID_LEN) {
+        (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_BAD_REQ, NULL, 0U);
+        return;
+    }
+
+    int64_t now_ms = monotonic_now_ms();
+    agent_sweep_expired(srv, now_ms);
+
+    size_t limit = agent_slot_limit(srv);
+    bool found = false;
+    uint32_t rem_sec = 0U;
+    for (size_t i = 0U; i < limit; i++) {
+        if (!srv->slot_active[i]) {
+            continue;
+        }
+        int64_t rem_ms = srv->slot_expires_ms[i] - now_ms;
+        if (rem_ms <= 0) {
+            continue;
+        }
+        /* Read slot->vault_id read-only without extending last_used_ms or copying DEK */
+        if (sodium_mprotect_readonly(srv->table) != 0) {
+            (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_ERR, NULL, 0U);
+            return;
+        }
+        bool match = (srv->table->slots[i].active &&
+                      sodium_memcmp(srv->table->slots[i].vault_id, req, AGENT_VAULT_ID_LEN) == 0);
+        (void)sodium_mprotect_noaccess(srv->table);
+        if (match) {
+            int64_t rem_s = (rem_ms + INT64_C(999)) / INT64_C(1000);
+            if (rem_s < 1) {
+                rem_s = 1;
+            } else if (rem_s > (int64_t)UINT32_MAX) {
+                rem_s = (int64_t)UINT32_MAX;
+            }
+            rem_sec = (uint32_t)rem_s;
+            found = true;
+            break;
+        }
+    }
+
+    if (found) {
+        uint8_t resp[4];
+        agent_u32_to_le(resp, rem_sec);
+        (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_OK, resp, 4U);
     } else {
         (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_MISS, NULL, 0U);
     }
@@ -378,15 +497,18 @@ static void handle_put_dek(AgentServer *srv, int cfd, const uint8_t *req, uint32
         return;
     }
 
-    size_t target = AGENT_MAX_SLOTS;
-    size_t free_idx = AGENT_MAX_SLOTS;
+    size_t max_slots = (srv->max_slots >= 1U && srv->max_slots <= AGENT_MAX_SLOTS)
+                           ? srv->max_slots
+                           : AGENT_MAX_SLOTS;
+    size_t target = max_slots;
+    size_t free_idx = max_slots;
     size_t lru_idx = 0U;
     int64_t lru_ms = INT64_MAX;
 
-    for (size_t i = 0U; i < AGENT_MAX_SLOTS; i++) {
+    for (size_t i = 0U; i < max_slots; i++) {
         const AgentSlot *slot = &srv->table->slots[i];
         if (!slot->active) {
-            if (free_idx == AGENT_MAX_SLOTS) {
+            if (free_idx == max_slots) {
                 free_idx = i;
             }
             continue;
@@ -401,8 +523,8 @@ static void handle_put_dek(AgentServer *srv, int cfd, const uint8_t *req, uint32
         }
     }
 
-    if (target == AGENT_MAX_SLOTS) {
-        target = (free_idx < AGENT_MAX_SLOTS) ? free_idx : lru_idx;
+    if (target == max_slots) {
+        target = (free_idx < max_slots) ? free_idx : lru_idx;
     }
 
     AgentSlot *dst = &srv->table->slots[target];
@@ -415,6 +537,9 @@ static void handle_put_dek(AgentServer *srv, int cfd, const uint8_t *req, uint32
 
     srv->slot_active[target] = true;
     srv->slot_expires_ms[target] = slot_compute_expiry(srv, dst);
+    srv->miss_burst_count = 0U;
+    srv->miss_window_start_ms = 0;
+    srv->rate_limit_until_ms = 0;
 
     (void)sodium_mprotect_noaccess(srv->table);
     (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_OK, NULL, 0U);
@@ -431,7 +556,8 @@ static void handle_lock_vault(AgentServer *srv, int cfd, const uint8_t *req, uin
         return;
     }
 
-    for (size_t i = 0U; i < AGENT_MAX_SLOTS; i++) {
+    size_t limit = agent_slot_limit(srv);
+    for (size_t i = 0U; i < limit; i++) {
         AgentSlot *slot = &srv->table->slots[i];
         if (slot->active && sodium_memcmp(slot->vault_id, req, AGENT_VAULT_ID_LEN) == 0) {
             crypto_wipe(slot, sizeof(*slot));
@@ -470,16 +596,20 @@ static void handle_client(AgentServer *srv, int cfd) {
             (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_BAD_REQ, NULL, 0U);
         } else {
             agent_sweep_expired(srv, monotonic_now_ms());
-            uint8_t info[16];
+            uint8_t info[20];
             agent_u32_to_le(info, count_active_slots(srv));
             agent_u32_to_le(info + 4U, (uint32_t)srv->idle_timeout_sec);
             agent_u32_to_le(info + 8U, (uint32_t)srv->max_ttl_sec);
             agent_u32_to_le(info + 12U, (uint32_t)getpid());
-            (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_OK, info, 16U);
+            agent_u32_to_le(info + 16U, (uint32_t)agent_slot_limit(srv));
+            (void)agent_send_frame(cfd, (uint8_t)AGENT_STATUS_OK, info, 20U);
         }
         break;
     case AGENT_OP_GET_DEK:
         handle_get_dek(srv, cfd, srv->io_buf, req_len);
+        break;
+    case AGENT_OP_PEEK_VAULT:
+        handle_peek_vault(srv, cfd, srv->io_buf, req_len);
         break;
     case AGENT_OP_PUT_DEK:
         handle_put_dek(srv, cfd, srv->io_buf, req_len);
@@ -614,8 +744,8 @@ static int run_control_cmd(AgentCmd cmd, const char *sock_path) {
             fprintf(stderr, "lockfast-agent is not running on '%s'.\n", sock_path);
             return 1;
         }
-        printf("lockfast-agent running (PID %u): cached_vaults=%u idle_timeout=%us max_ttl=%us\n",
-               info.daemon_pid, info.cached_count, info.idle_timeout_sec, info.max_ttl_sec);
+        printf("lockfast-agent running (PID %u): cached_vaults=%u max_slots=%u idle_timeout=%us max_ttl=%us\n",
+               info.daemon_pid, info.cached_count, info.max_slots, info.idle_timeout_sec, info.max_ttl_sec);
         return 0;
     }
     if (cmd == CMD_LOCK) {
@@ -730,6 +860,7 @@ int main(int argc, char **argv) {
 
     AgentServer srv;
     memset(&srv, 0, sizeof(srv));
+    srv.max_slots = opts.max_slots;
     srv.idle_timeout_sec = opts.idle_timeout_sec;
     srv.max_ttl_sec = opts.max_ttl_sec;
     srv.running = true;

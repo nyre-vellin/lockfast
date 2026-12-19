@@ -549,11 +549,19 @@ bool totp_normalize_spec(const char *totp_spec, char *out_spec, size_t out_cap) 
     return true;
 }
 
-bool totp_generate(const char *totp_spec,
-                   int64_t unix_time,
-                   char *out_code,
-                   size_t out_cap,
-                   uint32_t *out_remaining_sec) {
+bool totp_generate_ex(const char *totp_spec,
+                      int64_t unix_time,
+                      char *out_code,
+                      size_t out_cap,
+                      uint32_t *out_remaining_sec,
+                      uint32_t *out_period_sec,
+                      uint32_t *out_digits) {
+    if (out_period_sec) {
+        *out_period_sec = 0U;
+    }
+    if (out_digits) {
+        *out_digits = 0U;
+    }
     if (!totp_spec || !out_code || out_cap == 0 || unix_time < 0) {
         return false;
     }
@@ -626,6 +634,12 @@ bool totp_generate(const char *totp_spec,
                 if (out_remaining_sec) {
                     *out_remaining_sec = remaining;
                 }
+                if (out_period_sec) {
+                    *out_period_sec = params.period;
+                }
+                if (out_digits) {
+                    *out_digits = params.digits;
+                }
                 ok = true;
             }
         }
@@ -634,4 +648,18 @@ bool totp_generate(const char *totp_spec,
     sodium_memzero(digest, sizeof(digest));
     sodium_memzero(&params, sizeof(params));
     return ok;
+}
+
+bool totp_generate(const char *totp_spec,
+                   int64_t unix_time,
+                   char *out_code,
+                   size_t out_cap,
+                   uint32_t *out_remaining_sec) {
+    return totp_generate_ex(totp_spec,
+                            unix_time,
+                            out_code,
+                            out_cap,
+                            out_remaining_sec,
+                            NULL,
+                            NULL);
 }

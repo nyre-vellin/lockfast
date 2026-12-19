@@ -1,12 +1,12 @@
 export function loadIdlePreference() {
   try {
     const raw = localStorage.getItem('lockfast-idle-sec');
-    if (raw !== null) {
-      const n = Number(raw);
-      if ([0, 60, 300, 900, 1800].includes(n)) return n;
-    }
-  } catch {}
-  return 300;
+    if (raw == null) return 900;
+    const num = Number(raw);
+    return Number.isFinite(num) && num >= 0 ? num : 900;
+  } catch {
+    return 900;
+  }
 }
 
 export function saveIdlePreference(sec) {
@@ -17,69 +17,79 @@ export function saveIdlePreference(sec) {
 
 export function loadStoredTheme() {
   try {
-    const stored = localStorage.getItem('lockfast-color-scheme');
-    if (stored === 'light' || stored === 'dark') return stored;
+    const val = localStorage.getItem('lockfast-theme');
+    return val === 'light' || val === 'dark' || val === 'auto' ? val : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function loadDensity() {
+  try {
+    return localStorage.getItem('lockfast-density') === 'compact' ? 'compact' : 'cozy';
+  } catch {
+    return 'cozy';
+  }
+}
+
+export function saveDensity(density) {
+  try {
+    localStorage.setItem('lockfast-density', density === 'compact' ? 'compact' : 'cozy');
   } catch {}
-  return 'system';
 }
 
 export function loadCollapsedSections() {
-  const defaults = { categories: false, folders: false, collections: false };
   try {
     const raw = localStorage.getItem('lockfast-sidebar-collapsed');
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        return {
-          categories: Boolean(parsed.categories),
-          folders: Boolean(parsed.folders),
-          collections: Boolean(parsed.collections),
-        };
-      }
-    }
-  } catch {}
-  return defaults;
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
 }
 
 export function saveCollapsedSections(collapsed) {
   try {
-    localStorage.setItem('lockfast-sidebar-collapsed', JSON.stringify(collapsed));
+    localStorage.setItem('lockfast-sidebar-collapsed', JSON.stringify([...collapsed]));
   } catch {}
 }
 
-export function loadFavoriteIds() {
+/**
+ * Zero-plaintext security rule: migrate any legacy client-side favorite IDs once
+ * into the encrypted vault (`entry_ext`) and immediately erase legacy metadata keys.
+ */
+export function consumeLegacyLocalFavorites() {
+  const ids = [];
   try {
     const raw = localStorage.getItem('lockfast-favorites');
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return parsed.map(Number).filter(Number.isFinite);
+        for (const n of parsed) {
+          if (Number.isInteger(n) && n > 0) ids.push(n);
+        }
       }
     }
+    localStorage.removeItem('lockfast-favorites');
+    localStorage.removeItem('lockfast-modified-ts');
   } catch {}
-  return [];
+  return ids;
 }
 
-export function saveFavoriteIds(ids) {
-  try {
-    localStorage.setItem('lockfast-favorites', JSON.stringify(ids));
-  } catch {}
-}
-
-const VALID_SORT_KEYS = new Set(['title', 'updated', 'created']);
+const VALID_SORT_MODES = new Set(['title', 'username', 'modified', 'strength', 'recent']);
 
 export function normalizeSortBy(val) {
-  if (VALID_SORT_KEYS.has(val)) return val;
-  if (val === 'id-desc' || val === 'id-asc') return 'created';
-  return 'title';
+  const v = String(val || 'title');
+  return VALID_SORT_MODES.has(v) ? v : 'title';
 }
 
 export function loadSortBy() {
   try {
-    const raw = localStorage.getItem('lockfast-sort-by');
-    if (raw) return normalizeSortBy(raw);
-  } catch {}
-  return 'title';
+    return normalizeSortBy(localStorage.getItem('lockfast-sort-by') || 'title');
+  } catch {
+    return 'title';
+  }
 }
 
 export function saveSortBy(sortBy) {
@@ -88,65 +98,62 @@ export function saveSortBy(sortBy) {
   } catch {}
 }
 
-export function loadModifiedTimestamps() {
+export function loadSortDir() {
   try {
-    const raw = localStorage.getItem('lockfast-modified-ts');
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed;
-      }
-    }
-  } catch {}
-  return {};
-}
-
-export function recordEntryModified(id) {
-  if (!id) return;
-  const key = String(id);
-  const next = { ...(state?.modifiedTimestamps || loadModifiedTimestamps()), [key]: Date.now() };
-  try {
-    localStorage.setItem('lockfast-modified-ts', JSON.stringify(next));
-  } catch {}
-  if (typeof setState === 'function') {
-    setState({ modifiedTimestamps: next });
+    return localStorage.getItem('lockfast-sort-dir') === 'desc' ? 'desc' : 'asc';
+  } catch {
+    return 'asc';
   }
 }
 
+export function saveSortDir(dir) {
+  try {
+    localStorage.setItem('lockfast-sort-dir', dir === 'desc' ? 'desc' : 'asc');
+  } catch {}
+}
+
 const initialState = {
-  currentStatus: null,
-  allEntries: [],
+  status: null,
+  unlocked: false,
+  initialized: false,
+  activeVault: '',
+  vaults: [],
+  prefs: {},
+
+  entries: [],
   filteredEntries: [],
+  audit: null,
+  auditMap: new Map(),
+
   selectedId: null,
+  selectedIds: new Set(),
   inspectedEntry: null,
-  activeView: 'all',
+  composerOpen: false,
+  composerMode: 'create', // 'create' | 'edit'
+
+  activeNav: 'all', // all | favorites | watchtower | totp | archive | trash | cat:<type> | folder:<name> | col:<name> | tag:<name>
   searchQuery: '',
   sortBy: loadSortBy(),
-  modifiedTimestamps: loadModifiedTimestamps(),
+  sortDir: loadSortDir(),
+  inspectorTab: 'details', // details | security
+
+  watchtowerFilter: 'all', // all | weak | reused | stale | http | mfa
+  totpItems: [],
+
+  keyslots: [],
   collapsedSections: loadCollapsedSections(),
-  favoriteIds: loadFavoriteIds(),
+  lastUsedFolder: '',
 
-  auditCache: null,
-  wtFilter: 'issues',
-  totpAllItems: [],
-
-  genMode: 'password',
-  currentGenerated: '',
-  genHistory: [],
-
-  totpRemaining: 0,
-  totpRefreshing: false,
-  clipRemSec: 0,
-
-  idleLimitSec: loadIdlePreference(),
-  idleLastActivity: Date.now(),
-  lockingInProgress: false,
-
-  lastLatencyUs: null,
   theme: loadStoredTheme(),
+  density: loadDensity(),
+  idleTimeoutSec: loadIdlePreference(),
+  lastActivityAt: Date.now(),
+
+  sidebarOpen: false,
+  paletteOpen: false,
 };
 
-let state = Object.assign({}, initialState);
+let state = initialState;
 const subscribers = new Set();
 
 export function getState() {
@@ -154,22 +161,24 @@ export function getState() {
 }
 
 export function setState(patchOrUpdater) {
-  const patch = typeof patchOrUpdater === 'function' ? patchOrUpdater(state) : patchOrUpdater;
+  const prev = state;
+  const patch = typeof patchOrUpdater === 'function' ? patchOrUpdater(prev) : patchOrUpdater;
   if (!patch || typeof patch !== 'object') return state;
 
-  const changedKeys = [];
+  const changedKeys = new Set();
+  const next = { ...prev };
   for (const [k, v] of Object.entries(patch)) {
-    if (!Object.is(state[k], v)) {
-      changedKeys.push(k);
+    if (!Object.is(prev[k], v)) {
+      next[k] = v;
+      changedKeys.add(k);
     }
   }
-  if (changedKeys.length === 0) return state;
+  if (changedKeys.size === 0) return state;
 
-  state = Object.assign({}, state, patch);
-  const changedSet = new Set(changedKeys);
+  state = next;
   for (const sub of subscribers) {
-    if (!sub.keys || sub.keys.some((k) => changedSet.has(k))) {
-      sub.listener(state, changedSet);
+    if (!sub.keys || sub.keys.some((k) => changedKeys.has(k))) {
+      sub.fn(state, prev, changedKeys);
     }
   }
   return state;
@@ -177,11 +186,9 @@ export function setState(patchOrUpdater) {
 
 export function subscribe(listener, keys = null) {
   const entry = {
-    listener,
+    fn: listener,
     keys: Array.isArray(keys) && keys.length > 0 ? keys : null,
   };
   subscribers.add(entry);
-  return () => {
-    subscribers.delete(entry);
-  };
+  return () => subscribers.delete(entry);
 }

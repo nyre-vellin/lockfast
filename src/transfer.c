@@ -634,107 +634,113 @@ bool transfer_int_insert_entries_atomic(sqlite3 *db,
     return false;
 }
 
-bool transfer_export_lockfast(sqlite3 *db,
-                           const uint8_t dek[VAULT_KEY_LEN],
-                           const char *out_path,
-                           const char *backup_password,
-                           size_t *out_exported_count,
-                           char *err_buf,
-                           size_t err_cap) {
-    if (!db || !dek || !out_path || out_path[0] == '\0' || !backup_password || backup_password[0] == '\0') {
+static bool pack_base_entry(const VaultEntry *entry, uint8_t *pt, size_t pt_cap, size_t *pt_len) {
+    if (!pack_str_field(pt, pt_cap, pt_len, entry->title, sizeof(entry->title)) ||
+        !pack_str_field(pt, pt_cap, pt_len, entry->username, sizeof(entry->username)) ||
+        !pack_str_field(pt, pt_cap, pt_len, entry->url, sizeof(entry->url)) ||
+        !pack_str_field(pt, pt_cap, pt_len, entry->password, sizeof(entry->password)) ||
+        !pack_str_field(pt, pt_cap, pt_len, entry->notes, sizeof(entry->notes)) ||
+        !pack_str_field(pt, pt_cap, pt_len, entry->totp, sizeof(entry->totp))) {
+        return false;
+    }
+    if (entry->passkey.present) {
+        if (!vault_passkey_is_valid(&entry->passkey) || *pt_len >= pt_cap) {
+            return false;
+        }
+        pt[(*pt_len)++] = 1U;
+        if (!pack_passkey_backup(pt, pt_cap, pt_len, &entry->passkey)) {
+            return false;
+        }
+    } else {
+        if (*pt_len >= pt_cap) {
+            return false;
+        }
+        pt[(*pt_len)++] = 0U;
+    }
+    if (!pack_str_field(pt, pt_cap, pt_len, entry->folder, sizeof(entry->folder)) ||
+        !pack_str_field(pt, pt_cap, pt_len, entry->collection, sizeof(entry->collection))) {
+        return false;
+    }
+    return true;
+}
+
+/* BK4 stores a nullable, length-prefixed string. UINT32_MAX denotes absence. */
+static bool append_backup_text(uint8_t **pt, size_t *cap, size_t *used, const char *value) {
+    size_t n = value ? strlen(value) : 0;
+    if (n > TRANSFER_MAX_FILE_LEN - 4U || *used > TRANSFER_MAX_FILE_LEN - 4U - n ||
+        !grow_secret_buf(pt, cap, *used, *used + 4U + n)) return false;
+    write_le32(*pt + *used, value ? (uint32_t)n : UINT32_MAX);
+    *used += 4U;
+    if (n) memcpy(*pt + *used, value, n);
+    *used += n;
+    return true;
+}
+
+bool transfer_export_lockfast_buf(sqlite3 *db,
+                                const uint8_t dek[VAULT_KEY_LEN],
+                                const char *backup_password,
+                                uint8_t **out_buf,
+                                size_t *out_len,
+                                size_t *out_exported_count,
+                                char *err_buf,
+                                size_t err_cap) {
+    if (!db || !dek || !backup_password || backup_password[0] == '\0' || !out_buf || !out_len) {
         set_err(err_buf, err_cap, "Invalid export arguments.");
         return false;
     }
+    *out_buf = NULL;
+    *out_len = 0U;
     if (out_exported_count) {
         *out_exported_count = 0;
     }
 
-    VaultSummary *list = NULL;
-    size_t count = 0;
-    if (!db_list_entries(db, dek, NULL, &list, &count)) {
-        set_err(err_buf, err_cap, "Failed to list vault entries.");
-        return false;
-    }
-    if (count > (size_t)UINT32_MAX) {
-        crypto_wipe(list, count * sizeof(VaultSummary));
-        free(list);
-        set_err(err_buf, err_cap, "Too many entries to export.");
-        return false;
-    }
-
     uint8_t *pt = NULL;
-    size_t pt_cap = 0;
-    size_t pt_len = 0;
+    size_t pt_cap = 0, pt_len = 0, count = 0;
     VaultEntry *entry = sodium_malloc(sizeof(*entry));
     uint8_t *backup_key = sodium_malloc(VAULT_KEY_LEN);
-    if (!entry || !backup_key) {
-        sodium_free(entry);
-        sodium_free(backup_key);
-        if (list) {
-            crypto_wipe(list, count * sizeof(VaultSummary));
-            free(list);
+    sqlite3_stmt *rows = NULL;
+    bool snapshot = exec_sql(db, "SAVEPOINT backup_snapshot");
+    char *prefs = NULL;
+    bool ok = snapshot && entry && backup_key &&
+              db_ext_get_prefs(db, dek, &prefs, NULL) &&
+              append_backup_text(&pt, &pt_cap, &pt_len, prefs) &&
+              sqlite3_prepare_v2(db, "SELECT id, entry_uuid, created_at FROM entries ORDER BY id",
+                                 -1, &rows, NULL) == SQLITE_OK;
+    sodium_free(prefs);
+    while (ok) {
+        int step = sqlite3_step(rows);
+        if (step == SQLITE_DONE) break;
+        if (step != SQLITE_ROW || sqlite3_column_bytes(rows, 1) != 16 ||
+            pt_len > TRANSFER_MAX_FILE_LEN - BACKUP_ENTRY_MAX - 16U ||
+            !grow_secret_buf(&pt, &pt_cap, pt_len, pt_len + 16U + BACKUP_ENTRY_MAX)) {
+            ok = false;
+            break;
         }
-        set_err(err_buf, err_cap, "Out of locked memory.");
-        return false;
+        const uint8_t *uuid = sqlite3_column_blob(rows, 1);
+        const char *created = (const char *)sqlite3_column_text(rows, 2);
+        if (!uuid || !created || strlen(created) > 64U) { ok = false; break; }
+        memcpy(pt + pt_len, uuid, 16U);
+        pt_len += 16U;
+        int64_t id = sqlite3_column_int64(rows, 0);
+        char *meta = NULL, *secret = NULL;
+        ok = db_get_entry(db, dek, id, entry) && pack_base_entry(entry, pt, pt_cap, &pt_len) &&
+             db_ext_get_entry(db, dek, id, &meta, &secret, NULL) &&
+             append_backup_text(&pt, &pt_cap, &pt_len, created) &&
+             append_backup_text(&pt, &pt_cap, &pt_len, meta) &&
+             append_backup_text(&pt, &pt_cap, &pt_len, secret);
+        sodium_free(meta);
+        sodium_free(secret);
+        count++;
     }
-
-    bool ok = true;
-    for (size_t i = 0; i < count; i++) {
-        memset(entry, 0, sizeof(*entry));
-        if (!db_get_entry(db, dek, list[i].id, entry)) {
-            set_err(err_buf, err_cap, "Failed to decrypt entry during export.");
-            ok = false;
-            break;
-        }
-        if (pt_len > SIZE_MAX - BACKUP_ENTRY_MAX ||
-            !grow_secret_buf(&pt, &pt_cap, pt_len, pt_len + BACKUP_ENTRY_MAX)) {
-            set_err(err_buf, err_cap, "Out of locked memory packing backup.");
-            ok = false;
-            break;
-        }
-        if (!pack_str_field(pt, pt_cap, &pt_len, entry->title, sizeof(entry->title)) ||
-            !pack_str_field(pt, pt_cap, &pt_len, entry->username, sizeof(entry->username)) ||
-            !pack_str_field(pt, pt_cap, &pt_len, entry->url, sizeof(entry->url)) ||
-            !pack_str_field(pt, pt_cap, &pt_len, entry->password, sizeof(entry->password)) ||
-            !pack_str_field(pt, pt_cap, &pt_len, entry->notes, sizeof(entry->notes)) ||
-            !pack_str_field(pt, pt_cap, &pt_len, entry->totp, sizeof(entry->totp))) {
-            set_err(err_buf, err_cap, "Failed to pack entry for export.");
-            ok = false;
-            break;
-        }
-        if (entry->passkey.present) {
-            if (!vault_passkey_is_valid(&entry->passkey) || pt_len >= pt_cap) {
-                set_err(err_buf, err_cap, "Failed to pack entry passkey for export.");
-                ok = false;
-                break;
-            }
-            pt[pt_len++] = 1U;
-            if (!pack_passkey_backup(pt, pt_cap, &pt_len, &entry->passkey)) {
-                set_err(err_buf, err_cap, "Failed to pack entry passkey for export.");
-                ok = false;
-                break;
-            }
-        } else {
-            if (pt_len >= pt_cap) {
-                set_err(err_buf, err_cap, "Failed to pack entry for export.");
-                ok = false;
-                break;
-            }
-            pt[pt_len++] = 0U;
-        }
-        if (!pack_str_field(pt, pt_cap, &pt_len, entry->folder, sizeof(entry->folder)) ||
-            !pack_str_field(pt, pt_cap, &pt_len, entry->collection, sizeof(entry->collection))) {
-            set_err(err_buf, err_cap, "Failed to pack entry folder/collection for export.");
-            ok = false;
-            break;
-        }
+    sqlite3_finalize(rows);
+    if (snapshot && !exec_sql(db, "RELEASE backup_snapshot")) {
+        (void)exec_sql(db, "ROLLBACK TO backup_snapshot; RELEASE backup_snapshot");
+        ok = false;
     }
-
+    if (pt_len > TRANSFER_MAX_FILE_LEN - BACKUP_HEADER_LEN - VAULT_NONCE_LEN - VAULT_MAC_LEN)
+        ok = false;
+    if (!ok) set_err(err_buf, err_cap, "Could not serialize a complete backup within the size limit.");
     sodium_free(entry);
-    if (list) {
-        crypto_wipe(list, count * sizeof(VaultSummary));
-        free(list);
-    }
 
     uint8_t header[BACKUP_HEADER_LEN];
     uint8_t *blob = NULL;
@@ -752,7 +758,7 @@ bool transfer_export_lockfast(sqlite3 *db,
             ok = false;
         } else {
             size_t off = 0;
-            memcpy(header + off, BACKUP_MAGIC_V3, BACKUP_MAGIC_LEN);
+            memcpy(header + off, "LOCKFASTBK4", BACKUP_MAGIC_LEN);
             off += BACKUP_MAGIC_LEN;
             write_le32(header + off, BACKUP_VERSION);
             off += 4U;
@@ -777,28 +783,72 @@ bool transfer_export_lockfast(sqlite3 *db,
     sodium_free(pt);
 
     if (ok) {
-        int fd = -1;
-        if (!transfer_int_open_new_exclusive(out_path, err_buf, err_cap, &fd)) {
+        if (blob_len > TRANSFER_MAX_FILE_LEN - BACKUP_HEADER_LEN) {
+            set_err(err_buf, err_cap, "Encrypted backup exceeds maximum size limit.");
             ok = false;
         } else {
-            bool wr_ok = transfer_int_write_all_fd(fd, header, BACKUP_HEADER_LEN) &&
-                         transfer_int_write_all_fd(fd, blob, blob_len);
-            if (!wr_ok) {
-                set_err(err_buf, err_cap, "Failed writing backup file '%s': %s", out_path, strerror(errno));
-#ifdef _WIN32
-                (void)_close(fd);
-#else
-                (void)close(fd);
-#endif
-                (void)remove(out_path);
+            size_t total_len = BACKUP_HEADER_LEN + blob_len;
+            uint8_t *buf = sodium_malloc(total_len + 1U);
+            if (!buf) {
+                set_err(err_buf, err_cap, "Out of locked memory.");
                 ok = false;
-            } else if (!transfer_int_close_sync_fd(fd, out_path, err_buf, err_cap)) {
-                ok = false;
+            } else {
+                memcpy(buf, header, BACKUP_HEADER_LEN);
+                if (blob_len > 0U) {
+                    memcpy(buf + BACKUP_HEADER_LEN, blob, blob_len);
+                }
+                buf[total_len] = 0U;
+                *out_buf = buf;
+                *out_len = total_len;
             }
         }
     }
 
-    free(blob);
+    if (blob) {
+        crypto_wipe(blob, blob_len);
+        free(blob);
+    }
+    if (ok && out_exported_count) {
+        *out_exported_count = count;
+    }
+    return ok;
+}
+
+bool transfer_export_lockfast(sqlite3 *db,
+                              const uint8_t dek[VAULT_KEY_LEN],
+                              const char *out_path,
+                              const char *backup_password,
+                              size_t *out_exported_count,
+                              char *err_buf,
+                              size_t err_cap) {
+    if (!db || !dek || !out_path || out_path[0] == '\0' || !backup_password || backup_password[0] == '\0') {
+        set_err(err_buf, err_cap, "Invalid export arguments.");
+        return false;
+    }
+    uint8_t *buf = NULL;
+    size_t buf_len = 0U;
+    size_t count = 0U;
+    if (!transfer_export_lockfast_buf(db, dek, backup_password, &buf, &buf_len, &count, err_buf, err_cap)) {
+        return false;
+    }
+
+    int fd = -1;
+    bool ok = false;
+    if (transfer_int_open_new_exclusive(out_path, err_buf, err_cap, &fd)) {
+        if (!transfer_int_write_all_fd(fd, buf, buf_len)) {
+            set_err(err_buf, err_cap, "Failed writing backup file '%s': %s", out_path, strerror(errno));
+#ifdef _WIN32
+            (void)_close(fd);
+#else
+            (void)close(fd);
+#endif
+            (void)remove(out_path);
+        } else if (transfer_int_close_sync_fd(fd, out_path, err_buf, err_cap)) {
+            ok = true;
+        }
+    }
+
+    sodium_free(buf);
     if (ok && out_exported_count) {
         *out_exported_count = count;
     }
@@ -827,6 +877,8 @@ bool transfer_parse_backup_header(const uint8_t *buf,
         format_ver = 2U;
     } else if (memcmp(buf, BACKUP_MAGIC_V3, BACKUP_MAGIC_LEN) == 0) {
         format_ver = 3U;
+    } else if (memcmp(buf, "LOCKFASTBK4", BACKUP_MAGIC_LEN) == 0) {
+        format_ver = 4U;
     } else {
         set_err(err_buf, err_cap, "Invalid backup file magic.");
         return false;
@@ -868,6 +920,128 @@ bool transfer_parse_backup_header(const uint8_t *buf,
     return true;
 }
 
+static bool unpack_base_entry(const uint8_t *pt, size_t pt_len, size_t *off,
+                              bool has_passkey_section, bool has_org_section, VaultEntry *e) {
+    if (!unpack_str_field(pt, pt_len, off, e->title, sizeof(e->title)) ||
+        !unpack_str_field(pt, pt_len, off, e->username, sizeof(e->username)) ||
+        !unpack_str_field(pt, pt_len, off, e->url, sizeof(e->url)) ||
+        !unpack_str_field(pt, pt_len, off, e->password, sizeof(e->password)) ||
+        !unpack_str_field(pt, pt_len, off, e->notes, sizeof(e->notes)) ||
+        !unpack_str_field(pt, pt_len, off, e->totp, sizeof(e->totp))) {
+        return false;
+    }
+    if (e->totp[0] != '\0' && !totp_validate_spec(e->totp)) {
+        return false;
+    }
+    if (has_passkey_section) {
+        if (*off >= pt_len) {
+            return false;
+        }
+        uint8_t has_passkey = pt[(*off)++];
+        if (has_passkey == 1U) {
+            if (!unpack_passkey_backup(pt, pt_len, off, &e->passkey)) {
+                return false;
+            }
+        } else if (has_passkey != 0U) {
+            return false;
+        }
+    }
+    if (has_org_section) {
+        if (!unpack_str_field(pt, pt_len, off, e->folder, sizeof(e->folder)) ||
+            !unpack_str_field(pt, pt_len, off, e->collection, sizeof(e->collection))) {
+            return false;
+        }
+    }
+    return vault_entry_is_valid(e);
+}
+
+static bool read_backup_text(const uint8_t *pt, size_t len, size_t *off, size_t max, char **out) {
+    *out = NULL;
+    if (len - *off < 4U) return false;
+    uint32_t n = read_le32(pt + *off);
+    *off += 4U;
+    if (n == UINT32_MAX) return true;
+    if (n > max || n > len - *off || memchr(pt + *off, 0, n)) return false;
+    *out = sodium_malloc((size_t)n + 1U);
+    if (!*out) return false;
+    memcpy(*out, pt + *off, n);
+    (*out)[n] = 0;
+    *off += n;
+    return true;
+}
+
+static bool equal_optional_text(const char *a, const char *b) {
+    return a && b ? strcmp(a, b) == 0 : a == b;
+}
+
+static bool restore_snapshot(sqlite3 *db, const uint8_t *key, uint32_t count,
+                             const uint8_t *pt, size_t len, TransferStats *stats) {
+    if (!exec_sql(db, "SAVEPOINT backup_restore")) return false;
+    size_t off = 0;
+    char *prefs = NULL, *existing_prefs = NULL;
+    TransferStats result = {0};
+    VaultEntry *entry = sodium_malloc(sizeof(*entry));
+    VaultEntry *existing = sodium_malloc(sizeof(*existing));
+    uint8_t *packed = sodium_malloc(BACKUP_ENTRY_MAX);
+    sqlite3_stmt *lookup = NULL;
+    bool ok = entry && existing && packed && read_backup_text(pt, len, &off, DB_PREFS_MAX, &prefs) &&
+              db_ext_get_prefs(db, key, &existing_prefs, NULL) &&
+              (!prefs || existing_prefs || db_ext_set_prefs(db, key, prefs)) &&
+              sqlite3_prepare_v2(db, "SELECT id, created_at FROM entries WHERE entry_uuid=?",
+                                 -1, &lookup, NULL) == SQLITE_OK;
+    sodium_free(prefs);
+    sodium_free(existing_prefs);
+    for (uint32_t i = 0; ok && i < count; i++) {
+        if (len - off < 16U) { ok = false; break; }
+        const uint8_t *uuid = pt + off;
+        off += 16U;
+        size_t base_start = off;
+        memset(entry, 0, sizeof(*entry));
+        ok = unpack_base_entry(pt, len, &off, true, true, entry);
+        size_t base_len = off - base_start;
+        char *created = NULL, *meta = NULL, *secret = NULL;
+        ok = ok && read_backup_text(pt, len, &off, 64U, &created) && created &&
+             read_backup_text(pt, len, &off, DB_EXT_META_MAX, &meta) &&
+             read_backup_text(pt, len, &off, DB_EXT_SEC_MAX, &secret) &&
+             ((meta == NULL) == (secret == NULL)) &&
+             sqlite3_bind_blob(lookup, 1, uuid, 16, SQLITE_STATIC) == SQLITE_OK;
+        int step = ok ? sqlite3_step(lookup) : SQLITE_ERROR;
+        if (step == SQLITE_DONE) {
+            int64_t id;
+            ok = db_insert_entry_with_identity(db, key, entry, uuid, created, &id) &&
+                 (!meta || db_ext_set_entry(db, key, id, meta, secret));
+            result.imported++;
+        } else if (step == SQLITE_ROW) {
+            int64_t id = sqlite3_column_int64(lookup, 0);
+            char *m = NULL, *s = NULL;
+            size_t packed_len = 0;
+            ok = equal_optional_text(created, (const char *)sqlite3_column_text(lookup, 1)) &&
+                 db_get_entry(db, key, id, existing) &&
+                 pack_base_entry(existing, packed, BACKUP_ENTRY_MAX, &packed_len) &&
+                 packed_len == base_len && sodium_memcmp(pt + base_start, packed, base_len) == 0 &&
+                 db_ext_get_entry(db, key, id, &m, &s, NULL) &&
+                 equal_optional_text(meta, m) && equal_optional_text(secret, s);
+            sodium_free(m);
+            sodium_free(s);
+            result.skipped++;
+        } else ok = false;
+        sqlite3_reset(lookup);
+        sodium_free(created);
+        sodium_free(meta);
+        sodium_free(secret);
+    }
+    sqlite3_finalize(lookup);
+    sodium_free(entry);
+    sodium_free(existing);
+    sodium_free(packed);
+    if (ok && off == len && exec_sql(db, "RELEASE backup_restore")) {
+        *stats = result;
+        return true;
+    }
+    (void)exec_sql(db, "ROLLBACK TO backup_restore; RELEASE backup_restore");
+    return false;
+}
+
 bool transfer_import_backup_payload(sqlite3 *db,
                                     const uint8_t dek[VAULT_KEY_LEN],
                                     uint32_t format_ver,
@@ -878,7 +1052,7 @@ bool transfer_import_backup_payload(sqlite3 *db,
                                     char *err_buf,
                                     size_t err_cap) {
     if (!db || !dek || !out_stats ||
-        (format_ver != 1U && format_ver != 2U && format_ver != 3U) ||
+        (format_ver < 1U || format_ver > 4U) ||
         (pt_len > 0U && !pt)) {
         set_err(err_buf, err_cap, "Invalid backup payload arguments.");
         return false;
@@ -888,6 +1062,17 @@ bool transfer_import_backup_payload(sqlite3 *db,
 
     if (pt_len > TRANSFER_MAX_FILE_LEN) {
         set_err(err_buf, err_cap, "Backup payload is too large.");
+        return false;
+    }
+
+    if (format_ver == 4U) {
+        /* Nullable preferences prefix plus UUID, base fields and three text lengths. */
+        if (pt_len < 4U || entry_count > (pt_len - 4U) / 61U || entry_count > 1000000U) {
+            set_err(err_buf, err_cap, "Corrupted entry count in backup.");
+            return false;
+        }
+        if (restore_snapshot(db, dek, entry_count, pt, pt_len, out_stats)) return true;
+        set_err(err_buf, err_cap, "Invalid backup, conflicting item identity, or restore write failure.");
         return false;
     }
 
@@ -921,42 +1106,8 @@ bool transfer_import_backup_payload(sqlite3 *db,
     bool parse_ok = true;
     for (uint32_t i = 0; i < entry_count; i++) {
         VaultEntry *e = &entries[i];
-        if (!unpack_str_field(pt, pt_len, &off, e->title, sizeof(e->title)) ||
-            !unpack_str_field(pt, pt_len, &off, e->username, sizeof(e->username)) ||
-            !unpack_str_field(pt, pt_len, &off, e->url, sizeof(e->url)) ||
-            !unpack_str_field(pt, pt_len, &off, e->password, sizeof(e->password)) ||
-            !unpack_str_field(pt, pt_len, &off, e->notes, sizeof(e->notes)) ||
-            !unpack_str_field(pt, pt_len, &off, e->totp, sizeof(e->totp))) {
-            parse_ok = false;
-            break;
-        }
-        if (e->totp[0] != '\0' && !totp_validate_spec(e->totp)) {
-            parse_ok = false;
-            break;
-        }
-        if (has_passkey_section) {
-            if (off >= pt_len) {
-                parse_ok = false;
-                break;
-            }
-            uint8_t has_passkey = pt[off++];
-            if (has_passkey == 1U) {
-                if (!unpack_passkey_backup(pt, pt_len, &off, &e->passkey)) {
-                    parse_ok = false;
-                    break;
-                }
-            } else if (has_passkey != 0U) {
-                parse_ok = false;
-                break;
-            }
-        }
-        if (has_org_section) {
-            if (!unpack_str_field(pt, pt_len, &off, e->folder, sizeof(e->folder)) ||
-                !unpack_str_field(pt, pt_len, &off, e->collection, sizeof(e->collection))) {
-                parse_ok = false;
-                break;
-            }
-        }
+        parse_ok = unpack_base_entry(pt, pt_len, &off, has_passkey_section, has_org_section, e);
+        if (!parse_ok) break;
     }
     if (parse_ok && off != pt_len) {
         parse_ok = false;
@@ -973,28 +1124,27 @@ bool transfer_import_backup_payload(sqlite3 *db,
     return ok;
 }
 
-bool transfer_import_lockfast(sqlite3 *db,
-                           const uint8_t dek[VAULT_KEY_LEN],
-                           const char *in_path,
-                           const char *backup_password,
-                           TransferStats *out_stats,
-                           char *err_buf,
-                           size_t err_cap) {
-    if (!db || !dek || !in_path || in_path[0] == '\0' || !backup_password || !out_stats) {
+bool transfer_import_lockfast_buf(sqlite3 *db,
+                                const uint8_t dek[VAULT_KEY_LEN],
+                                const uint8_t *file_buf,
+                                size_t file_len,
+                                const char *backup_password,
+                                TransferStats *out_stats,
+                                char *err_buf,
+                                size_t err_cap) {
+    if (!db || !dek || (!file_buf && file_len > 0U) || !backup_password || !out_stats) {
         set_err(err_buf, err_cap, "Invalid import arguments.");
         return false;
     }
     out_stats->imported = 0;
     out_stats->skipped = 0;
 
-    uint8_t *file_buf = NULL;
-    size_t file_len = 0;
-    if (!transfer_int_read_file_locked(in_path, TRANSFER_MAX_FILE_LEN, &file_buf, &file_len, err_buf, err_cap)) {
+    if (file_len > TRANSFER_MAX_FILE_LEN) {
+        set_err(err_buf, err_cap, "Backup file exceeds maximum size limit.");
         return false;
     }
 
     if (file_len < BACKUP_HEADER_LEN + VAULT_NONCE_LEN + VAULT_MAC_LEN) {
-        sodium_free(file_buf);
         set_err(err_buf, err_cap, "Backup file is too small or truncated.");
         return false;
     }
@@ -1016,14 +1166,12 @@ bool transfer_import_lockfast(sqlite3 *db,
                                       err_buf,
                                       err_cap)) {
         crypto_wipe(salt, sizeof(salt));
-        sodium_free(file_buf);
         return false;
     }
 
     uint8_t *backup_key = sodium_malloc(VAULT_KEY_LEN);
     if (!backup_key) {
         crypto_wipe(salt, sizeof(salt));
-        sodium_free(file_buf);
         set_err(err_buf, err_cap, "Out of locked memory.");
         return false;
     }
@@ -1046,7 +1194,6 @@ bool transfer_import_lockfast(sqlite3 *db,
 
     crypto_wipe(salt, sizeof(salt));
     sodium_free(backup_key);
-    sodium_free(file_buf);
 
     if (!dec_ok) {
         set_err(err_buf, err_cap, "Backup decryption failed (wrong password or tampered file).");
@@ -1063,6 +1210,38 @@ bool transfer_import_lockfast(sqlite3 *db,
                                              err_buf,
                                              err_cap);
     sodium_free(pt);
+    return ok;
+}
+
+bool transfer_import_lockfast(sqlite3 *db,
+                              const uint8_t dek[VAULT_KEY_LEN],
+                              const char *in_path,
+                              const char *backup_password,
+                              TransferStats *out_stats,
+                              char *err_buf,
+                              size_t err_cap) {
+    if (!db || !dek || !in_path || in_path[0] == '\0' || !backup_password || !out_stats) {
+        set_err(err_buf, err_cap, "Invalid import arguments.");
+        return false;
+    }
+    out_stats->imported = 0;
+    out_stats->skipped = 0;
+
+    uint8_t *file_buf = NULL;
+    size_t file_len = 0;
+    if (!transfer_int_read_file_locked(in_path, TRANSFER_MAX_FILE_LEN, &file_buf, &file_len, err_buf, err_cap)) {
+        return false;
+    }
+
+    bool ok = transfer_import_lockfast_buf(db,
+                                           dek,
+                                           file_buf,
+                                           file_len,
+                                           backup_password,
+                                           out_stats,
+                                           err_buf,
+                                           err_cap);
+    sodium_free(file_buf);
     return ok;
 }
 

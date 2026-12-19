@@ -16,7 +16,8 @@
 #define AGENT_DEFAULT_IDLE_SEC    900
 #define AGENT_DEFAULT_MAX_TTL_SEC 3600
 #define AGENT_MAX_TIMEOUT_SEC     86400
-#define AGENT_MAX_SLOTS           4U
+#define AGENT_DEFAULT_SLOTS       16U
+#define AGENT_MAX_SLOTS           64U
 
 typedef enum {
     AGENT_OP_PING = 1,
@@ -24,7 +25,8 @@ typedef enum {
     AGENT_OP_PUT_DEK = 3,
     AGENT_OP_LOCK_VAULT = 4,
     AGENT_OP_LOCK_ALL = 5,
-    AGENT_OP_SHUTDOWN = 6
+    AGENT_OP_SHUTDOWN = 6,
+    AGENT_OP_PEEK_VAULT = 7
 } AgentOp;
 
 typedef enum {
@@ -40,6 +42,7 @@ typedef struct {
     uint32_t idle_timeout_sec;
     uint32_t max_ttl_sec;
     uint32_t daemon_pid;
+    uint32_t max_slots;
 } AgentStatusInfo;
 
 /* Path & vault identity helpers */
@@ -55,6 +58,13 @@ bool agent_get_dek(const char *sock_path,
                    const uint8_t vault_id[AGENT_VAULT_ID_LEN],
                    uint8_t out_dek[VAULT_KEY_LEN],
                    uint32_t *out_remaining_sec);
+bool agent_peek_vault(const char *sock_path,
+                      const uint8_t vault_id[AGENT_VAULT_ID_LEN],
+                      uint32_t *out_remaining_sec);
+bool agent_peek_vault_ex(const char *sock_path,
+                         const uint8_t vault_id[AGENT_VAULT_ID_LEN],
+                         uint32_t *out_remaining_sec,
+                         bool *out_unsupported);
 bool agent_put_dek(const char *sock_path,
                    const uint8_t vault_id[AGENT_VAULT_ID_LEN],
                    const uint8_t dek[VAULT_KEY_LEN]);

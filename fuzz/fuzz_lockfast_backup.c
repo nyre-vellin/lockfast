@@ -51,7 +51,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         return 0;
     }
 
-    uint8_t mode = (uint8_t)(data[0] % 4U);
+    uint8_t mode = (uint8_t)(data[0] % 5U);
     const uint8_t *rest = data + 1U;
     size_t rest_len = size - 1U;
 
@@ -76,7 +76,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         return 0;
     }
 
-    uint32_t format_ver = (mode == 1U) ? 1U : ((mode == 2U) ? 2U : 3U);
+    uint32_t format_ver = mode;
     uint32_t entry_count = 1U;
     const uint8_t *pt = rest;
     size_t pt_len = rest_len;
@@ -110,7 +110,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         free(list);
     }
 
-    if (sqlite3_exec(g_db, "DELETE FROM entries;", NULL, NULL, NULL) != SQLITE_OK) {
+    if (sqlite3_exec(g_db, "DELETE FROM entries; DROP TABLE IF EXISTS entry_ext; DROP TABLE IF EXISTS vault_prefs;", NULL, NULL, NULL) != SQLITE_OK) {
         abort();
     }
     return 0;

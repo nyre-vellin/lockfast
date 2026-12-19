@@ -15,10 +15,15 @@ typedef struct {
     uint8_t *dek;
     bool     unlocked;
     int      timeout_sec;
+    int      hard_timeout_sec;
     int64_t  last_activity_ms;
+    int64_t  unlocked_at_ms;
+    bool     passive_suppress_touch;
 } LockfastSession;
 
 void session_init(LockfastSession *s, int timeout_sec);
+void session_set_timeout(LockfastSession *s, int timeout_sec, int hard_timeout_sec);
+void session_set_passive_read(LockfastSession *s, bool passive);
 bool session_open(LockfastSession *s, const char *vault_path, bool *out_initialized);
 bool session_create(LockfastSession *s, const char *master_password);
 bool session_unlock(LockfastSession *s, const char *master_password);
@@ -42,6 +47,9 @@ bool session_is_expired(const LockfastSession *s);
 bool session_change_master_password(LockfastSession *s,
                                     const char *old_password,
                                     const char *new_password);
+bool session_save_item(LockfastSession *s, const VaultEntry *entry, const char *meta,
+                       const char *secret, int64_t *out_id);
+
 bool session_add_entry(LockfastSession *s, const VaultEntry *entry, int64_t *out_id);
 bool session_list_entries(LockfastSession *s,
                           const char *search_query,
@@ -160,5 +168,44 @@ bool session_rotate_dek(LockfastSession *s,
                         const char *master_password,
                         const char *vault_path,
                         const char *sock_path);
+
+bool session_ext_set_entry(LockfastSession *s,
+                           int64_t entry_id,
+                           const char *ext_meta_json,
+                           const char *ext_sec_json);
+bool session_ext_get_entry(LockfastSession *s,
+                           int64_t entry_id,
+                           char **out_ext_meta,
+                           char **out_ext_sec,
+                           bool *out_present);
+bool session_ext_list_meta(LockfastSession *s,
+                           DbExtMetaItem **out_items,
+                           size_t *out_count);
+bool session_ext_get_prefs(LockfastSession *s,
+                           char **out_prefs_json,
+                           bool *out_present);
+bool session_ext_set_prefs(LockfastSession *s,
+                           const char *prefs_json);
+
+bool session_import_1pux(LockfastSession *s,
+                         const char *in_path,
+                         TransferStats *out_stats,
+                         char *err_buf,
+                         size_t err_cap);
+bool session_export_1pux(LockfastSession *s,
+                         const char *out_path,
+                         size_t *out_exported_count,
+                         char *err_buf,
+                         size_t err_cap);
+bool session_import_1p_csv(LockfastSession *s,
+                           const char *in_path,
+                           TransferStats *out_stats,
+                           char *err_buf,
+                           size_t err_cap);
+bool session_export_1p_csv(LockfastSession *s,
+                           const char *out_path,
+                           size_t *out_exported_count,
+                           char *err_buf,
+                           size_t err_cap);
 
 #endif /* SESSION_H */

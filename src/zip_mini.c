@@ -947,19 +947,14 @@ static bool write_all_fd(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
-bool zip_write_single_store_file(const char *out_path,
-                                 const char *entry_name,
-                                 const uint8_t *data,
-                                 size_t data_len,
-                                 char *err_buf,
-                                 size_t err_cap) {
-    if (!out_path || out_path[0] == '\0' || !entry_name || entry_name[0] == '\0' ||
-        (!data && data_len > 0U)) {
-        zip_set_err(err_buf, err_cap, "Invalid arguments for ZIP writer.");
-        return false;
-    }
-
-    size_t name_len = strlen(entry_name);
+static bool prepare_single_store_headers(size_t name_len,
+                                         const uint8_t *data,
+                                         size_t data_len,
+                                         uint8_t lfh[ZIP_LFH_FIXED_LEN],
+                                         uint8_t cdh[ZIP_CDH_FIXED_LEN],
+                                         uint8_t eocd[ZIP_EOCD_FIXED_LEN],
+                                         char *err_buf,
+                                         size_t err_cap) {
     if (name_len > 4096U || data_len > (size_t)(UINT32_MAX - 16384U)) {
         zip_set_err(err_buf, err_cap, "ZIP entry name or payload exceeds 32-bit ZIP limits.");
         return false;
@@ -970,8 +965,7 @@ bool zip_write_single_store_file(const char *out_path,
     get_dos_datetime(&dos_time, &dos_date);
     uint32_t crc = zip_crc32(data, data_len);
 
-    uint8_t lfh[ZIP_LFH_FIXED_LEN];
-    memset(lfh, 0, sizeof(lfh));
+    memset(lfh, 0, ZIP_LFH_FIXED_LEN);
     write_le32(lfh + 0U, ZIP_LFH_SIG);
     write_le16(lfh + 4U, 20U);
     write_le16(lfh + 6U, 0x0800U); /* UTF-8 filename flag */
@@ -984,8 +978,7 @@ bool zip_write_single_store_file(const char *out_path,
     write_le16(lfh + 26U, (uint16_t)name_len);
     write_le16(lfh + 28U, 0U);
 
-    uint8_t cdh[ZIP_CDH_FIXED_LEN];
-    memset(cdh, 0, sizeof(cdh));
+    memset(cdh, 0, ZIP_CDH_FIXED_LEN);
     write_le32(cdh + 0U, ZIP_CDH_SIG);
     write_le16(cdh + 4U, 0x0314U); /* UNIX / PKZIP 2.0 */
     write_le16(cdh + 6U, 20U);
@@ -1007,8 +1000,7 @@ bool zip_write_single_store_file(const char *out_path,
     uint32_t cd_size = (uint32_t)(ZIP_CDH_FIXED_LEN + name_len);
     uint32_t cd_offset = (uint32_t)(ZIP_LFH_FIXED_LEN + name_len + data_len);
 
-    uint8_t eocd[ZIP_EOCD_FIXED_LEN];
-    memset(eocd, 0, sizeof(eocd));
+    memset(eocd, 0, ZIP_EOCD_FIXED_LEN);
     write_le32(eocd + 0U, ZIP_EOCD_SIG);
     write_le16(eocd + 4U, 0U);
     write_le16(eocd + 6U, 0U);
@@ -1017,6 +1009,80 @@ bool zip_write_single_store_file(const char *out_path,
     write_le32(eocd + 12U, cd_size);
     write_le32(eocd + 16U, cd_offset);
     write_le16(eocd + 20U, 0U);
+    return true;
+}
+
+bool zip_build_single_store_locked(const char *entry_name,
+                                   const uint8_t *data,
+                                   size_t data_len,
+                                   uint8_t **out_buf,
+                                   size_t *out_len,
+                                   char *err_buf,
+                                   size_t err_cap) {
+    if (!entry_name || entry_name[0] == '\0' || (!data && data_len > 0U) || !out_buf || !out_len) {
+        zip_set_err(err_buf, err_cap, "Invalid arguments for in-memory ZIP writer.");
+        return false;
+    }
+    *out_buf = NULL;
+    *out_len = 0U;
+
+    size_t name_len = strlen(entry_name);
+    uint8_t lfh[ZIP_LFH_FIXED_LEN], cdh[ZIP_CDH_FIXED_LEN], eocd[ZIP_EOCD_FIXED_LEN];
+    if (!prepare_single_store_headers(name_len, data, data_len,
+                                      lfh, cdh, eocd, err_buf, err_cap)) {
+        return false;
+    }
+
+    size_t total = ZIP_LFH_FIXED_LEN + name_len + data_len + ZIP_CDH_FIXED_LEN + name_len + ZIP_EOCD_FIXED_LEN;
+    if (total > (size_t)(64U * 1024U * 1024U)) {
+        zip_set_err(err_buf, err_cap, "In-memory ZIP exceeds maximum allowed export size.");
+        return false;
+    }
+    uint8_t *buf = sodium_malloc(total + 1U);
+    if (!buf) {
+        zip_set_err(err_buf, err_cap, "Out of locked memory for ZIP export.");
+        return false;
+    }
+    size_t off = 0U;
+    memcpy(buf + off, lfh, sizeof(lfh));
+    off += sizeof(lfh);
+    memcpy(buf + off, entry_name, name_len);
+    off += name_len;
+    if (data_len > 0U) {
+        memcpy(buf + off, data, data_len);
+        off += data_len;
+    }
+    memcpy(buf + off, cdh, sizeof(cdh));
+    off += sizeof(cdh);
+    memcpy(buf + off, entry_name, name_len);
+    off += name_len;
+    memcpy(buf + off, eocd, sizeof(eocd));
+    off += sizeof(eocd);
+    buf[off] = 0U;
+
+    *out_buf = buf;
+    *out_len = off;
+    return true;
+}
+
+bool zip_write_single_store_file(const char *out_path,
+                                 const char *entry_name,
+                                 const uint8_t *data,
+                                 size_t data_len,
+                                 char *err_buf,
+                                 size_t err_cap) {
+    if (!out_path || out_path[0] == '\0' || !entry_name || entry_name[0] == '\0' ||
+        (!data && data_len > 0U)) {
+        zip_set_err(err_buf, err_cap, "Invalid arguments for ZIP writer.");
+        return false;
+    }
+
+    size_t name_len = strlen(entry_name);
+    uint8_t lfh[ZIP_LFH_FIXED_LEN], cdh[ZIP_CDH_FIXED_LEN], eocd[ZIP_EOCD_FIXED_LEN];
+    if (!prepare_single_store_headers(name_len, data, data_len,
+                                      lfh, cdh, eocd, err_buf, err_cap)) {
+        return false;
+    }
 
 #ifdef _WIN32
     int fd = _open(out_path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);

@@ -1,149 +1,134 @@
-import { el, clear, mount, byId } from './dom.js';
-import {
-  getState,
-  setState,
-  subscribe,
-  loadStoredTheme,
-  saveIdlePreference,
-  saveCollapsedSections,
-  saveFavoriteIds,
-  saveSortBy,
-  normalizeSortBy,
-  recordEntryModified,
-} from './state.js';
 import * as api from './api.js';
-import { icon, inlineSvgIcon } from './icons.js';
+import { getCategoryMeta, inferEntryType } from './categories.js';
 import {
-  renderColoredPassword,
+  ariaNotify,
+  byId,
+  clear,
+  el,
+  mount,
+  positionAnchoredPopover,
+} from './dom.js';
+import {
+  computeTotpRemaining,
   estimatePasswordStrength,
   formatTotpCode,
+  renderColoredPassword,
 } from './format.js';
-import { renderSidebar } from './views/sidebar.js';
+import { icon, inlineSvgIcon } from './icons.js';
+import { createQrSvg } from './qr.js';
 import {
-  initListHeader,
-  updateListHeader,
-  renderItemList,
-  syncSelectedRow,
-} from './views/item-list.js';
+  consumeLegacyLocalFavorites,
+  getState,
+  loadDensity,
+  loadIdlePreference,
+  loadSortBy,
+  loadSortDir,
+  loadStoredTheme,
+  normalizeSortBy,
+  saveCollapsedSections,
+  saveDensity,
+  saveIdlePreference,
+  saveSortBy,
+  saveSortDir,
+  setState,
+} from './state.js';
+import { initQuickAccess } from './views/command-palette.js';
+import { renderInPlaceEditor } from './views/editor.js';
 import {
   renderEmptyInspector,
   renderInspectorView,
-  updateTotpCountdownUI,
   updateInspectorFavoriteUI,
+  updateTotpCountdownUI,
 } from './views/inspector.js';
-import { renderInPlaceEditor } from './views/editor.js';
+import {
+  initListHeader,
+  renderBulkActionBar,
+  renderItemList,
+  syncSelectedRow,
+  updateListHeader,
+} from './views/item-list.js';
+import { renderLockScreen, triggerUnlockShake } from './views/lock-screen.js';
+import { renderSidebar } from './views/sidebar.js';
+import {
+  flashTotpCardCopied,
+  renderTotpGridView,
+  updateTotpGridTimers,
+} from './views/totp-grid.js';
 import {
   renderWatchtowerView,
   updateWatchtowerFindings,
 } from './views/watchtower.js';
-import {
-  renderTotpGridView,
-  updateTotpGridTimers,
-  flashTotpCardCopied,
-} from './views/totp-grid.js';
-import { renderLockScreen } from './views/lock-screen.js';
-import { initQuickAccess } from './views/command-palette.js';
 
 const els = {
-  liveAnnouncer: byId('live-announcer'),
-  toastRegion: byId('toast-region'),
-
   gateShell: byId('gate-shell'),
-
   vaultShell: byId('vault-shell'),
-  sidebar: byId('sidebar'),
   sidebarScrim: byId('sidebar-scrim'),
+  sidebar: byId('sidebar'),
   openSidebarBtn: byId('open-sidebar-btn'),
   topbarViewTitle: byId('topbar-view-title'),
-  c11LatencyText: byId('c11-latency-text'),
-  lockBtn: byId('lock-btn'),
-
+  searchForm: byId('search-form'),
+  searchQuery: byId('search-query'),
+  clearSearchBtn: byId('clear-search-btn'),
   openPaletteBtn: byId('open-palette-btn'),
   clipboardPill: byId('clipboard-pill'),
   clipboardSec: byId('clipboard-sec'),
   clearClipboardBtn: byId('clear-clipboard-btn'),
   idlePill: byId('idle-pill'),
   idleRem: byId('idle-rem'),
+  latencyText: byId('c11-latency-text'),
   addEntryBtn: byId('add-entry-btn'),
   addMenuTrigger: byId('add-menu-trigger'),
   addTypeMenu: byId('add-type-menu'),
+  lockBtn: byId('lock-btn'),
 
-  workspaceMain: byId('workspace-main'),
   listPane: byId('list-pane'),
   listHeaderSlot: byId('list-header-slot'),
-  searchForm: byId('search-form'),
-  searchQuery: byId('search-query'),
-  clearSearchBtn: byId('clear-search-btn'),
+  bulkActionSlot: byId('bulk-action-slot'),
   entriesList: byId('entries-list'),
-
   detailPane: byId('detail-pane'),
   inspectorEmpty: byId('inspector-empty'),
   inspectorCard: byId('inspector-card'),
   editorCard: byId('editor-card'),
-
   watchtowerView: byId('watchtower-view'),
   totpView: byId('totp-view'),
-
-  paletteDialog: byId('palette-dialog'),
-
-  entryDialog: byId('entry-dialog'),
-  entryDialogTitle: byId('entry-dialog-title'),
-  entryForm: byId('entry-form'),
-  entryIdHidden: byId('entry-id-hidden'),
-  entryTitle: byId('entry-title'),
-  entryUsername: byId('entry-username'),
-  entryUrl: byId('entry-url'),
-  entryFolder: byId('entry-folder'),
-  entryCollection: byId('entry-collection'),
   folderDatalist: byId('folder-datalist'),
   collectionDatalist: byId('collection-datalist'),
-  entryPwModeRow: byId('entry-pw-mode-row'),
-  entryPassword: byId('entry-password'),
-  entryPwToggleBtn: byId('entry-pw-toggle-btn'),
-  entryGenToggleBtn: byId('entry-gen-toggle-btn'),
-  entryStrengthBar: byId('entry-strength-bar'),
-  entryInlineGen: byId('entry-inline-gen'),
-  inlineGenLen: byId('inline-gen-len'),
-  inlineGenLenVal: byId('inline-gen-len-val'),
-  inlineGenPassphraseBtn: byId('inline-gen-passphrase-btn'),
-  inlineGenRefreshBtn: byId('inline-gen-refresh-btn'),
-  entryTotpModeRow: byId('entry-totp-mode-row'),
-  entryTotp: byId('entry-totp'),
-  entryNotes: byId('entry-notes'),
-  notesByteCount: byId('notes-byte-count'),
-  entryPasskeyPreserveNote: byId('entry-passkey-preserve-note'),
-  entryFormError: byId('entry-form-error'),
-  entrySaveBtn: byId('entry-save-btn'),
 
+  toastRegion: byId('toast-region'),
+  vaultSwitcherPopover: byId('vault-switcher-popover'),
+  rowContextMenu: byId('row-context-menu'),
+  paletteDialog: byId('palette-dialog'),
   largeTypeDialog: byId('large-type-dialog'),
   largeTypeGrid: byId('large-type-grid'),
-
   deleteDialog: byId('delete-dialog'),
   deleteEntryName: byId('delete-entry-name'),
+  deleteDialogCopy: byId('delete-dialog-copy'),
+  deleteError: byId('delete-error'),
   confirmDeleteBtn: byId('confirm-delete-btn'),
 
   genDialog: byId('gen-dialog'),
   genColoredOutput: byId('gen-colored-output'),
   genEntropyPill: byId('gen-entropy-pill'),
   genLatencyPill: byId('gen-latency-pill'),
-  genOptsPassword: byId('gen-opts-password'),
-  genOptsPassphrase: byId('gen-opts-passphrase'),
-  genOptsPin: byId('gen-opts-pin'),
   genPwLen: byId('gen-pw-len'),
   genPwLenVal: byId('gen-pw-len-val'),
   genOptUpper: byId('gen-opt-upper'),
   genOptLower: byId('gen-opt-lower'),
   genOptDigits: byId('gen-opt-digits'),
   genOptSymbols: byId('gen-opt-symbols'),
-  genOptNoambig: byId('gen-opt-noambig'),
+  genOptNoAmbig: byId('gen-opt-noambig'),
+  genOptsPassword: byId('gen-opts-password'),
+  genOptsPassphrase: byId('gen-opts-passphrase'),
   genPpWords: byId('gen-pp-words'),
   genPpWordsVal: byId('gen-pp-words-val'),
   genPpSep: byId('gen-pp-sep'),
   genPpCap: byId('gen-pp-cap'),
   genPpNum: byId('gen-pp-num'),
+  genOptsPin: byId('gen-opts-pin'),
   genPinLen: byId('gen-pin-len'),
   genPinLenVal: byId('gen-pin-len-val'),
   genHistoryList: byId('gen-history-list'),
+  genError: byId('gen-error'),
   genRegenerateBtn: byId('gen-regenerate-btn'),
   genCopyBtn: byId('gen-copy-btn'),
 
@@ -153,6 +138,8 @@ const els = {
   exportPwField: byId('export-pw-field'),
   exportPassword: byId('export-password'),
   exportPlaintextWarn: byId('export-plaintext-warn'),
+  exportConsentWrap: byId('export-consent-wrap'),
+  exportConsent: byId('export-plaintext-consent'),
   exportError: byId('export-error'),
   exportSubmitBtn: byId('export-submit-btn'),
   importForm: byId('import-form'),
@@ -164,6 +151,7 @@ const els = {
   importSubmitBtn: byId('import-submit-btn'),
 
   emergencyDialog: byId('emergency-dialog'),
+  emergencyError: byId('emergency-error'),
   keyslotsTbody: byId('keyslots-tbody'),
   keyslotCreateForm: byId('keyslot-create-form'),
   ksLabel: byId('ks-label'),
@@ -180,7 +168,20 @@ const els = {
   rotateDekPw: byId('rotate-dek-pw'),
   rotateDekBtn: byId('rotate-dek-btn'),
 
+  qrDialog: byId('qr-dialog'),
+  qrDialogSub: byId('qr-dialog-sub'),
+  qrCodeStage: byId('qr-code-stage'),
+  qrCopyUriBtn: byId('qr-copy-uri-btn'),
+
+  vaultCreateDialog: byId('vault-create-dialog'),
+  vaultCreateForm: byId('vault-create-form'),
+  vaultCreateName: byId('vault-create-name'),
+  vaultCreatePw: byId('vault-create-pw'),
+  vaultCreateConfirm: byId('vault-create-confirm'),
+  vaultCreateError: byId('vault-create-error'),
+
   settingsDialog: byId('settings-dialog'),
+  settingsError: byId('settings-error'),
   autoLockToggle: byId('auto-lock-toggle'),
   idleLockSelect: byId('idle-lock-select'),
   masterForm: byId('master-form'),
@@ -192,2419 +193,2487 @@ const els = {
   engineDiagGrid: byId('engine-diag-grid'),
 
   helpDialog: byId('help-dialog'),
-
-  printKitMeta: byId('print-kit-meta'),
-  printKitShares: byId('print-kit-shares'),
+  printKitArea: byId('print-kit-area'),
 };
 
-let pwHideTimer = null;
-let notesHideTimer = null;
-let totpHideTimer = null;
-let largeTypeHideTimer = null;
-let totpTickTimer = null;
-let totpAllTimer = null;
+let gateRefs = null;
+let listHeaderRefs = null;
+let inspectorRefs = null;
+let watchtowerRefs = null;
+let totpGridRefs = null;
+let paletteApi = null;
+
 let clipTimer = null;
-let idleTickTimer = null;
+let clipRemainingSec = 0;
+let activeClipboardToast = null;
+let secretAutoHideTimer = null;
+let totpTimer = null;
+let idleTimer = null;
+let largeTypeTimer = null;
+let searchDebounceTimer = null;
+let inspectSeq = 0;
+let genMode = 'password';
+let genHistory = [];
+let lastGeneratedSecret = '';
+let currentQrUri = '';
+let totpFilterQuery = '';
+let totpLastStep = new Map();
+let pendingDeleteMode = 'permanent'; // 'trash' | 'permanent'
+let pendingDeleteId = null;
 
-const copyTipTimers = new WeakMap();
-let lastCopyMsg = '';
-let auditInFlight = null;
-let activeInspector = null;
-const presence = api.createPresenceClient();
+/* ---------------- Utilities & Theme ---------------- */
 
-/* ---------------- State Subscriptions ---------------- */
-
-subscribe((next) => {
-  if (typeof next.lastLatencyUs === 'number' && !Number.isNaN(next.lastLatencyUs)) {
-    const ms = next.lastLatencyUs / 1000;
-    els.c11LatencyText.textContent = ms < 1 ? `${ms.toFixed(2)} ms` : `${ms.toFixed(1)} ms`;
-  }
-}, ['lastLatencyUs']);
-
-subscribe(() => {
-  if (!els.vaultShell.hidden) updateSidebarNavigation();
-}, ['currentStatus', 'favoriteIds']);
-
-/* ---------------- Theme, Visuals & Dialog Polyfills ---------------- */
-
-function applyThemePreference(pref) {
-  const normalized = pref === 'light' || pref === 'dark' ? pref : 'system';
-  const meta = document.querySelector('meta[name="color-scheme"]');
-  if (normalized === 'light' || normalized === 'dark') {
-    document.documentElement.dataset.theme = normalized;
-    if (meta) meta.setAttribute('content', normalized);
-    try { localStorage.setItem('lockfast-color-scheme', normalized); } catch {}
-  } else {
-    delete document.documentElement.dataset.theme;
-    if (meta) meta.setAttribute('content', 'light dark');
-    try { localStorage.removeItem('lockfast-color-scheme'); } catch {}
-  }
-  setState({ theme: normalized });
-  for (const btn of document.querySelectorAll('.theme-opt')) {
-    btn.setAttribute('aria-pressed', btn.dataset.themeVal === normalized ? 'true' : 'false');
-  }
+function updateLatency(us) {
+  if (typeof us !== 'number' || !Number.isFinite(us) || us <= 0) return;
+  els.latencyText.textContent = us < 1000 ? `${Math.round(us)}µs` : `${(us / 1000).toFixed(1)}ms`;
 }
 
-function initThemeUI() {
-  applyThemePreference(loadStoredTheme());
-  window.addEventListener('storage', (e) => {
-    if (e.key === 'lockfast-color-scheme') {
-      const next = e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'system';
-      applyThemePreference(next);
-    }
+function showDialogError(node, msg) {
+  if (!node) return;
+  if (!msg) {
+    node.hidden = true;
+    node.textContent = '';
+    return;
+  }
+  node.textContent = String(msg);
+  node.hidden = false;
+}
+
+function applyThemePreference(pref) {
+  const mode = pref === 'light' || pref === 'dark' ? pref : 'auto';
+  document.documentElement.dataset.theme = mode;
+  try {
+    localStorage.setItem('lockfast-theme', mode);
+  } catch {}
+  setState({ theme: mode });
+  document.querySelectorAll('.theme-opt').forEach((btn) => {
+    const target = btn.dataset.themeVal === 'system' ? 'auto' : btn.dataset.themeVal;
+    btn.setAttribute('aria-pressed', target === mode ? 'true' : 'false');
+  });
+}
+
+function applyDensityPreference(density) {
+  const d = density === 'compact' ? 'compact' : 'cozy';
+  document.documentElement.dataset.density = d;
+  saveDensity(d);
+  setState({ density: d });
+  document.querySelectorAll('.density-opt').forEach((btn) => {
+    btn.setAttribute('aria-pressed', btn.dataset.densityVal === d ? 'true' : 'false');
   });
 }
 
 function syncSliderVisual(slider) {
   if (!slider) return;
-  slider.style.setProperty('--attr-min', slider.min || '0');
-  slider.style.setProperty('--attr-max', slider.max || '100');
-  slider.style.setProperty('--control-value', slider.value);
+  const min = Number(slider.min || 0);
+  const max = Number(slider.max || 100);
+  const val = Number(slider.value || min);
+  const pct = max > min ? ((val - min) * 100) / (max - min) : 0;
+  slider.style.setProperty('--val-pct', `${pct.toFixed(1)}%`);
 }
 
-function installDialogPolyfills() {
-  if (!('closedBy' in HTMLDialogElement.prototype)) {
-    for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
-      let pressedOutside = false;
-      const isOutside = (e) => {
-        const r = dialog.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
-      };
-      dialog.addEventListener('pointerdown', (e) => { pressedOutside = isOutside(e); });
-      dialog.addEventListener('pointerup', (e) => {
-        if (pressedOutside && isOutside(e)) dialog.close();
-        pressedOutside = false;
-      });
-    }
-  }
-  if (!('commandForElement' in HTMLButtonElement.prototype)) {
-    document.addEventListener('click', (e) => {
-      const btn = e.target.closest('button[command="close"][commandfor]');
-      if (!btn) return;
-      const dlg = byId(btn.getAttribute('commandfor'));
-      if (dlg && typeof dlg.close === 'function') dlg.close();
-    });
-  }
-  for (const dlg of document.querySelectorAll('dialog')) {
-    dlg.addEventListener('close', () => {
-      dlg.returnValue = '';
-    });
-  }
+function setWorkspacePaneMode(mode) {
+  const showList = mode !== 'watchtower' && mode !== 'totp';
+  els.listPane.hidden = !showList;
+  els.inspectorEmpty.hidden = mode !== 'empty';
+  els.inspectorCard.hidden = mode !== 'inspector';
+  els.editorCard.hidden = mode !== 'editor';
+  els.watchtowerView.hidden = mode !== 'watchtower';
+  els.totpView.hidden = mode !== 'totp';
 }
 
-function announce(msg) {
-  els.liveAnnouncer.textContent = '';
-  requestAnimationFrame(() => {
-    els.liveAnnouncer.textContent = msg;
-  });
-}
-
-let activeClipToast = null;
+/* ---------------- Top-Layer Toast Notifications ---------------- */
 
 function syncToastRegionPopover() {
-  const region = els.toastRegion;
-  if (!region) return;
-  const hasChildren = region.children.length > 0;
+  if (!els.toastRegion) return;
+  const hasToasts = els.toastRegion.childElementCount > 0;
   try {
-    if (hasChildren) {
-      if (typeof region.showPopover === 'function' && !region.matches(':popover-open')) {
-        region.showPopover();
+    if (hasToasts) {
+      if (els.toastRegion.matches(':popover-open')) {
+        els.toastRegion.hidePopover();
       }
-    } else if (typeof region.hidePopover === 'function' && region.matches(':popover-open')) {
-      region.hidePopover();
+      els.toastRegion.showPopover();
+    } else if (els.toastRegion.matches(':popover-open')) {
+      els.toastRegion.hidePopover();
     }
   } catch {}
 }
 
 function dismissToastNode(toast) {
-  if (!toast) return;
-  if (typeof toast._clearTimer === 'function') toast._clearTimer();
-  if (activeClipToast && activeClipToast.toast === toast) {
-    activeClipToast = null;
-  }
+  if (!toast || !toast.parentNode) return;
+  if (toast === activeClipboardToast) activeClipboardToast = null;
   toast.remove();
   syncToastRegionPopover();
 }
 
 function dismissActiveClipboardToast() {
-  if (activeClipToast) {
-    dismissToastNode(activeClipToast.toast);
-  }
-}
-
-async function clearClipboardNow() {
-  try {
-    await api.clearClipboard();
-    if (clipTimer) { clearInterval(clipTimer); clipTimer = null; }
-    els.clipboardPill.hidden = true;
-    dismissActiveClipboardToast();
-    showToast('Clipboard cleared.', 'success', 3200);
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
-}
-
-function updateActiveClipboardToast(remSec) {
-  if (!activeClipToast) return;
-  const { toast, secEl, fillEl, totalSec } = activeClipToast;
-  if (!toast.isConnected) {
-    activeClipToast = null;
-    return;
-  }
-  const safeRem = Math.max(0, remSec);
-  const ratio = totalSec > 0 ? Math.max(0, Math.min(1, safeRem / totalSec)) : 0;
-  if (secEl) secEl.textContent = `${safeRem}s`;
-  if (fillEl) fillEl.style.setProperty('--clip-pct', ratio.toFixed(4));
+  if (activeClipboardToast) dismissToastNode(activeClipboardToast);
 }
 
 function showToast(message, kind = 'info', durationMs = 4200, opts = {}) {
   if (!message) return;
   const clipTotal = Number(opts.clipboardSec || 0);
-  announce(clipTotal > 0 ? `${message} Clears in ${clipTotal} seconds.` : message);
-  if (document.querySelector('dialog[open]')) return;
+  const subText = opts.sub || '';
+  ariaNotify(clipTotal > 0 ? `${message} Clears in ${clipTotal} seconds.` : message, kind === 'error' ? 'assertive' : 'polite');
 
-  if (clipTotal > 0) {
-    dismissActiveClipboardToast();
+  if (clipTotal > 0) dismissActiveClipboardToast();
+  while (els.toastRegion.childElementCount >= 3) {
+    dismissToastNode(els.toastRegion.firstElementChild);
   }
 
-  let timer = null;
-  let toast = null;
-  const dismiss = () => {
-    clearTimeout(timer);
+  const toast = el('div', { className: `toast ${kind}` });
+  const body = el(
+    'div',
+    { className: 'toast-body' },
+    el('div', { className: 'toast-title', textContent: message }),
+    subText ? el('div', { className: 'toast-sub muted', textContent: subText }) : null
+  );
+  toast.appendChild(body);
+
+  let timerId = null;
+  const closeNow = () => {
+    if (timerId) { clearTimeout(timerId); timerId = null; }
     dismissToastNode(toast);
   };
 
-  const iconName = kind === 'error' ? 'alert-triangle' : clipTotal > 0 ? 'copy' : 'check';
-  const secBadge = clipTotal > 0
-    ? el('span', { className: 'toast-sec', ariaLabel: 'Clipboard auto-clear countdown' }, `${clipTotal}s`)
-    : null;
-  const clearBtn = clipTotal > 0
-    ? el(
-        'button',
-        {
-          type: 'button',
-          className: 'toast-clear-btn',
-          onClick: () => { void clearClipboardNow(); },
-        },
-        'Clear now',
-      )
-    : null;
-  const dismissBtn = el(
-    'button',
-    {
-      type: 'button',
-      className: 'toast-dismiss-btn',
-      ariaLabel: 'Dismiss notification',
-      onClick: dismiss,
-    },
-    '×',
-  );
-
-  const progressFill = clipTotal > 0
-    ? el('div', { className: 'toast-progress-fill', style: { '--clip-pct': '1' } })
-    : null;
-  const progressTrack = progressFill
-    ? el('div', { className: 'toast-progress-track', ariaHidden: 'true' }, progressFill)
-    : null;
-
-  toast = el(
-    'div',
-    {
-      className: 'toast-item',
-      dataset: {
-        kind,
-        hasProgress: clipTotal > 0 ? 'true' : 'false',
-        clipboardToast: clipTotal > 0 ? 'true' : 'false',
-      },
-      role: 'status',
-    },
-    el(
-      'div',
-      { className: 'toast-row' },
-      el(
-        'div',
-        { className: 'toast-msg-wrap' },
-        inlineSvgIcon(iconName, 'ico ico-sm toast-ico'),
-        el('span', { className: 'toast-msg-text' }, message),
-        secBadge,
-      ),
-      el('div', { className: 'toast-actions' }, clearBtn, dismissBtn),
-    ),
-    progressTrack,
-  );
-
-  toast._clearTimer = () => clearTimeout(timer);
-
   if (clipTotal > 0) {
-    activeClipToast = {
-      toast,
-      secEl: secBadge,
-      fillEl: progressFill,
-      totalSec: clipTotal,
-      dismiss,
-    };
+    toast.classList.add('toast-clipboard');
+    const countdownSpan = el('span', { className: 'toast-countdown', textContent: `Clears in ${clipTotal}s` });
+    const barFill = el('div', { className: 'toast-progress-fill' });
+    barFill.style.width = '100%';
+    body.appendChild(countdownSpan);
+    toast.append(
+      el('button', { type: 'button', className: 'toast-action-btn', textContent: 'Clear', onClick: () => void clearClipboardNow() }),
+      el('button', { type: 'button', className: 'toast-dismiss', 'aria-label': 'Dismiss', textContent: '×', onClick: closeNow }),
+      el('div', { className: 'toast-progress', 'aria-hidden': 'true' }, barFill)
+    );
+    toast._countdownEl = countdownSpan;
+    toast._progressFill = barFill;
+    toast._totalSec = clipTotal;
+    activeClipboardToast = toast;
+  } else {
+    toast.appendChild(el('button', { type: 'button', className: 'toast-dismiss', 'aria-label': 'Dismiss', textContent: '×', onClick: closeNow }));
   }
 
   els.toastRegion.appendChild(toast);
-  while (els.toastRegion.children.length > 3) {
-    dismissToastNode(els.toastRegion.firstElementChild);
-  }
   syncToastRegionPopover();
 
-  const effectiveDuration = clipTotal > 0 ? clipTotal * 1000 : durationMs;
-  if (effectiveDuration > 0) {
-    const startTimer = () => {
-      clearTimeout(timer);
-      timer = setTimeout(() => {
-        if (toast.contains(document.activeElement)) return;
-        dismiss();
-      }, effectiveDuration);
-    };
-    toast.addEventListener('focusin', () => clearTimeout(timer));
-    toast.addEventListener('focusout', startTimer);
-    startTimer();
+  const life = clipTotal > 0 ? clipTotal * 1000 + 800 : durationMs;
+  if (life > 0) {
+    timerId = setTimeout(closeNow, life);
+    toast._timerId = timerId;
   }
 }
 
-function reportCopyButton(button, ok) {
-  if (!button) return;
-  const tip = button.nextElementSibling;
-  if (!tip || !tip.classList.contains('copy-tip')) return;
-  clearTimeout(copyTipTimers.get(button));
-  button.removeAttribute('data-copied');
-  button.removeAttribute('data-failed');
-  let msg = ok ? 'Copied' : 'Copy failed';
-  if (msg === lastCopyMsg) msg += '\u00A0';
-  lastCopyMsg = msg;
-  tip.textContent = '';
-  void button.offsetWidth;
-  button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
-  requestAnimationFrame(() => { tip.textContent = msg; });
-  copyTipTimers.set(button, setTimeout(() => {
-    button.removeAttribute('data-copied');
-    button.removeAttribute('data-failed');
-    tip.textContent = '';
-  }, 1800));
-}
+/* ---------------- Browser + C11 Clipboard Helpers ---------------- */
 
-/* ---------------- Secret & Clipboard Timers ---------------- */
-
-function clearInspectorSecrets() {
-  if (pwHideTimer) { clearTimeout(pwHideTimer); pwHideTimer = null; }
-  if (notesHideTimer) { clearTimeout(notesHideTimer); notesHideTimer = null; }
-  if (totpHideTimer) { clearTimeout(totpHideTimer); totpHideTimer = null; }
-  if (totpTickTimer) { clearInterval(totpTickTimer); totpTickTimer = null; }
-  if (!activeInspector) return;
-
-  activeInspector.inspPassword.textContent = '—';
-  activeInspector.inspPassword.dataset.revealed = '0';
-  activeInspector.revealPwBtn.setAttribute('aria-pressed', 'false');
-  const pwSpan = activeInspector.revealPwBtn.querySelector('span');
-  if (pwSpan) pwSpan.textContent = 'Reveal';
-
-  activeInspector.inspNotes.textContent = '•••••••• (hidden)';
-  activeInspector.inspNotes.dataset.revealed = '0';
-  activeInspector.revealNotesBtn.setAttribute('aria-pressed', 'false');
-  const notesSpan = activeInspector.revealNotesBtn.querySelector('span');
-  if (notesSpan) notesSpan.textContent = 'Reveal';
-
-  activeInspector.totpSecret.textContent = '';
-  activeInspector.totpSecret.hidden = true;
-  activeInspector.revealTotpBtn.setAttribute('aria-pressed', 'false');
-  const totpSpan = activeInspector.revealTotpBtn.querySelector('span');
-  if (totpSpan) totpSpan.textContent = 'Secret';
-}
-
-function clearAllInMemorySecrets() {
-  auditInFlight = null;
-  activeInspector = null;
-  delete els.workspaceMain.dataset.mobilePane;
-  setState({
-    allEntries: [],
-    filteredEntries: [],
-    selectedId: null,
-    inspectedEntry: null,
-    searchQuery: '',
-    auditCache: null,
-    totpAllItems: [],
-    currentGenerated: '',
-    genHistory: [],
-  });
-  if (totpAllTimer) { clearInterval(totpAllTimer); totpAllTimer = null; }
-  if (largeTypeHideTimer) { clearTimeout(largeTypeHideTimer); largeTypeHideTimer = null; }
-  if (clipTimer) { clearInterval(clipTimer); clipTimer = null; }
+async function clearClipboardNow() {
+  if (clipTimer) {
+    clearInterval(clipTimer);
+    clipTimer = null;
+  }
+  clipRemainingSec = 0;
   els.clipboardPill.hidden = true;
   dismissActiveClipboardToast();
-  clearInspectorSecrets();
-  if (els.editorCard) {
-    els.editorCard.hidden = true;
-    clear(els.editorCard);
+  try {
+    await navigator.clipboard?.writeText?.('');
+  } catch {}
+  try {
+    const res = await api.clearClipboard();
+    updateLatency(res.elapsedUs);
+    showToast('Clipboard cleared cleanly.', 'info', 2500);
+  } catch {
+    showToast('Cleared active clipboard session.', 'info', 2500);
   }
-  clear(els.entriesList);
-  clear(els.totpView);
-  clear(els.watchtowerView);
-  clear(els.genColoredOutput);
-  clear(els.genHistoryList);
-  clear(els.largeTypeGrid);
 }
 
 function startClipboardCountdown(sec = 30) {
-  if (clipTimer) clearInterval(clipTimer);
-  setState({ clipRemSec: sec });
-  els.clipboardSec.textContent = `${sec}s`;
+  if (clipTimer) {
+    clearInterval(clipTimer);
+    clipTimer = null;
+  }
+  clipRemainingSec = sec;
+  els.clipboardSec.textContent = `${clipRemainingSec}s`;
   els.clipboardPill.hidden = false;
-  updateActiveClipboardToast(sec);
   clipTimer = setInterval(() => {
-    const nextRem = getState().clipRemSec - 1;
-    setState({ clipRemSec: nextRem });
-    if (nextRem <= 0) {
+    clipRemainingSec -= 1;
+    if (clipRemainingSec <= 0) {
       clearInterval(clipTimer);
       clipTimer = null;
       els.clipboardPill.hidden = true;
       dismissActiveClipboardToast();
-    } else {
-      els.clipboardSec.textContent = `${nextRem}s`;
-      updateActiveClipboardToast(nextRem);
+      return;
+    }
+    els.clipboardSec.textContent = `${clipRemainingSec}s`;
+    if (activeClipboardToast?._countdownEl) {
+      activeClipboardToast._countdownEl.textContent = `Clears in ${clipRemainingSec}s`;
+      if (activeClipboardToast._progressFill) {
+        const pct = Math.max(0, Math.min(100, (clipRemainingSec / activeClipboardToast._totalSec) * 100));
+        activeClipboardToast._progressFill.style.width = `${pct.toFixed(1)}%`;
+      }
     }
   }, 1000);
 }
 
-function startIdleTimer() {
-  if (idleTickTimer) clearInterval(idleTickTimer);
-  api.touchActivity();
-  const limit = getState().idleLimitSec;
-  if (limit <= 0) {
-    els.idlePill.hidden = true;
-    return;
+async function fallbackBrowserCopy(text, label) {
+  try {
+    if (navigator.clipboard && window.isSecureContext !== false) {
+      await navigator.clipboard.writeText(text);
+      startClipboardCountdown(30);
+      showToast(`Copied ${label} via browser clipboard.`, 'success', 30000, { clipboardSec: 30 });
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+function reportCopyButton(button, ok) {
+  if (!button) return;
+  const orig = button.dataset.origLabel || button.textContent || 'Copy';
+  if (!button.dataset.origLabel) button.dataset.origLabel = orig;
+  const span = button.querySelector('.btn-label-inline');
+  if (span) span.textContent = ok ? 'Copied' : 'Failed';
+  else if (!button.querySelector('.ico')) button.textContent = ok ? 'Copied' : 'Failed';
+  button.classList.toggle('is-copied', ok);
+  setTimeout(() => {
+    button.classList.remove('is-copied');
+    if (span) span.textContent = 'Copy';
+    else if (!button.querySelector('.ico')) button.textContent = orig;
+  }, 1300);
+}
+
+/* ---------------- Secret Lifecycle & Idle Timer ---------------- */
+
+function clearInspectorSecrets() {
+  if (secretAutoHideTimer) {
+    clearTimeout(secretAutoHideTimer);
+    secretAutoHideTimer = null;
   }
-  els.idlePill.hidden = false;
-  const update = () => {
-    if (els.vaultShell.hidden) return;
-    const { idleLimitSec, idleLastActivity, lockingInProgress } = getState();
-    const elapsedSec = Math.floor((Date.now() - idleLastActivity) / 1000);
-    const rem = Math.max(0, idleLimitSec - elapsedSec);
-    const m = Math.floor(rem / 60);
-    const s = rem % 60;
-    els.idleRem.textContent = `${m}:${String(s).padStart(2, '0')}`;
-    if (rem === 0 && !lockingInProgress) {
-      void lockVaultNow('Auto-locked due to inactivity.');
+  if (inspectorRefs) {
+    if (inspectorRefs.passwordEl) {
+      inspectorRefs.passwordEl.textContent = '••••••••••••';
+      inspectorRefs.passwordEl.classList.add('is-masked');
+      inspectorRefs.pwRevealed = false;
+    }
+    if (inspectorRefs.notesEl) {
+      inspectorRefs.notesEl.textContent = 'Protected notes hidden — click Show to decrypt.';
+      inspectorRefs.notesEl.classList.add('is-masked', 'muted');
+      inspectorRefs.notesRevealed = false;
+    }
+    if (inspectorRefs.totpSecretEl) {
+      inspectorRefs.totpSecretEl.textContent = '';
+      inspectorRefs.totpSecretEl.hidden = true;
+      inspectorRefs.totpSecretRevealed = false;
+    }
+  }
+  if (els.largeTypeDialog.open) els.largeTypeDialog.close();
+  clear(els.largeTypeGrid);
+  if (els.qrDialog.open) els.qrDialog.close();
+  clear(els.qrCodeStage);
+  currentQrUri = '';
+  if (byId('ed-password')) byId('ed-password').value = '';
+}
+
+function clearAllInMemorySecrets() {
+  clearInspectorSecrets();
+  if (clipTimer) {
+    clearInterval(clipTimer);
+    clipTimer = null;
+  }
+  els.clipboardPill.hidden = true;
+  dismissActiveClipboardToast();
+  if (totpTimer) {
+    clearInterval(totpTimer);
+    totpTimer = null;
+  }
+  lastGeneratedSecret = '';
+  genHistory = [];
+  if (els.genColoredOutput) els.genColoredOutput.textContent = '';
+  renderGenHistory();
+  byId('detail-pane')?.querySelectorAll('input, textarea').forEach((node) => {
+    if ('value' in node) node.value = '';
+  });
+  document.querySelectorAll('dialog[open]').forEach((dlg) => {
+    if (dlg !== els.helpDialog) dlg.close();
+  });
+  [
+    gateRefs?.masterPassword,
+    gateRefs?.createPassword,
+    gateRefs?.createConfirm,
+    els.curMasterPw,
+    els.newMasterPw,
+    els.confirmMasterPw,
+    els.exportPassword,
+    els.importPassword,
+    els.rotateDekPw,
+    els.vaultCreatePw,
+    els.vaultCreateConfirm,
+  ].forEach((node) => {
+    if (node) node.value = '';
+  });
+}
+
+function scheduleSecretAutoHide() {
+  if (secretAutoHideTimer) clearTimeout(secretAutoHideTimer);
+  secretAutoHideTimer = setTimeout(() => {
+    secretAutoHideTimer = null;
+    if (inspectorRefs?.pwRevealed) void toggleRevealPassword(true);
+    if (inspectorRefs?.totpSecretRevealed) void toggleRevealTotpSecret(true);
+  }, 30000);
+}
+
+function startIdleTimer() {
+  if (idleTimer) clearInterval(idleTimer);
+  setState({ lastActivityAt: Date.now() });
+  const tick = () => {
+    const { unlocked, idleTimeoutSec, lastActivityAt } = getState();
+    if (!unlocked || !idleTimeoutSec || idleTimeoutSec <= 0) {
+      els.idlePill.hidden = true;
+      return;
+    }
+    const elapsedSec = Math.floor((Date.now() - lastActivityAt) / 1000);
+    const rem = Math.max(0, idleTimeoutSec - elapsedSec);
+    if (rem <= 0) {
+      void lockVaultNow('Vault auto-locked after browser inactivity timeout.');
+      return;
+    }
+    if (rem <= 120) {
+      const m = Math.floor(rem / 60);
+      const s = String(rem % 60).padStart(2, '0');
+      els.idleRem.textContent = `${m}:${s}`;
+      els.idlePill.hidden = false;
+    } else {
+      els.idlePill.hidden = true;
     }
   };
-  update();
-  idleTickTimer = setInterval(update, 1000);
+  tick();
+  idleTimer = setInterval(tick, 1000);
 }
 
 function stopIdleTimer() {
-  if (idleTickTimer) {
-    clearInterval(idleTickTimer);
-    idleTickTimer = null;
+  if (idleTimer) {
+    clearInterval(idleTimer);
+    idleTimer = null;
   }
   els.idlePill.hidden = true;
 }
 
-/* ---------------- Navigation & Filtering ---------------- */
+/* ---------------- Vault Switcher & Preferences ---------------- */
 
-function toggleSidebarSection(sectionId) {
-  const prev = getState().collapsedSections || { categories: false, folders: false, collections: false };
-  const isCollapsed = !prev[sectionId];
-  const next = { ...prev, [sectionId]: isCollapsed };
-  saveCollapsedSections(next);
-  setState({ collapsedSections: next });
-
-  const body = byId(`sidebar-sec-${sectionId}`);
-  const section = body?.closest('.nav-section');
-  const toggleBtn = section?.querySelector('.nav-section-toggle');
-  if (section) section.dataset.collapsed = isCollapsed ? 'true' : 'false';
-  if (body) body.hidden = isCollapsed;
-  if (toggleBtn) toggleBtn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+async function persistVaultPrefs(patch) {
+  const cur = getState().prefs || {};
+  const next = { ...cur, ...patch };
+  setState({ prefs: next });
+  if (!getState().unlocked) return;
+  try {
+    await api.savePrefs(next);
+  } catch {}
 }
 
-const sidebarHandlers = {
-  onSelectView: (viewKey) => { void switchView(viewKey); },
-  onToggleSection: toggleSidebarSection,
-  onCloseMobile: () => { closeMobileSidebar(true); },
-  onOpenGenerator: () => { closeMobileSidebar(false); openGeneratorDialog(); },
-  onOpenTransfer: () => { closeMobileSidebar(false); openTransferDialog('export'); },
-  onOpenEmergency: () => { closeMobileSidebar(false); openEmergencyDialog(); },
-  onOpenSettings: () => { closeMobileSidebar(false); openSettingsDialog(); },
-  onOpenHelp: () => { closeMobileSidebar(false); els.helpDialog.showModal(); },
-};
-
-function updateSidebarNavigation() {
-  const state = getState();
-  const res = renderSidebar({
-    container: els.sidebar,
-    state,
-    handlers: sidebarHandlers,
-  });
-  if (res) {
-    els.folderDatalist.replaceChildren(
-      ...Array.from(res.folders.keys()).toSorted().map((f) => el('option', { value: f })),
-    );
-    els.collectionDatalist.replaceChildren(
-      ...Array.from(res.collections.keys()).toSorted().map((c) => el('option', { value: c })),
-    );
+function applyVaultPrefs(prefs) {
+  if (!prefs || typeof prefs !== 'object') return;
+  const patch = { prefs };
+  if (prefs.sortBy) {
+    patch.sortBy = normalizeSortBy(prefs.sortBy);
+    saveSortBy(patch.sortBy);
   }
+  if (prefs.sortDir === 'asc' || prefs.sortDir === 'desc') {
+    patch.sortDir = prefs.sortDir;
+    saveSortDir(prefs.sortDir);
+  }
+  if (prefs.density === 'compact' || prefs.density === 'cozy') {
+    applyDensityPreference(prefs.density);
+  }
+  if (typeof prefs.idleTimeoutSec === 'number' && prefs.idleTimeoutSec >= 0) {
+    patch.idleTimeoutSec = prefs.idleTimeoutSec;
+    saveIdlePreference(prefs.idleTimeoutSec);
+  }
+  setState(patch);
+}
+
+async function openVaultSwitcherMenu(anchorEl) {
+  const pop = els.vaultSwitcherPopover;
+  clear(pop);
+  pop.appendChild(el('div', { className: 'menu-loading muted', textContent: 'Loading vaults…' }));
+  try {
+    pop.showPopover();
+  } catch {}
+  positionAnchoredPopover(anchorEl, pop, { align: 'start', useCssAnchor: false });
+
+  try {
+    const res = await api.fetchVaults();
+    const vaults = res.vaults || [];
+    setState({ vaults, activeVault: res.activeVault || '' });
+    clear(pop);
+    for (const v of vaults) {
+      const displayName = v.filename === 'vault.db' ? 'Personal Vault' : v.filename.replace(/\.db$/i, '');
+      pop.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: `menu-item${v.active ? ' active' : ''}`,
+            role: 'menuitem',
+            onClick: async () => {
+              try {
+                pop.hidePopover();
+              } catch {}
+              if (v.active) return;
+              await handleSwitchVault(v.filename);
+            },
+          },
+          icon(v.active ? 'check' : 'vault', 'ico ico-sm'),
+          el(
+            'div',
+            { className: 'vault-menu-label' },
+            el('strong', { textContent: displayName }),
+            el('span', { className: 'muted', textContent: v.filename })
+          )
+        )
+      );
+    }
+    pop.append(
+      el('hr', { className: 'menu-sep' }),
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'menu-item',
+          role: 'menuitem',
+          onClick: () => {
+            try {
+              pop.hidePopover();
+            } catch {}
+            openCreateVaultDialog();
+          },
+        },
+        icon('plus', 'ico ico-sm'),
+        el('span', { textContent: 'New Encrypted Vault…' })
+      )
+    );
+    positionAnchoredPopover(anchorEl, pop, { align: 'start', useCssAnchor: false });
+  } catch (err) {
+    clear(pop);
+    pop.appendChild(el('p', { className: 'form-error', textContent: err.message }));
+  }
+}
+
+async function handleSwitchVault(filename) {
+  try {
+    closeMobileSidebar(false);
+    clearAllInMemorySecrets();
+    const res = await api.switchVault(filename);
+    updateLatency(res.elapsedUs);
+    setState({
+      status: res,
+      activeVault: res.activeVault || filename,
+      unlocked: Boolean(res.unlocked),
+      initialized: Boolean(res.initialized),
+      entries: [],
+      filteredEntries: [],
+      selectedId: null,
+      selectedIds: new Set(),
+      inspectedEntry: null,
+      audit: null,
+      auditMap: new Map(),
+      composerOpen: false,
+    });
+    await refreshState();
+    showToast(`Switched to ${filename}`, 'info');
+  } catch (err) {
+    showToast(err.message || 'Failed switching vault', 'error');
+  }
+}
+
+function openCreateVaultDialog() {
+  showDialogError(els.vaultCreateError, '');
+  els.vaultCreateForm.reset();
+  els.vaultCreateDialog.showModal();
+  requestAnimationFrame(() => els.vaultCreateName.focus());
+}
+
+/* ---------------- Sidebar, Filters, Context Menu, Bulk ---------------- */
+
+function syncMobileSidebarInert() {
+  const isCompact = window.matchMedia('(max-width: 980px)').matches;
+  const open = getState().sidebarOpen;
+  if (els.sidebar) {
+    els.sidebar.classList.toggle('open', isCompact && open);
+    els.sidebar.inert = isCompact ? !open : false;
+  }
+  const frame = els.vaultShell?.querySelector('.workspace-frame');
+  if (frame) {
+    frame.inert = isCompact && open;
+  }
+  if (els.sidebarScrim) {
+    els.sidebarScrim.hidden = !(isCompact && open);
+  }
+  if (els.openSidebarBtn) {
+    els.openSidebarBtn.setAttribute('aria-expanded', isCompact && open ? 'true' : 'false');
+  }
+}
+
+function closeMobileSidebar(restoreFocus = false) {
+  setState({ sidebarOpen: false });
+  syncMobileSidebarInert();
+  if (restoreFocus && els.openSidebarBtn) els.openSidebarBtn.focus();
 }
 
 function viewDisplayName(view) {
   if (view === 'all') return 'All Items';
   if (view === 'favorites') return 'Favorites';
   if (view === 'watchtower') return 'Watchtower';
-  if (view === 'totp') return '2FA Codes';
-  if (view === 'wt:reused') return 'Watchtower: Reused';
-  if (view === 'wt:weak') return 'Watchtower: Weak';
-  if (view === 'wt:http') return 'Watchtower: Unsecured HTTP';
-  if (view === 'wt:no2fa') return 'Watchtower: Missing 2FA';
-  if (view === 'wt:passkey') return 'Passkeys';
-  if (view === 'cat:logins') return 'Logins';
-  if (view === 'cat:passkeys') return 'Passkeys';
-  if (view === 'cat:notes') return 'Secure Notes';
-  if (view.startsWith('folder:')) return `Folder: ${view.slice(7)}`;
-  if (view.startsWith('col:')) return `Collection: ${view.slice(4)}`;
-  return 'Vault';
+  if (view === 'totp') return '2FA Verification Codes';
+  if (view === 'archive') return 'Archive';
+  if (view === 'trash') return 'Trash';
+  if (view.startsWith('cat:')) return getCategoryMeta(view.slice(4)).plural;
+  if (view.startsWith('folder:')) return view.slice(7);
+  if (view.startsWith('col:')) return view.slice(4);
+  if (view.startsWith('tag:')) return `#${view.slice(4)}`;
+  return 'All Items';
 }
 
-function closeMobileSidebar(restoreFocus = false) {
-  const wasOpen = els.sidebar.dataset.open === 'true';
-  els.sidebar.dataset.open = 'false';
-  els.openSidebarBtn.setAttribute('aria-expanded', 'false');
-  els.sidebarScrim.hidden = true;
-  if (restoreFocus && wasOpen && els.openSidebarBtn.offsetParent !== null) {
-    els.openSidebarBtn.focus();
+function updateSidebarNavigation() {
+  const state = getState();
+  const res = renderSidebar({
+    container: els.sidebar,
+    state,
+    handlers: {
+      onSelectView: (v) => void switchView(v),
+      onToggleSection: (id) => {
+        const next = new Set(getState().collapsedSections);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        saveCollapsedSections(next);
+        setState({ collapsedSections: next });
+        updateSidebarNavigation();
+      },
+      onOpenVaultSwitcher: (btn) => void openVaultSwitcherMenu(btn),
+      onOpenGenerator: openGeneratorDialog,
+      onOpenTransfer: () => openTransferDialog('export'),
+      onOpenEmergency: openEmergencyDialog,
+      onOpenSettings: openSettingsDialog,
+      onOpenHelp: () => els.helpDialog.showModal(),
+      onCloseMobile: () => closeMobileSidebar(true),
+    },
+  });
+
+  clear(els.folderDatalist);
+  for (const [name] of res.folders) els.folderDatalist.appendChild(el('option', { value: name }));
+  clear(els.collectionDatalist);
+  for (const [name] of res.collections) els.collectionDatalist.appendChild(el('option', { value: name }));
+}
+
+function applyFilters() {
+  const { entries, activeNav, searchQuery, sortBy, sortDir, auditMap } = getState();
+  const q = (searchQuery || '').trim().toLowerCase();
+
+  const matches = entries.filter((e) => {
+    const trashed = Number(e.trashedAt || 0) > 0;
+    const archived = Boolean(e.archived);
+
+    if (activeNav === 'trash') {
+      if (!trashed) return false;
+    } else {
+      if (trashed) return false;
+      if (activeNav === 'archive') {
+        if (!archived) return false;
+      } else if (archived) {
+        return false;
+      }
+    }
+
+    if (activeNav === 'favorites' && !e.favorite) return false;
+    if (activeNav.startsWith('cat:') && inferEntryType(e) !== activeNav.slice(4)) return false;
+    if (activeNav.startsWith('folder:') && (e.folder || '') !== activeNav.slice(7)) return false;
+    if (activeNav.startsWith('col:') && (e.collection || '') !== activeNav.slice(4)) return false;
+    if (activeNav.startsWith('tag:') && !(Array.isArray(e.tags) && e.tags.includes(activeNav.slice(4)))) return false;
+
+    if (q) {
+      const hay = `${e.title || ''} ${e.username || ''} ${e.url || ''} ${e.folder || ''} ${e.collection || ''} ${(e.tags || []).join(' ')}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const dirMul = sortDir === 'desc' ? -1 : 1;
+  matches.sort((a, b) => {
+    let cmp = 0;
+    if (sortBy === 'username') {
+      cmp = (a.username || '').localeCompare(b.username || '', undefined, { sensitivity: 'base' });
+    } else if (sortBy === 'modified' || sortBy === 'recent') {
+      cmp = (Number(a.updatedAt || 0) - Number(b.updatedAt || 0));
+    } else if (sortBy === 'strength') {
+      const sa = auditMap.get(a.id)?.strengthScore ?? -1;
+      const sb = auditMap.get(b.id)?.strengthScore ?? -1;
+      cmp = sa - sb;
+    } else {
+      cmp = (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' });
+    }
+    if (cmp !== 0) return cmp * dirMul;
+    return (a.id - b.id);
+  });
+
+  setState({ filteredEntries: matches });
+}
+
+function renderBulkToolbarNow() {
+  const { selectedIds, filteredEntries, activeNav } = getState();
+  renderBulkActionBar({
+    container: els.bulkActionSlot,
+    selectedIds,
+    filteredEntries,
+    activeNav,
+    onSelectAll: () => {
+      setState({ selectedIds: new Set(getState().filteredEntries.map((e) => e.id)) });
+      renderEntriesList();
+      renderBulkToolbarNow();
+    },
+    onClearSelection: () => {
+      setState({ selectedIds: new Set() });
+      renderEntriesList();
+      renderBulkToolbarNow();
+    },
+    onBulkAction: (action) => void runBulkAction(action),
+  });
+}
+
+async function runBulkAction(action) {
+  const ids = [...getState().selectedIds];
+  if (ids.length === 0) return;
+  if (action === 'delete') {
+    const confirmed = confirm(`Permanently delete ${ids.length} item(s) from vault? This cannot be undone.`);
+    if (!confirmed) return;
+  }
+  try {
+    const res = await api.bulkEntries(action, ids);
+    updateLatency(res.elapsedUs);
+    setState({ selectedIds: new Set() });
+    await loadEntries(true);
+    void ensureAuditLoaded(true);
+    showToast(`${action}: updated ${res.affected} item(s).`, 'success');
+  } catch (err) {
+    showToast(err.message || 'Bulk action failed', 'error');
   }
 }
 
+async function emptyTrashNow() {
+  const trashCount = getState().entries.filter((e) => Number(e.trashedAt || 0) > 0).length;
+  if (trashCount === 0) return;
+  if (!confirm(`Permanently erase all ${trashCount} trashed item(s)? This cannot be undone.`)) return;
+  try {
+    const res = await api.emptyTrash();
+    updateLatency(res.elapsedUs);
+    await loadEntries(false);
+    void ensureAuditLoaded(true);
+    showToast(`Emptied trash (${res.deleted} erased).`, 'success');
+  } catch (err) {
+    showToast(err.message || 'Failed to empty trash', 'error');
+  }
+}
+
+function openRowContextMenu(entry, targetOpts) {
+  const menu = els.rowContextMenu;
+  const aud = getState().auditMap.get(entry.id);
+  const isTrashed = Number(entry.trashedAt || 0) > 0;
+  const closeAndRun = (fn) => () => {
+    try {
+      menu.hidePopover();
+    } catch {}
+    void fn();
+  };
+
+  clear(menu);
+  mount(
+    menu,
+    el(
+      'button',
+      { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => selectEntry(entry.id)) },
+      icon('eye', 'ico ico-sm'),
+      el('span', { textContent: 'Inspect' })
+    ),
+    !isTrashed
+      ? el(
+          'button',
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(async () => { await selectEntry(entry.id); await openInPlaceEditor('edit', getState().inspectedEntry); }) },
+          icon('edit', 'ico ico-sm'),
+          el('span', { textContent: 'Edit Item' })
+        )
+      : null,
+    entry.username
+      ? el(
+          'button',
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => copySpecificEntryField(entry.id, 'username', null)) },
+          icon('copy', 'ico ico-sm'),
+          el('span', { textContent: 'Copy Username' })
+        )
+      : null,
+    el(
+      'button',
+      { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => copySpecificEntryField(entry.id, 'password', null)) },
+      icon('key', 'ico ico-sm'),
+      el('span', { textContent: 'Copy Password' })
+    ),
+    aud?.hasTotp
+      ? el(
+          'button',
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => copySpecificEntryField(entry.id, 'totp', null)) },
+          icon('clock', 'ico ico-sm'),
+          el('span', { textContent: 'Copy 2FA Code' })
+        )
+      : null,
+    el('hr', { className: 'menu-sep' }),
+    !isTrashed
+      ? el(
+          'button',
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => toggleFavoriteForId(entry.id, !entry.favorite)) },
+          inlineSvgIcon(entry.favorite ? 'star-filled' : 'star', 'ico ico-sm'),
+          el('span', { textContent: entry.favorite ? 'Remove Favorite' : 'Add to Favorites' })
+        )
+      : null,
+    !isTrashed
+      ? el(
+          'button',
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => duplicateEntryById(entry.id)) },
+          inlineSvgIcon('duplicate', 'ico ico-sm'),
+          el('span', { textContent: 'Duplicate Item' })
+        )
+      : null,
+    !isTrashed
+      ? el(
+          'button',
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => setEntryArchived(entry.id, !entry.archived)) },
+          inlineSvgIcon('archive', 'ico ico-sm'),
+          el('span', { textContent: entry.archived ? 'Unarchive' : 'Archive' })
+        )
+      : null,
+    isTrashed
+      ? el(
+          'button',
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => restoreEntryById(entry.id)) },
+          inlineSvgIcon('restore', 'ico ico-sm'),
+          el('span', { textContent: 'Restore' })
+        )
+      : null,
+    el(
+      'button',
+      {
+        type: 'button',
+        className: 'menu-item text-danger',
+        role: 'menuitem',
+        onClick: closeAndRun(() => (isTrashed ? promptDeletePermanent(entry) : moveEntryToTrash(entry.id))),
+      },
+      icon('trash', 'ico ico-sm'),
+      el('span', { textContent: isTrashed ? 'Delete Permanently' : 'Move to Trash' })
+    )
+  );
+
+  try {
+    menu.showPopover();
+  } catch {}
+  positionAnchoredPopover(targetOpts?.anchorEl || null, menu, {
+    align: 'end',
+    point: targetOpts?.point || null,
+  });
+}
+
+function renderEntriesList() {
+  const { filteredEntries, entries, selectedId, selectedIds, activeNav, searchQuery, auditMap, sortBy, sortDir } = getState();
+
+  updateListHeader(listHeaderRefs, {
+    count: filteredEntries.length,
+    activeView: activeNav,
+    activeViewLabel: viewDisplayName(activeNav),
+    searchQuery,
+    sortBy,
+    sortDir,
+  });
+  renderBulkToolbarNow();
+
+  renderItemList({
+    container: els.entriesList,
+    entries: filteredEntries,
+    totalVaultCount: entries.length,
+    selectedId,
+    selectedIds,
+    activeNav,
+    searchQuery,
+    auditCache: auditMap,
+    handlers: {
+      onSelect: (id) => void selectEntry(id),
+      onToggleCheck: (id) => {
+        const next = new Set(getState().selectedIds);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        setState({ selectedIds: next });
+        renderEntriesList();
+      },
+      onQuickCopy: (id) => void copySpecificEntryField(id, 'password', null),
+      onContextMenu: (entry, opts) => openRowContextMenu(entry, opts),
+      onClearFilter: handleClearListFilter,
+      onNewItem: () => openInPlaceEditor('create', null, 'login'),
+      onOpenImport: () => openTransferDialog('import'),
+    },
+  });
+}
+
+function handleClearListFilter() {
+  els.searchQuery.value = '';
+  els.clearSearchBtn.hidden = true;
+  setState({ searchQuery: '' });
+  void switchView('all');
+}
+
 async function switchView(view, opts = {}) {
-  setState({ activeView: view });
+  const prevNav = getState().activeNav;
+  setState({ activeNav: view, composerOpen: false, selectedIds: new Set() });
   closeMobileSidebar(false);
-  updateSidebarNavigation();
-  const isMobile = window.matchMedia('(max-width: 720px)').matches;
 
   const label = viewDisplayName(view);
   els.topbarViewTitle.textContent = label;
-  els.searchQuery.placeholder = view === 'totp'
-    ? 'Filter 2FA codes…'
-    : view === 'watchtower'
-      ? 'Search All Items…'
-      : `Search ${label}…`;
+  els.searchQuery.placeholder = `Search ${label}…`;
+  updateSidebarNavigation();
 
   if (view === 'watchtower') {
-    els.workspaceMain.classList.add('is-full-detail');
-    if (isMobile) els.workspaceMain.dataset.mobilePane = 'detail';
-    els.inspectorEmpty.hidden = true;
-    els.inspectorCard.hidden = true;
-    els.editorCard.hidden = true;
-    clear(els.editorCard);
-    els.totpView.hidden = true;
-    els.watchtowerView.hidden = false;
-    await loadWatchtower(false);
+    setWorkspacePaneMode('watchtower');
+    clearInspectorSecrets();
+    await loadWatchtower(Boolean(opts.force));
     return;
   }
 
   if (view === 'totp') {
-    els.workspaceMain.classList.add('is-full-detail');
-    if (isMobile) els.workspaceMain.dataset.mobilePane = 'detail';
-    els.inspectorEmpty.hidden = true;
-    els.inspectorCard.hidden = true;
-    els.editorCard.hidden = true;
-    clear(els.editorCard);
-    els.watchtowerView.hidden = true;
-    els.totpView.hidden = false;
+    setWorkspacePaneMode('totp');
+    clearInspectorSecrets();
     await loadTotpDashboard();
     return;
   }
 
-  if (totpAllTimer) {
-    clearInterval(totpAllTimer);
-    totpAllTimer = null;
-  }
-  els.workspaceMain.classList.remove('is-full-detail');
-  if (isMobile && !opts.preserveMobileDetail) {
-    els.workspaceMain.dataset.mobilePane = 'list';
-  }
-  els.watchtowerView.hidden = true;
-  els.totpView.hidden = true;
-  els.editorCard.hidden = true;
-  clear(els.editorCard);
-
-  if ((view === 'cat:passkeys' || view.startsWith('wt:')) && !getState().auditCache) {
-    await ensureAuditLoaded();
-  }
-
   applyFilters();
+  renderEntriesList();
 
-  const { filteredEntries, selectedId } = getState();
+  const { filteredEntries, selectedId, inspectedEntry } = getState();
   if (filteredEntries.length > 0) {
-    if (!selectedId || !filteredEntries.some((e) => e.id === selectedId)) {
-      await selectEntry(filteredEntries[0].id);
+    const stillValid = selectedId && filteredEntries.some((e) => e.id === selectedId);
+    const targetId = stillValid ? selectedId : filteredEntries[0].id;
+    const needsFetch = !stillValid || !inspectedEntry || inspectedEntry.id !== targetId || prevNav === 'watchtower' || prevNav === 'totp';
+    if (needsFetch) {
+      await selectEntry(targetId);
     } else {
-      els.inspectorEmpty.hidden = true;
-      els.inspectorCard.hidden = false;
+      setWorkspacePaneMode('inspector');
     }
   } else {
-    setState({ selectedId: null });
+    setState({ selectedId: null, inspectedEntry: null });
     renderInspector(null);
   }
 }
 
-function handleClearListFilter() {
-  setState({ searchQuery: '' });
-  if (getState().activeView !== 'all') {
-    void switchView('all');
-    return;
-  }
-  applyFilters();
-}
+/* ---------------- Inspector, TOTP, Actions, & QR ---------------- */
 
-const listHeaderRefs = initListHeader({
-  container: els.listHeaderSlot,
-  sortBy: getState().sortBy,
-  onSortChange: (val) => {
-    const nextSort = normalizeSortBy(val);
-    saveSortBy(nextSort);
-    setState({ sortBy: nextSort });
-    applyFilters();
-  },
-  onClearFilter: handleClearListFilter,
-});
+async function selectEntry(id) {
+  const seq = ++inspectSeq;
+  setState({ selectedId: id, composerOpen: false });
+  syncSelectedRow(els.entriesList, id);
+  els.detailPane.classList.add('mobile-active');
 
-const itemListHandlers = {
-  onSelect: (id) => {
-    if (window.matchMedia('(max-width: 720px)').matches) {
-      els.workspaceMain.dataset.mobilePane = 'detail';
-    }
-    const { selectedId, inspectedEntry } = getState();
-    if (
-      selectedId === id &&
-      inspectedEntry?.id === id &&
-      els.editorCard.hidden &&
-      !els.inspectorCard.hidden
-    ) {
+  try {
+    const res = await api.inspectEntry(id);
+    if (seq !== inspectSeq) return;
+    updateLatency(res.elapsedUs);
+    setState({ inspectedEntry: res.entry });
+    renderInspector(res.entry);
+  } catch (err) {
+    if (seq !== inspectSeq) return;
+    if (err.status === 423) {
+      await refreshState();
       return;
     }
-    void selectEntry(id);
-  },
-  onQuickCopy: (id) => { void copySpecificEntryField(id, 'password', null); },
-  onNewItem: () => { openAddDialog(null); },
-  onClearFilter: handleClearListFilter,
-};
-
-function applyFilters() {
-  const {
-    allEntries,
-    activeView,
-    auditCache,
-    searchQuery,
-    favoriteIds,
-    sortBy,
-    modifiedTimestamps,
-  } = getState();
-  const rawQuery = typeof searchQuery === 'string' ? searchQuery : '';
-  if (els.searchQuery.value !== rawQuery) {
-    els.searchQuery.value = rawQuery;
-  }
-  const q = rawQuery.trim().toLowerCase();
-  els.clearSearchBtn.hidden = !q;
-  const favSet = new Set(favoriteIds || []);
-
-  let list = allEntries.filter((e) => {
-    if (activeView === 'favorites') {
-      if (!favSet.has(e.id) && (e.collection || '').toLowerCase() !== 'favorites') return false;
-    } else if (activeView === 'wt:reused') {
-      if (!auditCache?.itemsMap.get(e.id)?.reused) return false;
-    } else if (activeView === 'wt:weak') {
-      const a = auditCache?.itemsMap.get(e.id);
-      if (!a || !a.hasPassword || a.strengthScore >= 60) return false;
-    } else if (activeView === 'wt:http') {
-      if (!auditCache?.itemsMap.get(e.id)?.insecureHttp) return false;
-    } else if (activeView === 'wt:no2fa') {
-      if (!auditCache?.itemsMap.get(e.id)?.missingTwoFactor) return false;
-    } else if (activeView === 'wt:passkey') {
-      if (!auditCache?.itemsMap.get(e.id)?.hasPasskey) return false;
-    } else if (activeView === 'cat:logins') {
-      if (!e.username && !e.url) return false;
-    } else if (activeView === 'cat:notes') {
-      if (e.username || e.url) return false;
-    } else if (activeView === 'cat:passkeys') {
-      const a = auditCache?.itemsMap.get(e.id);
-      if (!a || !a.hasPasskey) return false;
-    } else if (activeView.startsWith('folder:')) {
-      if (e.folder !== activeView.slice(7)) return false;
-    } else if (activeView.startsWith('col:')) {
-      if (e.collection !== activeView.slice(4)) return false;
-    }
-
-    if (!q) return true;
-    return (
-      (e.title || '').toLowerCase().includes(q) ||
-      (e.username || '').toLowerCase().includes(q) ||
-      (e.url || '').toLowerCase().includes(q) ||
-      (e.folder || '').toLowerCase().includes(q) ||
-      (e.collection || '').toLowerCase().includes(q)
-    );
-  });
-
-  const activeSort = normalizeSortBy(sortBy);
-  if (activeSort === 'created') {
-    list = list.toSorted((a, b) => b.id - a.id);
-  } else if (activeSort === 'updated') {
-    const tsMap = modifiedTimestamps || {};
-    list = list.toSorted((a, b) => {
-      const ta = Number(tsMap[String(a.id)] || 0);
-      const tb = Number(tsMap[String(b.id)] || 0);
-      if (ta !== tb) return tb - ta;
-      return b.id - a.id;
-    });
-  } else {
-    list = list.toSorted((a, b) => (a.title || '').localeCompare(b.title || '') || a.id - b.id);
-  }
-
-  setState({ filteredEntries: list });
-  updateListHeader(listHeaderRefs, {
-    count: list.length,
-    activeView,
-    activeViewLabel: viewDisplayName(activeView),
-    searchQuery: rawQuery,
-    sortBy: activeSort,
-  });
-  renderEntriesList();
-}
-
-function renderEntriesList() {
-  const {
-    filteredEntries,
-    allEntries,
-    selectedId,
-    auditCache,
-    favoriteIds,
-    activeView,
-    searchQuery,
-  } = getState();
-  renderItemList({
-    container: els.entriesList,
-    filteredEntries,
-    allEntriesCount: allEntries.length,
-    selectedId,
-    auditCache,
-    favoriteIds,
-    activeView,
-    activeViewLabel: viewDisplayName(activeView),
-    searchQuery,
-    handlers: itemListHandlers,
-  });
-}
-
-function syncSelectedRowVisuals() {
-  syncSelectedRow(els.entriesList, getState().selectedId);
-}
-
-/* ---------------- Inspector & In-Place Editor ---------------- */
-
-async function refreshTotpForCurrent() {
-  const { inspectedEntry, totpRefreshing } = getState();
-  if (!inspectedEntry || !inspectedEntry.hasTotp || totpRefreshing || !activeInspector) return;
-  setState({ totpRefreshing: true });
-  const idAtReq = inspectedEntry.id;
-  try {
-    const data = await api.fetchEntryTotp(idAtReq);
-    const current = getState().inspectedEntry;
-    if (!current || current.id !== idAtReq || !activeInspector) return;
-    const rem = Number(data.totpRemainingSec || 30);
-    setState({ totpRemaining: rem });
-    activeInspector.totpCode.textContent = formatTotpCode(data.totpCode);
-    updateTotpCountdownUI(activeInspector, rem);
-  } catch {} finally {
-    setState({ totpRefreshing: false });
+    showToast(err.message || 'Failed loading item', 'error');
   }
 }
-
-function startTotpCountdown() {
-  if (totpTickTimer) {
-    clearInterval(totpTickTimer);
-    totpTickTimer = null;
-  }
-  const { inspectedEntry } = getState();
-  if (!inspectedEntry || !inspectedEntry.hasTotp || !activeInspector) return;
-  totpTickTimer = setInterval(() => {
-    const st = getState();
-    if (!st.inspectedEntry || !st.inspectedEntry.hasTotp || !activeInspector) return;
-    if (st.totpRemaining > 1) {
-      const rem = st.totpRemaining - 1;
-      setState({ totpRemaining: rem });
-      updateTotpCountdownUI(activeInspector, rem);
-    } else {
-      setState({ totpRemaining: 0 });
-      updateTotpCountdownUI(activeInspector, 0);
-      void refreshTotpForCurrent();
-    }
-  }, 1000);
-}
-
-function isEntryFavorite(entry, favoriteIds) {
-  if (!entry) return false;
-  const favSet = new Set(favoriteIds || []);
-  return favSet.has(entry.id) || (entry.collection || '').toLowerCase() === 'favorites';
-}
-
-async function toggleFavoriteEntry() {
-  const entry = getState().inspectedEntry;
-  if (!entry) return;
-  const currentFavs = new Set(getState().favoriteIds || []);
-  const wasColFav = (entry.collection || '').toLowerCase() === 'favorites';
-  if (wasColFav && !currentFavs.has(entry.id)) {
-    showToast("Remove Collection 'Favorites' in Edit to unstar this item.", 'info');
-    return;
-  }
-  if (currentFavs.has(entry.id)) {
-    currentFavs.delete(entry.id);
-  } else {
-    currentFavs.add(entry.id);
-  }
-  const nextIds = Array.from(currentFavs);
-  saveFavoriteIds(nextIds);
-  setState({ favoriteIds: nextIds });
-  const nowFav = currentFavs.has(entry.id) || wasColFav;
-  updateInspectorFavoriteUI(activeInspector, nowFav);
-  applyFilters();
-  if (getState().activeView === 'favorites' && !nowFav) {
-    const { filteredEntries } = getState();
-    if (filteredEntries.length > 0) await selectEntry(filteredEntries[0].id);
-    else renderInspector(null);
-  }
-}
-
-async function toggleRevealTotpSecret() {
-  const entry = getState().inspectedEntry;
-  if (!entry || !entry.hasTotp || !activeInspector) return;
-  const { totpSecret, revealTotpBtn } = activeInspector;
-  if (!totpSecret.hidden) {
-    if (totpHideTimer) { clearTimeout(totpHideTimer); totpHideTimer = null; }
-    totpSecret.hidden = true;
-    totpSecret.textContent = '';
-    revealTotpBtn.setAttribute('aria-pressed', 'false');
-    revealTotpBtn.querySelector('span').textContent = 'Secret';
-    return;
-  }
-  try {
-    const data = await api.revealEntryField(entry.id, 'totpSpec');
-    totpSecret.textContent = data.value || '';
-    totpSecret.hidden = false;
-    revealTotpBtn.setAttribute('aria-pressed', 'true');
-    revealTotpBtn.querySelector('span').textContent = 'Hide';
-    if (totpHideTimer) clearTimeout(totpHideTimer);
-    totpHideTimer = setTimeout(() => {
-      if (!activeInspector) return;
-      activeInspector.totpSecret.hidden = true;
-      activeInspector.totpSecret.textContent = '';
-      activeInspector.revealTotpBtn.setAttribute('aria-pressed', 'false');
-      activeInspector.revealTotpBtn.querySelector('span').textContent = 'Secret';
-    }, 15000);
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
-}
-
-async function toggleRevealNotes() {
-  const entry = getState().inspectedEntry;
-  if (!entry || !entry.hasNotes || !activeInspector) return;
-  const { inspNotes, revealNotesBtn } = activeInspector;
-  if (inspNotes.dataset.revealed === '1') {
-    if (notesHideTimer) { clearTimeout(notesHideTimer); notesHideTimer = null; }
-    inspNotes.textContent = '•••••••• (hidden)';
-    inspNotes.dataset.revealed = '0';
-    revealNotesBtn.setAttribute('aria-pressed', 'false');
-    revealNotesBtn.querySelector('span').textContent = 'Reveal';
-    return;
-  }
-  try {
-    const data = await api.revealEntryField(entry.id, 'notes');
-    inspNotes.textContent = data.value || '';
-    inspNotes.dataset.revealed = '1';
-    revealNotesBtn.setAttribute('aria-pressed', 'true');
-    revealNotesBtn.querySelector('span').textContent = 'Hide';
-    if (notesHideTimer) clearTimeout(notesHideTimer);
-    notesHideTimer = setTimeout(() => {
-      if (!activeInspector) return;
-      activeInspector.inspNotes.textContent = '•••••••• (hidden)';
-      activeInspector.inspNotes.dataset.revealed = '0';
-      activeInspector.revealNotesBtn.setAttribute('aria-pressed', 'false');
-      activeInspector.revealNotesBtn.querySelector('span').textContent = 'Reveal';
-    }, 15000);
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
-}
-
-async function copyInspectorUrl(btn) {
-  const entry = getState().inspectedEntry;
-  if (!entry?.url) return;
-  try {
-    await navigator.clipboard.writeText(entry.url);
-    if (btn) reportCopyButton(btn, true);
-    showToast('Copied URL to clipboard.', 'success');
-  } catch {
-    if (btn) reportCopyButton(btn, false);
-    showToast('Clipboard permission denied for URL.', 'error');
-  }
-}
-
-const inspectorHandlers = {
-  onBackMobile: () => {
-    if (window.matchMedia('(max-width: 720px)').matches) {
-      els.workspaceMain.dataset.mobilePane = 'list';
-    }
-    const targetBtn =
-      els.entriesList.querySelector('.entry-row[data-selected="true"] .entry-item-btn')
-      || els.entriesList.querySelector('.entry-item-btn');
-    if (targetBtn) targetBtn.focus();
-  },
-  onEdit: () => { void openInPlaceEditor('edit'); },
-  onToggleFavorite: () => { void toggleFavoriteEntry(); },
-  onDuplicate: () => {
-    const entry = getState().inspectedEntry;
-    if (entry) void openInPlaceEditor('create', entry);
-  },
-  onDelete: () => { openDeleteDialog(); },
-  onCopyField: (field, btn) => {
-    const entry = getState().inspectedEntry;
-    if (entry) void copySpecificEntryField(entry.id, field, btn);
-  },
-  onCopyUrl: (btn) => { void copyInspectorUrl(btn); },
-  onToggleRevealPw: () => { void toggleRevealPassword(); },
-  onLargeType: () => { void openLargeTypeModal(); },
-  onToggleTotpSecret: () => { void toggleRevealTotpSecret(); },
-  onToggleNotes: () => { void toggleRevealNotes(); },
-  onFilterView: (viewKey) => { void switchView(viewKey); },
-};
 
 function renderInspector(entry) {
-  if (clipTimer) { clearInterval(clipTimer); clipTimer = null; }
-  els.clipboardPill.hidden = true;
-  dismissActiveClipboardToast();
   clearInspectorSecrets();
-  els.editorCard.hidden = true;
-  clear(els.editorCard);
-  setState({ inspectedEntry: entry });
+
   if (!entry) {
-    activeInspector = null;
-    els.inspectorEmpty.hidden = false;
-    els.inspectorCard.hidden = true;
-    clear(els.inspectorCard);
+    setWorkspacePaneMode('empty');
+    renderEmptyInspector(els.inspectorEmpty);
     return;
   }
-  els.inspectorEmpty.hidden = true;
-  els.inspectorCard.hidden = false;
 
-  const { favoriteIds, modifiedTimestamps } = getState();
-  activeInspector = renderInspectorView({
+  const { auditMap, inspectorTab } = getState();
+  const auditInfo = auditMap.get(entry.id) || null;
+  setWorkspacePaneMode('inspector');
+
+  inspectorRefs = renderInspectorView({
     container: els.inspectorCard,
     entry,
-    isFavorite: isEntryFavorite(entry, favoriteIds),
-    modifiedAt: modifiedTimestamps?.[String(entry.id)] || null,
-    handlers: inspectorHandlers,
+    auditInfo,
+    activeTab: inspectorTab,
+    handlers: {
+      onBackMobile: () => els.detailPane.classList.remove('mobile-active'),
+      onEdit: () => void openInPlaceEditor('edit', entry),
+      onToggleFavorite: () => void toggleFavoriteForId(entry.id, !entry.favorite),
+      onDuplicate: () => void duplicateEntryById(entry.id),
+      onToggleArchive: (arch) => void setEntryArchived(entry.id, arch),
+      onMoveToTrash: () => void moveEntryToTrash(entry.id),
+      onRestore: () => void restoreEntryById(entry.id),
+      onDelete: () => promptDeletePermanent(entry),
+      onLargeType: () => void openLargeTypeModal(),
+      onOpenQr: () => void openQrModal(entry),
+      onCopyField: (field, btn) => void copySpecificEntryField(entry.id, field, btn),
+      onCopyRawText: (text, btn, lbl) => void copyRawText(text, btn, lbl),
+      onRevealRawField: async (field) => {
+        try {
+          const r = await api.revealField(entry.id, field);
+          updateLatency(r.elapsedUs);
+          scheduleSecretAutoHide();
+          return r.value ?? '';
+        } catch (err) {
+          showToast(err.message || 'Reveal failed', 'error');
+          return null;
+        }
+      },
+      onFilterView: (v) => void switchView(v),
+      onTabChange: (tab) => {
+        setState({ inspectorTab: tab });
+        if (inspectorRefs?.detailsPanel && inspectorRefs?.securityPanel) {
+          inspectorRefs.detailsPanel.hidden = tab !== 'details';
+          inspectorRefs.securityPanel.hidden = tab !== 'security';
+          inspectorRefs.detailsTabBtn?.classList.toggle('active', tab === 'details');
+          inspectorRefs.detailsTabBtn?.setAttribute('aria-selected', tab === 'details' ? 'true' : 'false');
+          inspectorRefs.securityTabBtn?.classList.toggle('active', tab === 'security');
+          inspectorRefs.securityTabBtn?.setAttribute('aria-selected', tab === 'security' ? 'true' : 'false');
+        }
+      },
+      onToggleRevealPw: () => void toggleRevealPassword(),
+      onToggleTotpSecret: () => void toggleRevealTotpSecret(),
+      onToggleNotes: () => void toggleRevealNotes(),
+      onQuickReplacePassword: (ent, btn) => void quickReplacePassword(ent, btn),
+    },
   });
 
   if (entry.hasTotp) {
-    const rem = Number(entry.totpRemainingSec || 30);
-    setState({ totpRemaining: rem });
     startTotpCountdown();
+  } else if (totpTimer) {
+    clearInterval(totpTimer);
+    totpTimer = null;
   }
 }
 
-let selectionSeq = 0;
-
-async function selectEntry(id) {
-  const seq = ++selectionSeq;
-  setState({ selectedId: id });
-  syncSelectedRowVisuals();
-  els.editorCard.hidden = true;
-  clear(els.editorCard);
-  if (!id) {
-    renderInspector(null);
-    return;
-  }
+async function copyRawText(text, btn, label) {
   try {
-    const data = await api.fetchEntry(id);
-    if (seq === selectionSeq && getState().selectedId === id) {
-      renderInspector(data.entry);
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
     }
+    reportCopyButton(btn, true);
+    showToast(`Copied ${label} to browser clipboard.`, 'success');
+  } catch {
+    reportCopyButton(btn, false);
+    showToast(`Clipboard blocked — select and copy manually.`, 'error');
+  }
+}
+
+async function copySpecificEntryField(entryId, field, btn) {
+  try {
+    const res = await api.copyField(entryId, field);
+    updateLatency(res.elapsedUs);
+    reportCopyButton(btn, true);
+    startClipboardCountdown(30);
+    showToast(res.message || 'Copied to system clipboard.', 'success', 30000, { clipboardSec: 30 });
   } catch (err) {
-    showToast(err.message, 'error');
-    if (err.status === 423) {
-      await refreshState();
-    }
-  }
-}
-
-async function loadEntries(preserveSelection = true) {
-  const data = await api.fetchEntries();
-  const entries = Array.isArray(data.entries) ? data.entries : [];
-  setState({ allEntries: entries });
-  updateSidebarNavigation();
-  applyFilters();
-
-  const { selectedId, filteredEntries, activeView } = getState();
-  if (preserveSelection && selectedId && filteredEntries.some((e) => e.id === selectedId)) {
-    await selectEntry(selectedId);
-  } else if (filteredEntries.length > 0 && activeView !== 'watchtower' && activeView !== 'totp') {
-    await selectEntry(filteredEntries[0].id);
-  } else {
-    setState({ selectedId: null });
-    renderInspector(null);
-  }
-
-  if (entries.length > 0 && !getState().auditCache) {
-    void ensureAuditLoaded(false).catch(() => {});
-  }
-}
-
-async function toggleRevealPassword() {
-  const entry = getState().inspectedEntry;
-  if (!entry || !entry.hasPassword || !activeInspector) return;
-  const { inspPassword, revealPwBtn } = activeInspector;
-  if (inspPassword.dataset.revealed === '1') {
-    if (pwHideTimer) { clearTimeout(pwHideTimer); pwHideTimer = null; }
-    inspPassword.textContent = `${'•'.repeat(Math.min(18, Math.max(8, entry.passwordLen || 12)))} (${entry.passwordLen} chars)`;
-    inspPassword.dataset.revealed = '0';
-    revealPwBtn.setAttribute('aria-pressed', 'false');
-    revealPwBtn.querySelector('span').textContent = 'Reveal';
-    return;
-  }
-  try {
-    const data = await api.revealEntryField(entry.id, 'password');
-    renderColoredPassword(inspPassword, data.value || '');
-    inspPassword.dataset.revealed = '1';
-    revealPwBtn.setAttribute('aria-pressed', 'true');
-    revealPwBtn.querySelector('span').textContent = 'Hide';
-    if (pwHideTimer) clearTimeout(pwHideTimer);
-    pwHideTimer = setTimeout(() => {
-      const cur = getState().inspectedEntry;
-      if (cur && activeInspector) {
-        activeInspector.inspPassword.textContent = `${'•'.repeat(Math.min(18, Math.max(8, cur.passwordLen || 12)))} (${cur.passwordLen} chars)`;
-        activeInspector.inspPassword.dataset.revealed = '0';
-        activeInspector.revealPwBtn.setAttribute('aria-pressed', 'false');
-        activeInspector.revealPwBtn.querySelector('span').textContent = 'Reveal';
+    // Fallback to browser clipboard if X11/Wayland clipboard tools are missing in headless env
+    try {
+      const fKey = field === 'totp' ? 'totp' : field;
+      const valRes =
+        fKey === 'totp'
+          ? await api.fetchTotp(entryId).then((t) => ({ value: t.totpCode }))
+          : await api.revealField(entryId, fKey);
+      if (valRes?.value && (await fallbackBrowserCopy(valRes.value, field))) {
+        reportCopyButton(btn, true);
+        return;
       }
-    }, 15000);
+    } catch {}
+    reportCopyButton(btn, false);
+    showToast(err.message || 'Copy failed', 'error');
+  }
+}
+
+async function toggleRevealPassword(forceHide = false) {
+  const entry = getState().inspectedEntry;
+  if (!entry || !inspectorRefs?.passwordEl) return;
+  if (forceHide || inspectorRefs.pwRevealed) {
+    inspectorRefs.passwordEl.textContent = '•'.repeat(Math.min(Math.max(entry.passwordLen || 12, 8), 22));
+    inspectorRefs.passwordEl.classList.add('is-masked');
+    inspectorRefs.pwRevealed = false;
+    inspectorRefs.revealPwBtn?.setAttribute('aria-pressed', 'false');
+    const lbl = inspectorRefs.revealPwBtn?.querySelector('.btn-label-inline');
+    if (lbl) lbl.textContent = 'Show';
+    return;
+  }
+  try {
+    const res = await api.revealField(entry.id, 'password');
+    updateLatency(res.elapsedUs);
+    renderColoredPassword(inspectorRefs.passwordEl, res.value || '');
+    inspectorRefs.passwordEl.classList.remove('is-masked');
+    inspectorRefs.pwRevealed = true;
+    inspectorRefs.revealPwBtn?.setAttribute('aria-pressed', 'true');
+    const lbl = inspectorRefs.revealPwBtn?.querySelector('.btn-label-inline');
+    if (lbl) lbl.textContent = 'Hide';
+    scheduleSecretAutoHide();
   } catch (err) {
-    showToast(err.message, 'error');
+    showToast(err.message || 'Failed to reveal password', 'error');
+  }
+}
+
+async function toggleRevealNotes(forceHide = false) {
+  const entry = getState().inspectedEntry;
+  if (!entry || !inspectorRefs?.notesEl) return;
+  if (forceHide || inspectorRefs.notesRevealed) {
+    inspectorRefs.notesEl.textContent = 'Protected notes hidden — click Show to decrypt.';
+    inspectorRefs.notesEl.classList.add('is-masked', 'muted');
+    inspectorRefs.notesRevealed = false;
+    inspectorRefs.revealNotesBtn?.setAttribute('aria-pressed', 'false');
+    const lbl = inspectorRefs.revealNotesBtn?.querySelector('.btn-label-inline');
+    if (lbl) lbl.textContent = 'Show';
+    return;
+  }
+  try {
+    const res = await api.revealField(entry.id, 'notes');
+    updateLatency(res.elapsedUs);
+    inspectorRefs.notesEl.textContent = res.value || '(empty)';
+    inspectorRefs.notesEl.classList.remove('is-masked', 'muted');
+    inspectorRefs.notesRevealed = true;
+    inspectorRefs.revealNotesBtn?.setAttribute('aria-pressed', 'true');
+    const lbl = inspectorRefs.revealNotesBtn?.querySelector('.btn-label-inline');
+    if (lbl) lbl.textContent = 'Hide';
+  } catch (err) {
+    showToast(err.message || 'Failed to reveal notes', 'error');
+  }
+}
+
+async function toggleRevealTotpSecret(forceHide = false) {
+  const entry = getState().inspectedEntry;
+  if (!entry || !inspectorRefs?.totpSecretEl) return;
+  if (forceHide || inspectorRefs.totpSecretRevealed) {
+    inspectorRefs.totpSecretEl.textContent = '';
+    inspectorRefs.totpSecretEl.hidden = true;
+    inspectorRefs.totpSecretRevealed = false;
+    inspectorRefs.revealTotpSecretBtn?.setAttribute('aria-pressed', 'false');
+    return;
+  }
+  try {
+    const res = await api.revealField(entry.id, 'totpSpec');
+    updateLatency(res.elapsedUs);
+    inspectorRefs.totpSecretEl.textContent = res.value || '';
+    inspectorRefs.totpSecretEl.hidden = false;
+    inspectorRefs.totpSecretRevealed = true;
+    inspectorRefs.revealTotpSecretBtn?.setAttribute('aria-pressed', 'true');
+    scheduleSecretAutoHide();
+  } catch (err) {
+    showToast(err.message || 'Failed to reveal TOTP secret', 'error');
   }
 }
 
 async function openLargeTypeModal() {
   const entry = getState().inspectedEntry;
-  if (!entry || !entry.hasPassword) return;
+  if (!entry) return;
   try {
-    const data = await api.revealEntryField(entry.id, 'password');
-    const pw = data.value || '';
+    const res = await api.revealField(entry.id, 'password');
+    updateLatency(res.elapsedUs);
+    const pw = res.value || '';
     clear(els.largeTypeGrid);
-    let idx = 1;
-    const cells = Array.from(pw, (ch) => {
-      let cls = 'lt-char pw-ch-sym';
-      if (ch >= '0' && ch <= '9') cls = 'lt-char pw-ch-dig';
-      else if (/[\p{L}\s]/u.test(ch)) cls = 'lt-char pw-ch-let';
-      return el(
-        'div',
-        { className: 'lt-cell' },
-        el('span', { className: cls }, ch === ' ' ? '␣' : ch),
-        el('span', { className: 'lt-idx' }, String(idx++)),
+    Array.from(pw).forEach((ch, idx) => {
+      let cls = 'lt-letter';
+      if (/[0-9]/.test(ch)) cls = 'lt-digit';
+      else if (/[^a-zA-Z0-9]/.test(ch)) cls = 'lt-sym';
+      els.largeTypeGrid.appendChild(
+        el(
+          'div',
+          { className: `lt-cell ${cls}` },
+          el('span', { className: 'lt-char', textContent: ch }),
+          el('span', { className: 'lt-idx', textContent: String(idx + 1) })
+        )
       );
     });
-    mount(els.largeTypeGrid, cells);
+    if (largeTypeTimer) clearTimeout(largeTypeTimer);
     els.largeTypeDialog.showModal();
-    if (largeTypeHideTimer) clearTimeout(largeTypeHideTimer);
-    largeTypeHideTimer = setTimeout(() => {
+    largeTypeTimer = setTimeout(() => {
       if (els.largeTypeDialog.open) els.largeTypeDialog.close();
       clear(els.largeTypeGrid);
     }, 20000);
   } catch (err) {
-    showToast(err.message, 'error');
+    showToast(err.message || 'Failed to reveal password', 'error');
   }
 }
 
-els.largeTypeDialog.addEventListener('close', () => {
-  if (largeTypeHideTimer) { clearTimeout(largeTypeHideTimer); largeTypeHideTimer = null; }
-  clear(els.largeTypeGrid);
-});
-
-async function copySpecificEntryField(entryId, field, btn) {
+async function openQrModal(entry) {
+  if (!entry) return;
   try {
-    const res = await api.copyEntryField(entryId, field);
-    if (btn) reportCopyButton(btn, true);
-    startClipboardCountdown(30);
-    showToast(res.message, 'success', 30000, { clipboardSec: 30 });
+    const res = await api.revealField(entry.id, 'totpUri');
+    updateLatency(res.elapsedUs);
+    const uri = res.value || '';
+    if (!uri) {
+      showToast('No TOTP URI available for this item', 'error');
+      return;
+    }
+    currentQrUri = uri;
+    clear(els.qrCodeStage);
+    const svg = createQrSvg(uri, { pixelSize: 204, label: `2FA QR Code for ${entry.title}` });
+    if (svg) {
+      els.qrCodeStage.appendChild(svg);
+    } else {
+      els.qrCodeStage.appendChild(el('p', { className: 'muted', textContent: 'URI too long for QR Version 10; copy URI below instead.' }));
+    }
+    els.qrDialogSub.textContent = `${entry.title || 'Account'} · ${entry.username || ''}`;
+    els.qrDialog.showModal();
   } catch (err) {
-    if (btn) reportCopyButton(btn, false);
-    showToast(err.message, 'error');
-    if (err.status === 423) await refreshState();
+    showToast(err.message || 'Failed to build 2FA QR', 'error');
   }
 }
 
-/* ---------------- Watchtower & 2FA Dashboard ---------------- */
+function startTotpCountdown() {
+  if (totpTimer) clearInterval(totpTimer);
+  const entry = getState().inspectedEntry;
+  if (!entry || !entry.hasTotp) return;
+  const period = Math.max(15, Number(entry.totpPeriodSec || 30));
+  let prevRem = computeTotpRemaining(period);
+  updateTotpCountdownUI(inspectorRefs, prevRem, period);
+
+  totpTimer = setInterval(async () => {
+    const cur = getState().inspectedEntry;
+    if (!cur || !cur.hasTotp || getState().composerOpen || getState().activeNav !== 'all' && els.inspectorCard.hidden) {
+      return;
+    }
+    const p = Math.max(15, Number(cur.totpPeriodSec || 30));
+    const rem = computeTotpRemaining(p);
+    updateTotpCountdownUI(inspectorRefs, rem, p);
+    if (rem > prevRem) {
+      try {
+        const res = await api.fetchTotp(cur.id, true);
+        cur.totpCode = res.totpCode;
+        cur.totpPeriodSec = res.totpPeriodSec || p;
+        cur.totpDigits = res.totpDigits || cur.totpDigits;
+        if (inspectorRefs?.totpCodeEl) {
+          inspectorRefs.totpCodeEl.textContent = formatTotpCode(res.totpCode);
+        }
+        updateTotpCountdownUI(inspectorRefs, computeTotpRemaining(cur.totpPeriodSec), cur.totpPeriodSec);
+      } catch {}
+    }
+    prevRem = rem;
+  }, 500);
+}
+
+/* ---------------- Item Meta / Trash / Duplicate / Editor ---------------- */
+
+async function toggleFavoriteForId(id, fav) {
+  try {
+    const res = await api.patchEntryMeta(id, { favorite: fav });
+    updateLatency(res.elapsedUs);
+    const cur = getState().inspectedEntry;
+    if (cur && cur.id === id) {
+      cur.favorite = fav;
+      updateInspectorFavoriteUI(inspectorRefs, fav);
+    }
+    await loadEntries(true);
+    showToast(fav ? 'Added to Favorites' : 'Removed from Favorites', 'info', 2200);
+  } catch (err) {
+    showToast(err.message || 'Failed updating favorite', 'error');
+  }
+}
+
+async function setEntryArchived(id, archived) {
+  try {
+    const res = await api.patchEntryMeta(id, { archived });
+    updateLatency(res.elapsedUs);
+    await loadEntries(true);
+    void ensureAuditLoaded(true);
+    showToast(archived ? 'Moved to Archive' : 'Restored from Archive', 'success');
+  } catch (err) {
+    showToast(err.message || 'Failed updating archive state', 'error');
+  }
+}
+
+async function moveEntryToTrash(id) {
+  try {
+    const res = await api.patchEntryMeta(id, { trashed: true, favorite: false });
+    updateLatency(res.elapsedUs);
+    await loadEntries(true);
+    void ensureAuditLoaded(true);
+    showToast('Moved item to Trash', 'info');
+  } catch (err) {
+    showToast(err.message || 'Failed moving item to Trash', 'error');
+  }
+}
+
+async function restoreEntryById(id) {
+  try {
+    const res = await api.patchEntryMeta(id, { trashed: false });
+    updateLatency(res.elapsedUs);
+    await loadEntries(true);
+    void ensureAuditLoaded(true);
+    showToast('Restored item from Trash', 'success');
+  } catch (err) {
+    showToast(err.message || 'Failed restoring item', 'error');
+  }
+}
+
+async function duplicateEntryById(id) {
+  try {
+    const res = await api.duplicateEntry(id);
+    updateLatency(res.elapsedUs);
+    await loadEntries(false);
+    if (res.id) await selectEntry(res.id);
+    void ensureAuditLoaded(true);
+    showToast('Item duplicated cleanly inside encrypted vault.', 'success');
+  } catch (err) {
+    showToast(err.message || 'Failed to duplicate item', 'error');
+  }
+}
+
+function promptDeletePermanent(entry) {
+  if (!entry) return;
+  pendingDeleteMode = 'permanent';
+  pendingDeleteId = entry.id;
+  els.deleteEntryName.textContent = entry.title || 'this item';
+  showDialogError(els.deleteError, '');
+  els.deleteDialog.showModal();
+}
+
+async function openInPlaceEditor(mode = 'edit', sourceEntry = null, initialType = 'login') {
+  const { activeNav } = getState();
+  if (activeNav === 'watchtower' || activeNav === 'totp') {
+    setState({ activeNav: 'all' });
+    updateSidebarNavigation();
+    applyFilters();
+    renderEntriesList();
+  }
+
+  let prefill = null;
+  if (mode === 'edit' && sourceEntry) {
+    try {
+      const secrets = await api.revealField(sourceEntry.id, 'all-edit');
+      updateLatency(secrets.elapsedUs);
+      prefill = {
+        ...sourceEntry,
+        password: secrets.password || '',
+        notes: secrets.notes || '',
+        totpSpec: secrets.totpSpec || '',
+        sections: Array.isArray(secrets.sections) ? secrets.sections : sourceEntry.sections || [],
+      };
+    } catch (err) {
+      showToast(err.message || 'Failed loading secrets for editing', 'error');
+      return;
+    }
+  } else {
+    const folder = activeNav.startsWith('folder:') ? activeNav.slice(7) : getState().lastUsedFolder || '';
+    const collection = activeNav.startsWith('col:') ? activeNav.slice(4) : '';
+    const tags = activeNav.startsWith('tag:') ? [activeNav.slice(4)] : [];
+    prefill = {
+      itemType: initialType,
+      folder,
+      collection,
+      tags,
+      favorite: activeNav === 'favorites',
+    };
+  }
+
+  setState({ composerOpen: true, composerMode: mode });
+  setWorkspacePaneMode('editor');
+
+  renderInPlaceEditor({
+    container: els.editorCard,
+    mode,
+    entry: prefill,
+    initialType,
+    onSave: async (data) => await saveInPlaceEditor({ ...data, revision: prefill.revision }),
+    onCancel: cancelInPlaceEdit,
+    onGenerate: async ({ mode: gm, length, words }) => {
+      const res = await api.generateSecret({
+        mode: gm || 'password',
+        length: length || 24,
+        words: words || 5,
+        separator: '-',
+        upper: true,
+        lower: true,
+        digits: true,
+        symbols: true,
+      });
+      updateLatency(res.elapsedUs);
+      return res.password || '';
+    },
+    onPreviewTotp: async (spec) => await api.previewTotp(spec),
+  });
+}
+
+async function saveInPlaceEditor(data) {
+  if (!data.title) throw new Error('Title is required');
+  if (data.folder) setState({ lastUsedFolder: data.folder });
+
+  if (data.mode === 'edit' && data.id) {
+    const res = await api.updateEntry(data.id, {
+      revision: data.revision,
+      title: data.title,
+      username: data.username,
+      url: data.url,
+      extraUrls: data.extraUrls,
+      folder: data.folder,
+      collection: data.collection,
+      itemType: data.itemType,
+      favorite: data.favorite,
+      archived: data.archived,
+      tags: data.tags,
+      sections: data.sections,
+      passwordMode: data.password ? 'set' : 'clear',
+      password: data.password || '',
+      notes: data.notes,
+      totpMode: data.totp ? 'set' : 'clear',
+      totp: data.totp || '',
+    });
+    updateLatency(res.elapsedUs);
+    setState({ composerOpen: false });
+    await loadEntries(true);
+    await selectEntry(data.id);
+    void ensureAuditLoaded(true);
+    showToast('Item updated in encrypted vault.', 'success');
+    return;
+  }
+
+  const res = await api.createEntry({
+    title: data.title,
+    username: data.username,
+    url: data.url,
+    extraUrls: data.extraUrls,
+    folder: data.folder,
+    collection: data.collection,
+    itemType: data.itemType,
+    favorite: data.favorite,
+    archived: data.archived,
+    tags: data.tags,
+    sections: data.sections,
+    password: data.password || '',
+    notes: data.notes || '',
+    totp: data.totp || '',
+  });
+  updateLatency(res.elapsedUs);
+  setState({ composerOpen: false });
+  await loadEntries(false);
+  if (res.id) await selectEntry(res.id);
+  void ensureAuditLoaded(true);
+  showToast('Item encrypted & saved to vault.', 'success');
+}
+
+function cancelInPlaceEdit() {
+  setState({ composerOpen: false });
+  const cur = getState().inspectedEntry;
+  renderInspector(cur);
+}
+
+async function quickReplacePassword(entry, btn) {
+  if (!entry) return;
+  if (btn) btn.disabled = true;
+  try {
+    // Audit summaries contain fewer fields than the inspector. Use a complete snapshot.
+    if (!entry.revision) entry = (await api.inspectEntry(entry.id)).entry;
+    const gen = await api.generateSecret({
+      mode: 'password',
+      length: 24,
+      upper: true,
+      lower: true,
+      digits: true,
+      symbols: true,
+      noAmbiguous: false,
+    });
+    const newPw = gen.password || '';
+    if (!newPw) throw new Error('Generator returned empty secret');
+    const res = await api.updateEntry(entry.id, {
+      revision: entry.revision,
+      title: entry.title,
+      username: entry.username || '',
+      url: entry.url || '',
+      folder: entry.folder || '',
+      collection: entry.collection || '',
+      passwordMode: 'set',
+      password: newPw,
+      totpMode: 'keep',
+    });
+    updateLatency(res.elapsedUs);
+    await loadEntries(true);
+    await loadWatchtower(true);
+    showToast(`Rotated password for "${entry.title}" (previous saved to history).`, 'success');
+  } catch (err) {
+    showToast(err.message || 'Password rotation failed', 'error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+/* ---------------- Data Loading, Watchtower, & 2FA Dashboard ---------------- */
+
+async function loadEntries(preserveSelection = true) {
+  const res = await api.fetchEntries();
+  updateLatency(res.elapsedUs);
+  const entries = (res.entries || []).map((e) => ({
+    ...e,
+    itemType: inferEntryType(e),
+  }));
+  setState({ entries });
+  updateSidebarNavigation();
+  applyFilters();
+  renderEntriesList();
+
+  const { activeNav, filteredEntries, selectedId, composerOpen } = getState();
+  if (activeNav === 'watchtower' || activeNav === 'totp' || composerOpen) return;
+
+  if (filteredEntries.length > 0) {
+    const nextId = preserveSelection && filteredEntries.some((e) => e.id === selectedId) ? selectedId : filteredEntries[0].id;
+    await selectEntry(nextId);
+  } else {
+    setState({ selectedId: null, inspectedEntry: null });
+    renderInspector(null);
+  }
+}
 
 async function ensureAuditLoaded(force = false) {
-  const existing = getState().auditCache;
-  if (existing && !force) return existing;
-  if (auditInFlight && !force) return auditInFlight;
-
-  const task = (async () => {
-    const data = await api.fetchAudit();
-    if (!getState().currentStatus?.unlocked) return null;
-    const map = new Map();
-    const items = Array.isArray(data.items) ? data.items : [];
-    for (const it of items) map.set(it.id, it);
-    const nextCache = { summary: data.summary, itemsMap: map, itemsList: items, elapsedUs: data.elapsedUs || 0 };
-    setState({ auditCache: nextCache });
-    updateSidebarNavigation();
-    const { activeView } = getState();
-    if (activeView !== 'watchtower' && activeView !== 'totp') renderEntriesList();
-    return nextCache;
-  })();
-
-  auditInFlight = task;
+  const cur = getState().audit;
+  if (cur && !force) return cur;
   try {
-    return await task;
-  } finally {
-    if (auditInFlight === task) auditInFlight = null;
+    const res = await api.fetchAudit();
+    updateLatency(res.elapsedUs);
+    const auditMap = new Map();
+    for (const item of res.items || []) auditMap.set(item.id, item);
+    setState({ audit: res, auditMap });
+    updateSidebarNavigation();
+    if (getState().activeNav !== 'watchtower' && getState().activeNav !== 'totp') {
+      renderEntriesList();
+    }
+    return res;
+  } catch {
+    return null;
   }
 }
 
-const watchtowerHandlers = {
-  onRescan: () => { void loadWatchtower(true); },
-  onDrillDown: (category) => {
-    if (category === 'passkey') {
-      void switchView('cat:passkeys');
-    } else {
-      void switchView(`wt:${category}`);
-    }
-  },
-  onFilterTab: (tabKey) => {
-    setState({ wtFilter: tabKey });
-    for (const b of els.watchtowerView.querySelectorAll('[data-wt-tab]')) {
-      b.setAttribute('aria-selected', b.dataset.wtTab === tabKey ? 'true' : 'false');
-    }
-    const { auditCache, allEntries } = getState();
-    updateWatchtowerFindings({
-      listContainer: byId('wt-findings-list'),
-      auditCache,
-      allEntries,
-      wtFilter: tabKey,
+async function loadWatchtower(force = true) {
+  const audit = await ensureAuditLoaded(force);
+  if (!audit) return;
+  const { entries, watchtowerFilter } = getState();
+  watchtowerRefs = renderWatchtowerView({
+    container: els.watchtowerView,
+    auditCache: audit,
+    allEntries: entries,
+    wtFilter: watchtowerFilter,
+    handlers: {
+      onFilterChange: (f) => {
+        setState({ watchtowerFilter: f });
+        if (watchtowerRefs?.findingsContainer) {
+          els.watchtowerView.querySelectorAll('.wt-pill').forEach((p) => {
+            const act = p.dataset.wtFilter === f;
+            p.classList.toggle('active', act);
+            p.setAttribute('aria-selected', act ? 'true' : 'false');
+          });
+          els.watchtowerView.querySelectorAll('.wt-metric-card').forEach((c) => c.classList.remove('active'));
+          updateWatchtowerFindings({
+            listContainer: watchtowerRefs.findingsContainer,
+            auditCache: getState().audit,
+            allEntries: getState().entries,
+            wtFilter: f,
+            onInspectItem: (id) => {
+              setState({ selectedId: id });
+              void switchView('all');
+            },
+            onQuickReplacePassword: (ent, btn) => void quickReplacePassword(ent, btn),
+          });
+        }
+      },
       onInspectItem: (id) => {
         setState({ selectedId: id });
-        if (window.matchMedia('(max-width: 720px)').matches) {
-          els.workspaceMain.dataset.mobilePane = 'detail';
-        }
-        void switchView('all', { preserveMobileDetail: true });
+        void switchView('all');
       },
-    });
-  },
-  onInspectItem: (id) => {
-    setState({ selectedId: id });
-    if (window.matchMedia('(max-width: 720px)').matches) {
-      els.workspaceMain.dataset.mobilePane = 'detail';
-    }
-    void switchView('all', { preserveMobileDetail: true });
-  },
-};
-
-async function loadWatchtower(force = false) {
-  try {
-    const data = await ensureAuditLoaded(force);
-    const { allEntries, wtFilter } = getState();
-    renderWatchtowerView({
-      container: els.watchtowerView,
-      auditCache: data,
-      allEntries,
-      wtFilter,
-      handlers: watchtowerHandlers,
-    });
-  } catch (err) {
-    showToast(err.message, 'error');
-    if (err.status === 423) await refreshState();
-  }
+      onQuickReplacePassword: (ent, btn) => void quickReplacePassword(ent, btn),
+      onRefresh: () => void loadWatchtower(true),
+    },
+  });
 }
 
 function renderCurrentTotpGrid() {
-  const { totpAllItems, allEntries, searchQuery } = getState();
-  els.clearSearchBtn.hidden = !(searchQuery || '').trim();
-  const entryMetaMap = new Map((allEntries || []).map((e) => [e.id, e]));
-  renderTotpGridView({
+  const items = getState().totpItems || [];
+  totpGridRefs = renderTotpGridView({
     container: els.totpView,
-    items: totpAllItems,
-    entryMetaMap,
-    searchQuery,
+    items,
+    searchQuery: totpFilterQuery,
+    onFilterInput: (q) => {
+      totpFilterQuery = q;
+      renderCurrentTotpGrid();
+      const inp = byId('totp-view-search');
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(q.length, q.length);
+      }
+    },
     handlers: {
-      onRefresh: () => { void loadTotpDashboard(); },
-      onCopyCode: (id, cardEl) => {
+      onRefresh: () => void loadTotpDashboard(),
+      onClearSearch: () => {
+        totpFilterQuery = '';
+        renderCurrentTotpGrid();
+      },
+      onCopyCode: async (id, cardEl) => {
+        await copySpecificEntryField(id, 'totp', null);
         flashTotpCardCopied(cardEl);
-        void copySpecificEntryField(id, 'totp', null);
       },
       onInspectItem: (id) => {
         setState({ selectedId: id });
-        if (window.matchMedia('(max-width: 720px)').matches) {
-          els.workspaceMain.dataset.mobilePane = 'detail';
-        }
-        void switchView('all', { preserveMobileDetail: true });
-      },
-      onClearSearch: () => {
-        setState({ searchQuery: '' });
-        els.searchQuery.value = '';
-        renderCurrentTotpGrid();
-        els.searchQuery.focus();
+        void switchView('all');
       },
     },
   });
 }
 
 async function loadTotpDashboard() {
-  if (totpAllTimer) { clearInterval(totpAllTimer); totpAllTimer = null; }
   try {
-    const data = await api.fetchAllTotp();
-    setState({ totpAllItems: Array.isArray(data.items) ? data.items : [] });
+    const res = await api.fetchAllTotp();
+    updateLatency(res.elapsedUs);
+    const items = res.items || [];
+    setState({ totpItems: items });
+    totpLastStep.clear();
+    for (const it of items) {
+      totpLastStep.set(it.id, computeTotpRemaining(it.totpPeriodSec || 30));
+    }
     renderCurrentTotpGrid();
+    startTotpDashboardTimer();
+  } catch (err) {
+    showToast(err.message || 'Failed loading 2FA codes', 'error');
+  }
+}
 
-    totpAllTimer = setInterval(() => {
-      const st = getState();
-      if (st.activeView !== 'totp' || els.vaultShell.hidden) return;
-      let needReload = false;
-      for (const item of st.totpAllItems) {
-        if (item.totpRemainingSec > 1) {
-          item.totpRemainingSec -= 1;
-        } else {
-          needReload = true;
-        }
-      }
-      if (needReload) {
-        void loadTotpDashboard();
+let totpGridInterval = null;
+function startTotpDashboardTimer() {
+  if (totpGridInterval) clearInterval(totpGridInterval);
+  totpGridInterval = setInterval(async () => {
+    if (getState().activeNav !== 'totp' || !getState().unlocked) {
+      clearInterval(totpGridInterval);
+      totpGridInterval = null;
+      return;
+    }
+    const items = getState().totpItems || [];
+    let needsFetch = false;
+    for (const it of items) {
+      const rem = computeTotpRemaining(it.totpPeriodSec || 30);
+      const prev = totpLastStep.get(it.id) ?? rem;
+      if (rem > prev) needsFetch = true;
+      totpLastStep.set(it.id, rem);
+    }
+    if (needsFetch) {
+      try {
+        const res = await api.fetchAllTotp();
+        setState({ totpItems: res.items || [] });
+        renderCurrentTotpGrid();
         return;
-      }
-      updateTotpGridTimers(byId('totp-grid'), st.totpAllItems);
-    }, 1000);
-  } catch (err) {
-    showToast(err.message, 'error');
-    if (err.status === 423) await refreshState();
-  }
-}
-
-/* ---------------- Quick Access (Ctrl+K) ---------------- */
-
-function toggleThemeFromQuickAccess() {
-  const cur = getState().theme;
-  const sysDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-  const isDarkNow = cur === 'dark' || (cur === 'system' && sysDark);
-  const next = isDarkNow ? 'light' : 'dark';
-  applyThemePreference(next);
-  showToast(`Switched to ${next === 'dark' ? 'Dark' : 'Light'} theme.`, 'info', 2600);
-}
-
-const quickAccess = initQuickAccess({
-  dialog: els.paletteDialog,
-  getState,
-  onInspectEntry: (id) => {
-    setState({ selectedId: id });
-    if (window.matchMedia('(max-width: 720px)').matches) {
-      els.workspaceMain.dataset.mobilePane = 'detail';
+      } catch {}
     }
-    void switchView('all', { preserveMobileDetail: true });
-  },
-  onCopyPassword: (id) => {
-    void copySpecificEntryField(id, 'password', null);
-  },
-  onCopyTotp: (id) => {
-    void copySpecificEntryField(id, 'totp', null);
-  },
-  onRunAction: (actionId) => {
-    switch (actionId) {
-      case 'act:new-login':
-        openAddDialog(null, 'login');
-        break;
-      case 'act:new-note':
-        openAddDialog(null, 'note');
-        break;
-      case 'act:gen':
-        openGeneratorDialog();
-        break;
-      case 'act:watchtower':
-        void switchView('watchtower');
-        break;
-      case 'act:totp':
-        void switchView('totp');
-        break;
-      case 'act:lock':
-        void lockVaultNow();
-        break;
-      case 'act:theme':
-        toggleThemeFromQuickAccess();
-        break;
-      case 'act:favorites':
-        void switchView('favorites');
-        break;
-      case 'act:xfer':
-        openTransferDialog('export');
-        break;
-      case 'act:emerg':
-        openEmergencyDialog();
-        break;
-      case 'act:settings':
-        openSettingsDialog();
-        break;
-      default:
-        break;
+    if (totpGridRefs?.grid) {
+      updateTotpGridTimers(totpGridRefs.grid, getState().totpItems || []);
     }
-  },
-});
-
-function openPalette() {
-  if (els.vaultShell.hidden || !quickAccess) return;
-  quickAccess.open();
+  }, 500);
 }
 
-/* ---------------- Auth / Gate / Lock Lifecycle ---------------- */
+/* ---------------- Generator, Transfer, Emergency Kit, Settings ---------------- */
 
-const lockScreenRefs = renderLockScreen({
-  container: els.gateShell,
-  handlers: {
-    onAuthenticate: async (token) => {
-      await api.authenticateToken(token);
-      showToast('Session authenticated.', 'success');
-      await refreshState();
-    },
-    onCreateVault: async (password) => {
-      await api.createVault(password);
-      showToast('Vault created and unlocked.', 'success');
-      await refreshState();
-    },
-    onUnlockVault: async (password) => {
-      const data = await api.unlockVault(password);
-      setState({ allEntries: Array.isArray(data.entries) ? data.entries : [] });
-      await refreshState();
-    },
-    onRecoverVault: async (shares, newPassword) => {
-      const res = await api.recoverVault(shares, newPassword);
-      showToast(`Recovered via '${res.matchedSlotLabel || 'keyslot'}' & reset master password.`, 'success');
-      await refreshState();
-    },
-  },
-});
-
-let pendingLaunchView = null;
-let pendingLaunchAction = null;
-
-function showGateView(which) {
-  els.gateShell.hidden = which === 'vault';
-  els.vaultShell.hidden = which !== 'vault';
-  lockScreenRefs.authSection.hidden = which !== 'auth';
-  lockScreenRefs.createSection.hidden = which !== 'create';
-  lockScreenRefs.unlockSection.hidden = which !== 'unlock';
-  if (which === 'unlock') {
-    lockScreenRefs.recoverPanel.hidden = true;
-    lockScreenRefs.openRecoverBtn.setAttribute('aria-expanded', 'false');
-    lockScreenRefs.recoverError.hidden = true;
-    lockScreenRefs.unlockError.hidden = true;
-  }
-  if (which === 'vault') {
-    startIdleTimer();
-  } else {
-    stopIdleTimer();
-  }
-}
-
-async function refreshState() {
-  try {
-    const st = await api.fetchStatus();
-    setState({ currentStatus: st });
-    els.autoLockToggle.checked = Boolean(st.autoLockOnExit);
-
-    if (!st.initialized) {
-      clearAllInMemorySecrets();
-      lockScreenRefs.createVaultPath.textContent = st.vaultPath || 'default';
-      showGateView('create');
-      lockScreenRefs.createPassword.focus();
-      return;
-    }
-
-    if (st.unlocked) {
-      showGateView('vault');
-      updateSidebarNavigation();
-      await loadEntries(true);
-      if (pendingLaunchView) {
-        const nextView = pendingLaunchView;
-        pendingLaunchView = null;
-        await switchView(nextView);
-      }
-      if (pendingLaunchAction) {
-        const nextAct = pendingLaunchAction;
-        pendingLaunchAction = null;
-        if (nextAct === 'generate') openGeneratorDialog();
-        else if (nextAct === 'new-login') openAddDialog(null, 'login');
-        else if (nextAct === 'new-note') openAddDialog(null, 'note');
-      }
-    } else {
-      clearAllInMemorySecrets();
-      lockScreenRefs.unlockAgentBadge.dataset.state = 'locked';
-      lockScreenRefs.unlockAgentBadge.textContent = st.agentRunning ? 'Agent Running · Vault Locked' : 'Agent Stopped';
-      lockScreenRefs.unlockVaultPath.textContent = st.vaultPath || 'default';
-      showGateView('unlock');
-      lockScreenRefs.masterPassword.focus();
-    }
-  } catch (err) {
-    if (err.status === 401) {
-      clearAllInMemorySecrets();
-      showGateView('auth');
-      lockScreenRefs.webTokenInput.focus();
-    } else {
-      showToast(err.message, 'error');
-    }
-  }
-}
-
-async function lockVaultNow(toastMsg = 'Vault locked and agent DEK wiped.') {
-  if (getState().lockingInProgress) return;
-  setState({ lockingInProgress: true });
-  try {
-    for (const dlg of document.querySelectorAll('dialog[open]')) dlg.close();
-    await api.lockVault();
-    clearAllInMemorySecrets();
-    showToast(toastMsg, 'success');
-    await refreshState();
-  } catch (err) {
-    showToast(err.message, 'error');
-  } finally {
-    setState({ lockingInProgress: false });
-  }
-}
-
-/* ---------------- Entry Add / Edit / Duplicate / Delete ---------------- */
-
-function updateNotesByteCount() {
-  const bytes = new TextEncoder().encode(els.entryNotes.value || '').length;
-  els.notesByteCount.textContent = `(${bytes} / 511 bytes, single-line)`;
-}
-
-function updateEntryStrengthBar() {
-  const s = estimatePasswordStrength(els.entryPassword.value);
-  els.entryStrengthBar.style.setProperty('--pw-pct', `${s.pct}%`);
-  els.entryStrengthBar.style.setProperty('--pw-bar-color', s.color);
-}
-
-function openAddDialog(prefill = null, createKind = null) {
-  const { activeView } = getState();
-  if (prefill) {
-    els.entryDialogTitle.textContent = 'Duplicate Item';
-  } else if (createKind === 'note') {
-    els.entryDialogTitle.textContent = 'New Secure Note';
-  } else if (createKind === 'login') {
-    els.entryDialogTitle.textContent = 'New Login';
-  } else {
-    els.entryDialogTitle.textContent = 'New Vault Item';
-  }
-  els.entryIdHidden.value = '';
-  els.entryForm.reset();
-  els.entryPwModeRow.hidden = true;
-  els.entryTotpModeRow.hidden = true;
-  els.entryPasskeyPreserveNote.hidden = true;
-  els.entryPassword.disabled = false;
-  els.entryGenToggleBtn.disabled = false;
-  els.entryInlineGen.hidden = true;
-  els.entryPassword.placeholder = 'Enter or generate a strong password';
-  els.entryPassword.type = 'password';
-  els.entryPwToggleBtn.textContent = 'Show';
-  els.entryPwToggleBtn.setAttribute('aria-pressed', 'false');
-  els.entryTotp.disabled = false;
-  els.entryFormError.hidden = true;
-  els.entryTitle.placeholder = createKind === 'note'
-    ? 'e.g. Recovery Codes or Wi-Fi Key'
-    : 'e.g. GitHub Personal';
-
-  if (prefill) {
-    els.entryTitle.value = `${prefill.title || 'Entry'} (Copy)`;
-    els.entryUsername.value = prefill.username || '';
-    els.entryUrl.value = prefill.url || '';
-    els.entryFolder.value = prefill.folder || '';
-    els.entryCollection.value = prefill.collection || '';
-  } else if (activeView.startsWith('folder:')) {
-    els.entryFolder.value = activeView.slice(7);
-  } else if (activeView.startsWith('col:')) {
-    els.entryCollection.value = activeView.slice(4);
-  }
-
-  updateNotesByteCount();
-  updateEntryStrengthBar();
-  syncSliderVisual(els.inlineGenLen);
-  els.entryDialog.showModal();
-  if (createKind === 'note') {
-    els.entryTitle.focus();
-  } else {
-    els.entryTitle.focus();
-  }
-}
-
-async function saveInPlaceEditor(payload) {
-  if (payload.mode === 'create') {
-    const res = await api.createEntry({
-      title: payload.title,
-      username: payload.username,
-      url: payload.url,
-      folder: payload.folder,
-      collection: payload.collection,
-      password: payload.password,
-      notes: payload.notes,
-      totp: payload.totp,
-    });
-    recordEntryModified(res.id);
-    setState({ auditCache: null, selectedId: Number(res.id) });
-    els.editorCard.hidden = true;
-    clear(els.editorCard);
-    await loadEntries(true);
-    showToast(`Saved item #${res.id}.`, 'success');
-    return;
-  }
-
-  await api.updateEntry(payload.id, {
-    title: payload.title,
-    username: payload.username,
-    url: payload.url,
-    folder: payload.folder,
-    collection: payload.collection,
-    passwordMode: payload.passwordMode,
-    password: payload.password,
-    notes: payload.notes,
-    totpMode: payload.totpMode,
-    totp: payload.totp,
-  });
-  recordEntryModified(payload.id);
-  setState({ auditCache: null });
-  els.editorCard.hidden = true;
-  clear(els.editorCard);
-  await loadEntries(true);
-  showToast(`Updated item #${payload.id}.`, 'success');
-}
-
-function cancelInPlaceEdit() {
-  if (!els.editorCard || els.editorCard.hidden) return;
-  els.editorCard.hidden = true;
-  clear(els.editorCard);
-  renderInspector(getState().inspectedEntry);
-  const editBtn = byId('edit-entry-btn');
-  if (editBtn) editBtn.focus();
-}
-
-async function openInPlaceEditor(mode = 'edit', sourceEntry = null) {
-  const seq = ++selectionSeq;
-  const entry = mode === 'edit' ? (sourceEntry || getState().inspectedEntry) : sourceEntry;
-  if (mode === 'edit' && !entry) return;
-
-  let existingNotes = '';
-  if (mode === 'edit' && entry?.hasNotes) {
-    try {
-      const res = await api.revealEntryField(entry.id, 'notes');
-      if (seq !== selectionSeq) return;
-      existingNotes = res.value || '';
-    } catch (err) {
-      showToast(err.message, 'error');
-      return;
-    }
-  }
-
-  if (clipTimer) { clearInterval(clipTimer); clipTimer = null; }
-  els.clipboardPill.hidden = true;
-  dismissActiveClipboardToast();
-  clearInspectorSecrets();
-  els.inspectorEmpty.hidden = true;
-  els.inspectorCard.hidden = true;
-  els.editorCard.hidden = false;
-  if (window.matchMedia('(max-width: 720px)').matches) {
-    els.workspaceMain.dataset.mobilePane = 'detail';
-  }
-
-  const refs = renderInPlaceEditor({
-    container: els.editorCard,
-    mode,
-    entry,
-    existingNotes,
-    onSave: saveInPlaceEditor,
-    onCancel: cancelInPlaceEdit,
-    onGenerateSecret: (payload) => api.generateSecret(payload),
-  });
-  if (refs?.titleInput) refs.titleInput.focus();
-}
-
-function openDeleteDialog() {
-  const entry = getState().inspectedEntry;
-  if (!entry) return;
-  els.deleteEntryName.textContent = entry.title || `#${entry.id}`;
-  els.deleteDialog.showModal();
-}
-
-/* ---------------- Full Generator Dialog ---------------- */
-
-async function runGeneratorPreview(mode = getState().genMode) {
-  const payload = { mode, copy: false };
-  if (mode === 'password') {
-    payload.length = Number(els.genPwLen.value) || 24;
-    payload.upper = els.genOptUpper.checked;
-    payload.lower = els.genOptLower.checked;
-    payload.digits = els.genOptDigits.checked;
-    payload.symbols = els.genOptSymbols.checked;
-    payload.noAmbiguous = els.genOptNoambig.checked;
-  } else if (mode === 'passphrase') {
-    payload.words = Number(els.genPpWords.value) || 5;
-    payload.separator = els.genPpSep.value || '-';
-    payload.capitalize = els.genPpCap.checked;
-    payload.includeNumber = els.genPpNum.checked;
-  } else {
-    payload.length = Number(els.genPinLen.value) || 6;
-  }
+async function runGeneratorPreview(mode = genMode) {
+  genMode = mode;
+  showDialogError(els.genError, '');
+  const payload =
+    mode === 'passphrase'
+      ? {
+          mode: 'passphrase',
+          words: Number(els.genPpWords.value || 5),
+          separator: els.genPpSep.value || '-',
+          cap: els.genPpCap.checked,
+          includeNum: els.genPpNum.checked,
+        }
+      : mode === 'pin'
+        ? { mode: 'pin', length: Number(els.genPinLen.value || 6) }
+        : {
+            mode: 'password',
+            length: Number(els.genPwLen.value || 24),
+            upper: els.genOptUpper.checked,
+            lower: els.genOptLower.checked,
+            digits: els.genOptDigits.checked,
+            symbols: els.genOptSymbols.checked,
+            noAmbiguous: els.genOptNoAmbig.checked,
+          };
 
   try {
     const res = await api.generateSecret(payload);
-    const secret = res.password || '';
-    const curHist = getState().genHistory;
-    const nextHist = secret && curHist[0] !== secret ? [secret, ...curHist].slice(0, 8) : curHist;
-    setState({ currentGenerated: secret, genHistory: nextHist });
-
-    renderColoredPassword(els.genColoredOutput, secret);
-    els.genEntropyPill.textContent = `${res.entropyBits || 0} bits · ${(res.strengthTier || 'strong').toUpperCase()}`;
-    els.genEntropyPill.dataset.tier = res.strengthTier || 'strong';
-    els.genLatencyPill.textContent = `C11 CSPRNG · ${((res.elapsedUs || 0) / 1000).toFixed(2)} ms`;
-    renderGenHistory();
+    updateLatency(res.elapsedUs);
+    lastGeneratedSecret = res.password || '';
+    renderColoredPassword(els.genColoredOutput, lastGeneratedSecret);
+    els.genEntropyPill.textContent = `${res.entropyBits || 0} bits · ${res.strengthTier || ''}`;
+    els.genLatencyPill.textContent = res.elapsedUs ? `${res.elapsedUs}µs` : '';
+    if (lastGeneratedSecret && genHistory[0] !== lastGeneratedSecret) {
+      genHistory = [lastGeneratedSecret, ...genHistory].slice(0, 6);
+      renderGenHistory();
+    }
   } catch (err) {
-    showToast(err.message, 'error');
+    showDialogError(els.genError, err.message || 'Generator failed');
   }
 }
 
 function renderGenHistory() {
-  const { genHistory } = getState();
+  if (!els.genHistoryList) return;
   clear(els.genHistoryList);
-  const items = genHistory.map((item) =>
-    el(
-      'li',
-      { className: 'gen-history-item' },
-      el('code', null, item),
+  for (const secret of genHistory.slice(1)) {
+    els.genHistoryList.appendChild(
       el(
-        'button',
-        {
-          type: 'button',
-          className: 'btn btn-subtle btn-sm',
-          onClick: async () => {
-            try {
-              await navigator.clipboard.writeText(item);
-              showToast('Copied historical secret to clipboard.', 'success');
-            } catch {
-              showToast('Clipboard permission denied.', 'error');
-            }
-          },
-        },
-        'Copy',
-      ),
-    ),
-  );
-  mount(els.genHistoryList, items);
+        'li',
+        { className: 'gen-hist-item' },
+        el('code', { className: 'mono-text truncate', textContent: secret }),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-ghost btn-xs',
+            textContent: 'Copy',
+            onClick: () => void fallbackBrowserCopy(secret, 'generated secret'),
+          }
+        )
+      )
+    );
+  }
 }
 
 function openGeneratorDialog() {
-  syncSliderVisual(els.genPwLen);
-  syncSliderVisual(els.genPpWords);
-  syncSliderVisual(els.genPinLen);
   els.genDialog.showModal();
-  void runGeneratorPreview();
+  [els.genPwLen, els.genPpWords, els.genPinLen].forEach(syncSliderVisual);
+  void runGeneratorPreview(genMode);
 }
-
-/* ---------------- Import & Export Dialog ---------------- */
 
 function syncExportFormatUI() {
   const fmt = els.exportFormat.value;
-  const isEncrypted = ['lockfast', 'bitwarden-enc-json', 'bitwarden-org-enc-json', 'proton-pgp', 'proton-pgp-zip'].includes(fmt);
-  els.exportPwField.hidden = !isEncrypted;
-  els.exportPassword.required = isEncrypted;
-  els.exportPlaintextWarn.hidden = isEncrypted;
-  els.exportError.hidden = true;
+  const needsPw = ['lockfast', 'bitwarden-enc-json', 'bitwarden-org-enc-json', 'proton-pgp', 'proton-pgp-zip'].includes(fmt);
+  els.exportPwField.hidden = !needsPw;
+  els.exportPassword.required = needsPw;
+  els.exportPlaintextWarn.hidden = needsPw;
+  if (els.exportConsentWrap && els.exportConsent) {
+    els.exportConsentWrap.hidden = needsPw;
+    els.exportConsent.required = !needsPw;
+    if (needsPw) els.exportConsent.checked = false;
+  }
 }
 
 function openTransferDialog(tab = 'export') {
-  for (const btn of els.transferDialog.querySelectorAll('[data-xfer-tab]')) {
-    btn.setAttribute('aria-selected', btn.dataset.xferTab === tab ? 'true' : 'false');
-  }
+  els.transferDialog.querySelectorAll('[data-xfer-tab]').forEach((t) => {
+    const active = t.dataset.xferTab === tab;
+    t.setAttribute('aria-selected', active ? 'true' : 'false');
+    t.classList.toggle('active', active);
+  });
   els.exportForm.hidden = tab !== 'export';
   els.importForm.hidden = tab !== 'import';
-  els.exportError.hidden = true;
-  els.importError.hidden = true;
+  showDialogError(els.exportError, '');
+  showDialogError(els.importError, '');
   els.importResult.hidden = true;
   syncExportFormatUI();
   els.transferDialog.showModal();
 }
 
-/* ---------------- Emergency Kit & Keyslots Dialog ---------------- */
-
 async function refreshKeyslotsTable() {
-  clear(els.keyslotsTbody);
+  showDialogError(els.emergencyError, '');
   try {
-    const data = await api.fetchKeyslots();
-    const slots = Array.isArray(data.keyslots) ? data.keyslots : [];
+    const res = await api.fetchKeyslots();
+    updateLatency(res.elapsedUs);
+    const slots = res.keyslots || [];
+    setState({ keyslots: slots });
+    clear(els.keyslotsTbody);
     if (slots.length === 0) {
-      mount(
-        els.keyslotsTbody,
-        el('tr', null, el('td', { colSpan: 5, className: 'muted' }, 'No emergency keyslots enrolled yet.')),
+      els.keyslotsTbody.appendChild(
+        el('tr', null, el('td', { colspan: '5', className: 'muted', textContent: 'No recovery keyslots minted yet.' }))
       );
       return;
     }
-    const rows = slots.map((s) =>
-      el(
-        'tr',
-        null,
-        el('td', null, `#${s.id}`),
-        el('td', null, s.label || '—'),
-        el('td', null, s.type === 1 ? '1-of-1 Recovery Key' : `${s.threshold}-of-${s.shares} Shamir`),
-        el('td', null, s.createdAt ? new Date(Number(s.createdAt) * 1000).toLocaleDateString() : '—'),
+    for (const sl of slots) {
+      els.keyslotsTbody.appendChild(
         el(
-          'td',
+          'tr',
           null,
+          el('td', null, `#${sl.id}`),
+          el('td', null, sl.label || 'Recovery Kit'),
+          el('td', null, sl.type === 1 ? '1-of-1 Recovery Key' : `${sl.threshold}-of-${sl.shares} Shamir`),
+          el('td', null, String(sl.createdAt || '')),
           el(
-            'button',
-            {
-              type: 'button',
-              className: 'btn btn-danger-ghost btn-sm',
-              onClick: async () => {
-                try {
-                  await api.revokeKeyslot(s.id);
-                  await refreshKeyslotsTable();
-                  showToast(`Revoked keyslot #${s.id}.`, 'success');
-                } catch (err) {
-                  showToast(err.message, 'error');
-                }
-              },
-            },
-            'Revoke',
-          ),
-        ),
-      ),
-    );
-    mount(els.keyslotsTbody, rows);
+            'td',
+            null,
+            el(
+              'button',
+              {
+                type: 'button',
+                className: 'btn btn-danger btn-xs',
+                textContent: 'Revoke',
+                onClick: async () => {
+                  try {
+                    await api.revokeKeyslot(sl.id);
+                    await refreshKeyslotsTable();
+                    showToast('Keyslot revoked.', 'info');
+                  } catch (err) {
+                    showDialogError(els.emergencyError, err.message);
+                  }
+                },
+              }
+            )
+          )
+        )
+      );
+    }
   } catch (err) {
-    mount(
-      els.keyslotsTbody,
-      el('tr', null, el('td', { colSpan: 5, className: 'form-error' }, err.message)),
-    );
+    showDialogError(els.emergencyError, err.message || 'Failed loading keyslots');
   }
 }
 
 function openEmergencyDialog() {
   els.ksGeneratedBox.hidden = true;
-  clear(els.ksSecretsList);
+  showDialogError(els.emergencyError, '');
   els.emergencyDialog.showModal();
   void refreshKeyslotsTable();
 }
 
-/* ---------------- Settings Dialog ---------------- */
-
 function openSettingsDialog() {
-  const { currentStatus, idleLimitSec } = getState();
-  els.idleLockSelect.value = String(idleLimitSec);
-  els.masterForm.reset();
-  els.masterFormError.hidden = true;
+  const st = getState().status || {};
+  showDialogError(els.settingsError, '');
+  showDialogError(els.masterFormError, '');
+  els.autoLockToggle.checked = st.autoLockOnExit !== false;
+  els.idleLockSelect.value = String(getState().idleTimeoutSec ?? 900);
+  applyThemePreference(getState().theme);
+  applyDensityPreference(getState().density);
 
-  const st = currentStatus || {};
-  const rows = [
-    ['Lockfast Core', st.version || 'C11'],
-    ['Vault Database', st.vaultPath || 'default'],
-    ['Agent Daemon PID', st.agentRunning ? String(st.agentPid || 'active') : 'Stopped'],
-    ['Agent Cache', `${st.cachedVaults || 0} vault(s) · ${st.agentIdleTimeoutSec || 900}s idle / ${st.agentMaxTtlSec || 3600}s max`],
-    ['Clipboard Backend', st.clipboardAvailable ? 'Wayland/X11 native (30s auto-clear)' : 'Unavailable'],
-    ['C11 Last Latency', els.c11LatencyText.textContent],
-  ];
   clear(els.engineDiagGrid);
-  mount(
-    els.engineDiagGrid,
-    rows.map(([k, v]) => el('div', { className: 'pk-item' }, el('dt', null, k), el('dd', null, v))),
-  );
+  const diag = [
+    ['Engine', st.version || 'C11'],
+    ['Vault Path', st.vaultPath || '—'],
+    ['Agent PID', st.agentPid ? String(st.agentPid) : '—'],
+    ['Agent Idle TTL', `${st.agentIdleTimeoutSec || 0}s`],
+    ['Entries', String(getState().entries.length)],
+    ['Clipboard Tool', st.clipboardAvailable ? 'Available' : 'Browser fallback'],
+  ];
+  for (const [k, v] of diag) {
+    els.engineDiagGrid.append(el('dt', null, k), el('dd', { className: 'mono-text', textContent: v }));
+  }
   els.settingsDialog.showModal();
 }
 
-/* ---------------- Event Listeners ---------------- */
+/* ---------------- Auth / Gate / Lock Lifecycle ---------------- */
 
-for (const btn of document.querySelectorAll('[data-close-dialog]')) {
-  btn.addEventListener('click', () => {
-    const dlg = byId(btn.dataset.closeDialog);
-    if (dlg) dlg.close();
+function renderGateScreen() {
+  gateRefs = renderLockScreen({
+    container: els.gateShell,
+    handlers: {
+      onAuthenticate: async (token) => {
+        await api.authenticate(token);
+        await refreshState();
+      },
+      onCreateVault: async (password) => {
+        const res = await api.createVault(password);
+        updateLatency(res.elapsedUs);
+        await refreshState();
+        showToast('Encrypted vault created.', 'success');
+      },
+      onUnlockVault: async (password) => {
+        const res = await api.unlockVault(password);
+        updateLatency(res.elapsedUs);
+        await refreshState();
+      },
+      onRecoverVault: async (shares, newPassword) => {
+        const res = await api.recoverVault(shares, newPassword);
+        updateLatency(res.elapsedUs);
+        await refreshState();
+        showToast(`Recovered via "${res.matchedSlotLabel}".`, 'success');
+      },
+      onSwitchVaultGate: async (filename) => {
+        await handleSwitchVault(filename);
+      },
+    },
   });
 }
 
-els.openSidebarBtn.addEventListener('click', () => {
-  els.sidebar.dataset.open = 'true';
-  els.openSidebarBtn.setAttribute('aria-expanded', 'true');
-  els.sidebarScrim.hidden = false;
-  const closeBtn = byId('close-sidebar-btn');
-  if (closeBtn) closeBtn.focus();
-});
-els.sidebarScrim.addEventListener('click', () => { closeMobileSidebar(true); });
-els.lockBtn.addEventListener('click', () => { void lockVaultNow(); });
+function showGateView(which) {
+  if (!gateRefs) renderGateScreen();
+  els.vaultShell.hidden = true;
+  els.gateShell.hidden = false;
+  gateRefs.authCard.hidden = which !== 'auth';
+  gateRefs.createCard.hidden = which !== 'create';
+  gateRefs.unlockCard.hidden = which !== 'unlock';
 
-els.openPaletteBtn.addEventListener('click', openPalette);
-els.addEntryBtn.addEventListener('click', () => openAddDialog(null));
-if (els.addTypeMenu && els.addMenuTrigger) {
-  els.addTypeMenu.addEventListener('toggle', (e) => {
-    const isOpen = e.newState === 'open';
-    els.addMenuTrigger.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-  });
-  els.addTypeMenu.addEventListener('click', (e) => {
-    const btn = e.target.closest('.add-type-option[data-create-kind]');
-    if (!btn) return;
-    if (typeof els.addTypeMenu.hidePopover === 'function') {
-      els.addTypeMenu.hidePopover();
+  const vaults = getState().vaults || [];
+  if (which === 'unlock' && vaults.length > 1) {
+    gateRefs.vaultSelectWrap.hidden = false;
+    clear(gateRefs.vaultSelect);
+    for (const v of vaults) {
+      gateRefs.vaultSelect.appendChild(
+        el('option', {
+          value: v.filename,
+          textContent: `${v.filename === 'vault.db' ? 'Personal Vault' : v.filename.replace(/\.db$/i, '')} (${v.filename})`,
+          selected: v.active,
+        })
+      );
     }
-    openAddDialog(null, btn.dataset.createKind);
+  } else {
+    gateRefs.vaultSelectWrap.hidden = true;
+  }
+
+  requestAnimationFrame(() => {
+    if (which === 'auth') gateRefs.webTokenInput.focus();
+    else if (which === 'create') gateRefs.createPassword.focus();
+    else gateRefs.masterPassword.focus();
   });
 }
 
-els.clearClipboardBtn.addEventListener('click', () => {
-  void clearClipboardNow();
-});
-
-els.searchForm.addEventListener('submit', (e) => e.preventDefault());
-els.searchQuery.addEventListener('input', () => {
-  const q = els.searchQuery.value;
-  setState({ searchQuery: q });
-  const { activeView } = getState();
-  if (activeView === 'totp') {
-    renderCurrentTotpGrid();
+async function lockVaultNow(toastMsg = 'Vault locked and agent DEK wiped.') {
+  clearAllInMemorySecrets();
+  stopIdleTimer();
+  try {
+    await api.lockVault();
+  } catch (err) {
+    handleExternalLockDetected();
+    showToast(err.message || 'Could not confirm agent lock', 'error');
     return;
   }
-  if (q.trim() && activeView === 'watchtower') {
-    void switchView('all');
-    return;
-  }
-  applyFilters();
-});
-els.clearSearchBtn.addEventListener('click', () => {
-  setState({ searchQuery: '' });
-  if (getState().activeView === 'totp') {
-    els.searchQuery.value = '';
-    renderCurrentTotpGrid();
-  } else {
-    applyFilters();
-  }
-  els.searchQuery.focus();
-});
-
-if (els.listPane && els.listHeaderSlot) {
-  els.listPane.addEventListener(
-    'scroll',
-    () => {
-      els.listHeaderSlot.classList.toggle('is-stuck', els.listPane.scrollTop > 2);
-    },
-    { passive: true },
-  );
+  setState({
+    unlocked: false,
+    entries: [],
+    filteredEntries: [],
+    selectedId: null,
+    selectedIds: new Set(),
+    inspectedEntry: null,
+    audit: null,
+    auditMap: new Map(),
+    totpItems: [],
+    composerOpen: false,
+  });
+  await refreshState();
+  if (toastMsg) showToast(toastMsg, 'info');
 }
 
-if (els.detailPane) {
-  els.detailPane.addEventListener(
-    'scroll',
-    () => {
-      els.detailPane.classList.toggle('is-scrolled', els.detailPane.scrollTop > 2);
-    },
-    { passive: true },
-  );
+function handleExternalLockDetected() {
+  if (!getState().unlocked) return;
+  clearAllInMemorySecrets();
+  stopIdleTimer();
+  setState({
+    unlocked: false,
+    entries: [],
+    filteredEntries: [],
+    selectedId: null,
+    selectedIds: new Set(),
+    inspectedEntry: null,
+    audit: null,
+    auditMap: new Map(),
+    totpItems: [],
+    composerOpen: false,
+  });
+  showGateView('unlock');
+  showToast('Vault locked externally by agent timeout or CLI.', 'info');
 }
 
-for (const radio of els.entryForm.querySelectorAll('input[name="pw-mode"]')) {
-  radio.addEventListener('change', () => {
-    const mode = els.entryForm.querySelector('input[name="pw-mode"]:checked').value;
-    const enable = mode === 'set';
-    els.entryPassword.disabled = !enable;
-    els.entryGenToggleBtn.disabled = !enable;
-    if (!enable) {
-      els.entryPassword.value = '';
-      els.entryInlineGen.hidden = true;
+async function refreshState() {
+  try {
+    const [statusRes, vaultsRes] = await Promise.all([
+      api.fetchStatus(),
+      api.fetchVaults().catch(() => ({ vaults: [], activeVault: '' })),
+    ]);
+    updateLatency(statusRes.elapsedUs);
+    setState({
+      status: statusRes,
+      unlocked: Boolean(statusRes.unlocked),
+      initialized: Boolean(statusRes.initialized),
+      activeVault: statusRes.activeVault || vaultsRes.activeVault || '',
+      vaults: vaultsRes.vaults || [],
+    });
+
+    if (gateRefs) {
+      gateRefs.agentBadge.textContent = statusRes.agentRunning ? `Agent PID ${statusRes.agentPid}` : 'Agent offline';
+      gateRefs.versionBadge.textContent = statusRes.activeVault || 'Lockfast C11';
     }
-    updateEntryStrengthBar();
-  });
-}
 
-for (const radio of els.entryForm.querySelectorAll('input[name="totp-mode"]')) {
-  radio.addEventListener('change', () => {
-    const mode = els.entryForm.querySelector('input[name="totp-mode"]:checked').value;
-    const enable = mode === 'set';
-    els.entryTotp.disabled = !enable;
-    if (!enable) els.entryTotp.value = '';
-  });
-}
+    if (!statusRes.initialized) {
+      stopIdleTimer();
+      showGateView('create');
+      return;
+    }
+    if (!statusRes.unlocked) {
+      stopIdleTimer();
+      showGateView('unlock');
+      return;
+    }
 
-els.entryPwToggleBtn.addEventListener('click', () => {
-  const showing = els.entryPassword.type === 'text';
-  els.entryPassword.type = showing ? 'password' : 'text';
-  els.entryPwToggleBtn.textContent = showing ? 'Show' : 'Hide';
-  els.entryPwToggleBtn.setAttribute('aria-pressed', showing ? 'false' : 'true');
-});
+    els.gateShell.hidden = true;
+    els.vaultShell.hidden = false;
+    if (statusRes.prefs) applyVaultPrefs(statusRes.prefs);
 
-els.entryPassword.addEventListener('input', updateEntryStrengthBar);
-els.entryNotes.addEventListener('input', updateNotesByteCount);
-
-els.entryGenToggleBtn.addEventListener('click', () => {
-  els.entryInlineGen.hidden = !els.entryInlineGen.hidden;
-  if (!els.entryInlineGen.hidden) {
-    syncSliderVisual(els.inlineGenLen);
-  }
-});
-
-els.inlineGenLen.addEventListener('input', () => {
-  els.inlineGenLenVal.textContent = els.inlineGenLen.value;
-  syncSliderVisual(els.inlineGenLen);
-});
-
-async function fillInlineGenerated(mode) {
-  try {
-    const body =
-      mode === 'passphrase'
-        ? { mode: 'passphrase', words: 4, separator: '-', capitalize: true, includeNumber: true, copy: false }
-        : { mode: 'password', length: Number(els.inlineGenLen.value) || 24, copy: false };
-    const res = await api.generateSecret(body);
-    els.entryPassword.value = res.password || '';
-    els.entryPassword.type = 'text';
-    els.entryPwToggleBtn.textContent = 'Hide';
-    els.entryPwToggleBtn.setAttribute('aria-pressed', 'true');
-    updateEntryStrengthBar();
-  } catch (err) {
-    els.entryFormError.textContent = err.message;
-    els.entryFormError.hidden = false;
-  }
-}
-
-els.inlineGenRefreshBtn.addEventListener('click', () => { void fillInlineGenerated('password'); });
-els.inlineGenPassphraseBtn.addEventListener('click', () => { void fillInlineGenerated('passphrase'); });
-
-els.entryForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  els.entryFormError.hidden = true;
-  const editId = els.entryIdHidden.value;
-  els.entrySaveBtn.disabled = true;
-
-  try {
-    if (!editId) {
-      const res = await api.createEntry({
-        title: els.entryTitle.value.trim(),
-        username: els.entryUsername.value.trim(),
-        url: els.entryUrl.value.trim(),
-        folder: els.entryFolder.value.trim(),
-        collection: els.entryCollection.value.trim(),
-        password: els.entryPassword.value,
-        notes: els.entryNotes.value.trim(),
-        totp: els.entryTotp.value.trim(),
+    if (!listHeaderRefs) {
+      listHeaderRefs = initListHeader({
+        container: els.listHeaderSlot,
+        sortBy: getState().sortBy,
+        sortDir: getState().sortDir,
+        onSortChange: (val) => {
+          const next = normalizeSortBy(val);
+          saveSortBy(next);
+          setState({ sortBy: next });
+          applyFilters();
+          renderEntriesList();
+          void persistVaultPrefs({ sortBy: next });
+        },
+        onSortDirChange: () => {
+          const nextDir = getState().sortDir === 'desc' ? 'asc' : 'desc';
+          saveSortDir(nextDir);
+          setState({ sortDir: nextDir });
+          applyFilters();
+          renderEntriesList();
+          void persistVaultPrefs({ sortDir: nextDir });
+        },
+        onClearFilter: handleClearListFilter,
+        onEmptyTrash: () => void emptyTrashNow(),
       });
-      recordEntryModified(res.id);
-      setState({ auditCache: null, selectedId: Number(res.id) });
-      els.entryDialog.close();
-      await loadEntries(true);
-      showToast(`Saved item #${res.id}.`, 'success');
-    } else {
-      const pwMode = els.entryForm.querySelector('input[name="pw-mode"]:checked').value;
-      const totpMode = els.entryForm.querySelector('input[name="totp-mode"]:checked').value;
-      await api.updateEntry(editId, {
-        title: els.entryTitle.value.trim(),
-        username: els.entryUsername.value.trim(),
-        url: els.entryUrl.value.trim(),
-        folder: els.entryFolder.value.trim(),
-        collection: els.entryCollection.value.trim(),
-        passwordMode: pwMode,
-        password: pwMode === 'set' ? els.entryPassword.value : '',
-        notes: els.entryNotes.value.trim(),
-        totpMode,
-        totp: totpMode === 'set' ? els.entryTotp.value.trim() : '',
-      });
-      recordEntryModified(editId);
-      setState({ auditCache: null });
-      els.entryDialog.close();
-      await loadEntries(true);
-      showToast(`Updated item #${editId}.`, 'success');
     }
-  } catch (err) {
-    els.entryFormError.textContent = err.message;
-    els.entryFormError.hidden = false;
-  } finally {
-    els.entrySaveBtn.disabled = false;
-  }
-});
 
-els.confirmDeleteBtn.addEventListener('click', async () => {
-  const entry = getState().inspectedEntry;
-  if (!entry) return;
-  const id = entry.id;
-  els.confirmDeleteBtn.disabled = true;
-  try {
-    await api.deleteEntry(id);
-    setState({ auditCache: null, selectedId: null });
-    els.deleteDialog.close();
-    await loadEntries(false);
-    showToast(`Deleted item #${id}.`, 'success');
-  } catch (err) {
-    showToast(err.message, 'error');
-  } finally {
-    els.confirmDeleteBtn.disabled = false;
-  }
-});
+    await loadEntries(true);
 
-for (const tabBtn of els.genDialog.querySelectorAll('[data-gen-mode]')) {
-  tabBtn.addEventListener('click', () => {
-    const mode = tabBtn.dataset.genMode;
-    setState({ genMode: mode });
-    for (const b of els.genDialog.querySelectorAll('[data-gen-mode]')) {
-      b.setAttribute('aria-selected', b === tabBtn ? 'true' : 'false');
-    }
-    els.genOptsPassword.hidden = mode !== 'password';
-    els.genOptsPassphrase.hidden = mode !== 'passphrase';
-    els.genOptsPin.hidden = mode !== 'pin';
-    void runGeneratorPreview(mode);
-  });
-}
-
-els.genPwLen.addEventListener('input', () => {
-  els.genPwLenVal.textContent = els.genPwLen.value;
-  syncSliderVisual(els.genPwLen);
-  void runGeneratorPreview('password');
-});
-els.genPpWords.addEventListener('input', () => {
-  els.genPpWordsVal.textContent = els.genPpWords.value;
-  syncSliderVisual(els.genPpWords);
-  void runGeneratorPreview('passphrase');
-});
-els.genPinLen.addEventListener('input', () => {
-  els.genPinLenVal.textContent = els.genPinLen.value;
-  syncSliderVisual(els.genPinLen);
-  void runGeneratorPreview('pin');
-});
-
-for (const ctrl of [
-  els.genOptUpper, els.genOptLower, els.genOptDigits, els.genOptSymbols, els.genOptNoambig,
-  els.genPpSep, els.genPpCap, els.genPpNum,
-]) {
-  ctrl.addEventListener('change', () => { void runGeneratorPreview(); });
-}
-
-els.genRegenerateBtn.addEventListener('click', () => { void runGeneratorPreview(); });
-
-els.genCopyBtn.addEventListener('click', async () => {
-  const { genMode, currentGenerated } = getState();
-  const payload = { mode: genMode, copy: true };
-  if (genMode === 'password') {
-    payload.length = Number(els.genPwLen.value) || 24;
-    payload.upper = els.genOptUpper.checked;
-    payload.lower = els.genOptLower.checked;
-    payload.digits = els.genOptDigits.checked;
-    payload.symbols = els.genOptSymbols.checked;
-    payload.noAmbiguous = els.genOptNoambig.checked;
-  } else if (genMode === 'passphrase') {
-    payload.words = Number(els.genPpWords.value) || 5;
-    payload.separator = els.genPpSep.value || '-';
-    payload.capitalize = els.genPpCap.checked;
-    payload.includeNumber = els.genPpNum.checked;
-  } else {
-    payload.length = Number(els.genPinLen.value) || 6;
-  }
-  try {
-    const res = await api.generateSecret(payload);
-    els.genDialog.close();
-    startClipboardCountdown(30);
-    showToast(res.message, 'success');
-  } catch (err) {
-    if (currentGenerated) {
+    // One-time silent migration of legacy client-only favorites into encrypted SQLite
+    const legacyFavs = consumeLegacyLocalFavorites();
+    if (legacyFavs.length > 0) {
       try {
-        await navigator.clipboard.writeText(currentGenerated);
-        els.genDialog.close();
-        showToast('Copied generated secret to browser clipboard.', 'success');
-        return;
+        await api.bulkEntries('favorite', legacyFavs);
+        await loadEntries(true);
       } catch {}
     }
-    showToast(err.message, 'error');
-  }
-});
 
-for (const tabBtn of els.transferDialog.querySelectorAll('[data-xfer-tab]')) {
-  tabBtn.addEventListener('click', () => {
-    openTransferDialog(tabBtn.dataset.xferTab);
-  });
+    startIdleTimer();
+    void ensureAuditLoaded(false);
+    await consumeHashDirectives(true);
+  } catch (err) {
+    if (err.status === 401) {
+      stopIdleTimer();
+      showGateView('auth');
+      return;
+    }
+    showToast(err.message || 'Connection error', 'error');
+  }
 }
 
-els.exportFormat.addEventListener('change', syncExportFormatUI);
+/* ---------------- Hash Directives & Event Wiring ---------------- */
 
-els.exportForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  els.exportError.hidden = true;
-  els.exportSubmitBtn.disabled = true;
+async function consumeHashToken() {
+  const hash = window.location.hash || '';
+  if (!hash.startsWith('#')) return;
+  const params = new URLSearchParams(hash.slice(1));
+  const token = (params.get('token') || '').trim();
+  if (!token) return;
+  params.delete('token');
+  const rem = params.toString();
+  history.replaceState(null, '', location.pathname + location.search + (rem ? `#${rem}` : ''));
   try {
-    const format = els.exportFormat.value;
-    const password = els.exportPwField.hidden ? '' : els.exportPassword.value;
-    const { blob, filename, exportedCount } = await api.exportVault(format, password);
-    const url = URL.createObjectURL(blob);
-    const a = el('a', { href: url, download: filename });
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    els.exportPassword.value = '';
-    els.transferDialog.close();
-    showToast(`Exported ${exportedCount} items to ${filename}.`, 'success');
-  } catch (err) {
-    els.exportError.textContent = err.message;
-    els.exportError.hidden = false;
-  } finally {
-    els.exportSubmitBtn.disabled = false;
+    await api.authenticate(token);
+  } catch {
+    // Fallback cleanly to manual token gate in refreshState()
   }
-});
-
-els.importForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  els.importError.hidden = true;
-  els.importResult.hidden = true;
-  const file = els.importFile.files?.[0];
-  if (!file) {
-    els.importError.textContent = 'Select a file to import.';
-    els.importError.hidden = false;
-    return;
-  }
-  els.importSubmitBtn.disabled = true;
-  try {
-    const formData = new FormData();
-    formData.append('file', file);
-    formData.append('format', els.importFormat.value);
-    if (els.importPassword.value) {
-      formData.append('password', els.importPassword.value);
-    }
-    const data = await api.importVault(formData);
-    els.importPassword.value = '';
-    els.importFile.value = '';
-    setState({ auditCache: null });
-    els.importResult.textContent = `Imported ${data.imported || 0} entries (${data.skipped || 0} skipped) using ${data.format}.`;
-    els.importResult.hidden = false;
-    await loadEntries(true);
-    showToast(`Imported ${data.imported || 0} items.`, 'success');
-  } catch (err) {
-    if (err.payload?.needsPassword) {
-      els.importError.textContent = `Detected encrypted ${err.payload.detectedFormat}. Enter the archive passphrase above and click Import again.`;
-      els.importError.hidden = false;
-      els.importPassword.focus();
-    } else {
-      els.importError.textContent = err.message;
-      els.importError.hidden = false;
-    }
-  } finally {
-    els.importSubmitBtn.disabled = false;
-  }
-});
-
-els.ksScheme.addEventListener('change', () => {
-  els.ksCustomRow.hidden = els.ksScheme.value !== 'custom';
-});
-
-els.keyslotCreateForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  let threshold = 2;
-  let shares = 3;
-  const val = els.ksScheme.value;
-  if (val === '1-1') { threshold = 1; shares = 1; }
-  else if (val === '3-5') { threshold = 3; shares = 5; }
-  else if (val === 'custom') {
-    threshold = Number(els.ksThreshold.value);
-    shares = Number(els.ksShares.value);
-  }
-  els.ksCreateBtn.disabled = true;
-  try {
-    const res = await api.createKeyslot({
-      threshold,
-      shares,
-      label: els.ksLabel.value.trim(),
-    });
-    els.ksLabel.value = '';
-    els.ksGeneratedTitle.textContent = `${res.label} (${res.threshold}-of-${res.shares})`;
-    const secrets = Array.isArray(res.secrets) ? res.secrets : [];
-
-    clear(els.ksSecretsList);
-    mount(
-      els.ksSecretsList,
-      secrets.map((sec, i) => {
-        const cpBtn = el(
-          'button',
-          {
-            type: 'button',
-            className: 'btn btn-subtle btn-sm',
-            onClick: async () => {
-              try {
-                await navigator.clipboard.writeText(sec);
-                cpBtn.textContent = 'Copied';
-              } catch {}
-            },
-          },
-          'Copy',
-        );
-        return el(
-          'div',
-          { className: 'share-card-row' },
-          el('strong', null, secrets.length === 1 ? 'Key:' : `#${i + 1}:`),
-          el('code', null, sec),
-          cpBtn,
-        );
-      }),
-    );
-
-    els.printKitMeta.textContent = `Kit: ${res.label} · Scheme: ${res.threshold}-of-${res.shares} · Generated: ${new Date().toISOString()}`;
-    els.printKitShares.replaceChildren(...secrets.map((sec) => el('li', null, sec)));
-    els.ksGeneratedBox.hidden = false;
-    await refreshKeyslotsTable();
-  } catch (err) {
-    showToast(err.message, 'error');
-  } finally {
-    els.ksCreateBtn.disabled = false;
-  }
-});
-
-els.ksPrintBtn.addEventListener('click', () => {
-  window.print();
-});
-
-els.rotateDekForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  els.rotateDekBtn.disabled = true;
-  try {
-    await api.rotateDek(els.rotateDekPw.value);
-    els.rotateDekPw.value = '';
-    els.ksGeneratedBox.hidden = true;
-    clear(els.ksSecretsList);
-    await refreshKeyslotsTable();
-    showToast('Rotated vault DEK, re-encrypted all entries, and revoked old keyslots.', 'success');
-  } catch (err) {
-    showToast(err.message, 'error');
-  } finally {
-    els.rotateDekBtn.disabled = false;
-  }
-});
-
-for (const btn of document.querySelectorAll('.theme-opt')) {
-  btn.addEventListener('click', () => {
-    applyThemePreference(btn.dataset.themeVal);
-  });
 }
-
-els.autoLockToggle.addEventListener('change', async () => {
-  try {
-    await api.updateSettings({ autoLockOnExit: els.autoLockToggle.checked });
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
-});
-
-els.idleLockSelect.addEventListener('change', () => {
-  const nextLimit = Number(els.idleLockSelect.value) || 0;
-  setState({ idleLimitSec: nextLimit });
-  saveIdlePreference(nextLimit);
-  startIdleTimer();
-});
-
-els.masterForm.addEventListener('submit', async (e) => {
-  e.preventDefault();
-  els.masterFormError.hidden = true;
-  if (els.newMasterPw.value !== els.confirmMasterPw.value) {
-    els.masterFormError.textContent = 'New passwords do not match.';
-    els.masterFormError.hidden = false;
-    return;
-  }
-  els.masterSaveBtn.disabled = true;
-  try {
-    await api.changeMasterPassword(els.curMasterPw.value, els.newMasterPw.value);
-    els.masterForm.reset();
-    els.settingsDialog.close();
-    showToast('Master password updated and agent DEK refreshed.', 'success');
-  } catch (err) {
-    els.masterFormError.textContent = err.message;
-    els.masterFormError.hidden = false;
-  } finally {
-    els.masterSaveBtn.disabled = false;
-  }
-});
-
-/* ---------------- Global Keyboard Shortcuts ---------------- */
-
-for (const ev of ['pointerdown', 'keydown', 'scroll']) {
-  document.addEventListener(ev, api.touchActivity, { passive: true });
-}
-
-document.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-    if (!els.vaultShell.hidden && quickAccess) {
-      e.preventDefault();
-      if (els.paletteDialog.open) quickAccess.close(true);
-      else openPalette();
-    }
-    return;
-  }
-
-  if (document.querySelector('dialog[open]')) return;
-
-  if (e.key === 'Escape' && els.sidebar.dataset.open === 'true') {
-    e.preventDefault();
-    closeMobileSidebar(true);
-    return;
-  }
-
-  if (e.key === 'Escape' && !els.editorCard.hidden) {
-    if (!document.querySelector('[popover]:popover-open')) {
-      e.preventDefault();
-      cancelInPlaceEdit();
-    }
-    return;
-  }
-
-  if (!els.editorCard.hidden) {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-      e.preventDefault();
-      const form = byId('inline-edit-form');
-      if (form) form.requestSubmit();
-    }
-    return;
-  }
-
-  const target = e.target;
-  const isTyping =
-    target &&
-    (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
-
-  if (e.key === 'Escape' && target === els.searchQuery) {
-    setState({ searchQuery: '' });
-    if (getState().activeView === 'totp') {
-      els.searchQuery.value = '';
-      renderCurrentTotpGrid();
-    } else {
-      applyFilters();
-    }
-    els.searchQuery.blur();
-    return;
-  }
-  if (isTyping || els.vaultShell.hidden) return;
-  if (e.ctrlKey || e.metaKey || e.altKey) return;
-
-  const { activeView, filteredEntries, selectedId, inspectedEntry } = getState();
-
-  if (e.key === '/') {
-    e.preventDefault();
-    if (activeView === 'watchtower') {
-      void switchView('all').then(() => {
-        els.searchQuery.focus();
-        els.searchQuery.select();
-      });
-    } else {
-      els.searchQuery.focus();
-      els.searchQuery.select();
-    }
-  } else if (e.key === '?') {
-    e.preventDefault();
-    els.helpDialog.showModal();
-  } else if (e.key === 'j' || e.key === 'ArrowDown') {
-    if (activeView === 'watchtower' || activeView === 'totp') return;
-    e.preventDefault();
-    if (filteredEntries.length === 0) return;
-    const idx = filteredEntries.findIndex((item) => item.id === selectedId);
-    const nextIdx = idx < 0 ? 0 : Math.min(filteredEntries.length - 1, idx + 1);
-    void selectEntry(filteredEntries[nextIdx].id);
-  } else if (e.key === 'k' || e.key === 'ArrowUp') {
-    if (activeView === 'watchtower' || activeView === 'totp') return;
-    e.preventDefault();
-    if (filteredEntries.length === 0) return;
-    const idx = filteredEntries.findIndex((item) => item.id === selectedId);
-    const prevIdx = idx <= 0 ? 0 : idx - 1;
-    void selectEntry(filteredEntries[prevIdx].id);
-  } else if (e.key === 'g') {
-    e.preventDefault();
-    if (filteredEntries.length > 0) void selectEntry(filteredEntries[0].id);
-  } else if (e.key === 'G') {
-    e.preventDefault();
-    if (filteredEntries.length > 0) void selectEntry(filteredEntries[filteredEntries.length - 1].id);
-  } else if (e.key === 'a') {
-    e.preventDefault();
-    openAddDialog(null);
-  } else if (e.key === 'e') {
-    e.preventDefault();
-    void openInPlaceEditor('edit');
-  } else if (e.key === 'd') {
-    e.preventDefault();
-    openDeleteDialog();
-  } else if (e.key === 'r') {
-    e.preventDefault();
-    void toggleRevealPassword();
-  } else if (e.key === 'v') {
-    e.preventDefault();
-    void openLargeTypeModal();
-  } else if (e.key === 'y') {
-    e.preventDefault();
-    if (inspectedEntry) void copySpecificEntryField(inspectedEntry.id, 'password', activeInspector?.copyPwBtn);
-  } else if (e.key === 'u') {
-    e.preventDefault();
-    if (inspectedEntry) void copySpecificEntryField(inspectedEntry.id, 'username', activeInspector?.copyUserBtn);
-  } else if (e.key === 't') {
-    e.preventDefault();
-    if (inspectedEntry) void copySpecificEntryField(inspectedEntry.id, 'totp', activeInspector?.copyTotpBtn);
-  } else if (e.key === 'p') {
-    e.preventDefault();
-    openGeneratorDialog();
-  } else if (e.key === 'L') {
-    e.preventDefault();
-    void lockVaultNow();
-  }
-});
-
-/* ---------------- Bootstrapping ---------------- */
 
 async function consumeHashDirectives(triggerNav = false) {
-  if (location.hash.length <= 1) return;
-  const params = new URLSearchParams(location.hash.slice(1));
-  const token = params.get('token');
-  const reqView = params.get('view');
-  const reqAction = params.get('action');
+  const hash = window.location.hash || '';
+  if (!hash.startsWith('#')) return;
+  const params = new URLSearchParams(hash.slice(1));
+  const rawView = (params.get('view') || '').trim();
+  const action = (params.get('action') || '').trim();
+  if (!rawView && !action) return;
+  if (!triggerNav || !getState().unlocked) return;
 
+  params.delete('view');
+  params.delete('action');
+  const rem = params.toString();
+  history.replaceState(null, '', location.pathname + location.search + (rem ? `#${rem}` : ''));
+
+  const mappedView = rawView === 'cat:passkeys' ? 'cat:passkey' : rawView;
   if (
-    reqView === 'watchtower' ||
-    reqView === 'totp' ||
-    reqView === 'favorites' ||
-    reqView === 'cat:passkeys' ||
-    reqView === 'all'
+    mappedView === 'all' ||
+    mappedView === 'favorites' ||
+    mappedView === 'watchtower' ||
+    mappedView === 'totp' ||
+    mappedView === 'archive' ||
+    mappedView === 'trash' ||
+    mappedView.startsWith('cat:')
   ) {
-    pendingLaunchView = reqView;
+    await switchView(mappedView);
   }
-  if (reqAction === 'generate' || reqAction === 'new-login' || reqAction === 'new-note') {
-    pendingLaunchAction = reqAction;
-  }
-  if (token || reqView || reqAction) {
-    history.replaceState(null, '', '/');
-  }
-  if (token) {
-    try {
-      await api.authenticateToken(token);
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  }
-  if (triggerNav && !els.vaultShell.hidden) {
-    if (pendingLaunchView) {
-      const nextView = pendingLaunchView;
-      pendingLaunchView = null;
-      await switchView(nextView);
-    }
-    if (pendingLaunchAction) {
-      const nextAct = pendingLaunchAction;
-      pendingLaunchAction = null;
-      if (nextAct === 'generate') openGeneratorDialog();
-      else if (nextAct === 'new-login') openAddDialog(null, 'login');
-      else if (nextAct === 'new-note') openAddDialog(null, 'note');
-    }
+
+  if (action === 'generator' || action === 'generate') openGeneratorDialog();
+  else if (action === 'new' || action === 'new-login') await openInPlaceEditor('create', null, 'login');
+  else if (action === 'new-note') await openInPlaceEditor('create', null, 'note');
+  else if (action === 'import') openTransferDialog('import');
+  else if (action === 'export') openTransferDialog('export');
+  else if (!rawView) {
+    if (action === 'watchtower') await switchView('watchtower');
+    else if (action === 'totp') await switchView('totp');
   }
 }
 
-async function bootstrap() {
-  initThemeUI();
-  installDialogPolyfills();
-  renderEmptyInspector(els.inspectorEmpty);
-  presence.connect();
-  window.addEventListener('hashchange', () => {
-    void consumeHashDirectives(true);
+function wireEvents() {
+  window.addEventListener('resize', syncMobileSidebarInert);
+  els.openSidebarBtn.addEventListener('click', () => {
+    setState({ sidebarOpen: !getState().sidebarOpen });
+    syncMobileSidebarInert();
   });
-  await consumeHashDirectives(false);
+  els.sidebarScrim.addEventListener('click', () => closeMobileSidebar(true));
+
+  els.searchForm.addEventListener('submit', (e) => e.preventDefault());
+  els.searchQuery.addEventListener('input', () => {
+    const val = els.searchQuery.value;
+    els.clearSearchBtn.hidden = !val;
+    setState({ searchQuery: val });
+    if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = setTimeout(() => {
+      if (getState().activeNav === 'watchtower' || getState().activeNav === 'totp') {
+        void switchView('all');
+      } else {
+        applyFilters();
+        renderEntriesList();
+      }
+    }, 110);
+  });
+  els.clearSearchBtn.addEventListener('click', () => {
+    els.searchQuery.value = '';
+    els.clearSearchBtn.hidden = true;
+    setState({ searchQuery: '' });
+    applyFilters();
+    renderEntriesList();
+    els.searchQuery.focus();
+  });
+
+  els.openPaletteBtn.addEventListener('click', () => paletteApi?.open('all'));
+  els.clearClipboardBtn.addEventListener('click', () => void clearClipboardNow());
+  els.addEntryBtn.addEventListener('click', () => void openInPlaceEditor('create', null, 'login'));
+  els.addMenuTrigger.addEventListener('click', () => {
+    positionAnchoredPopover(els.addMenuTrigger, els.addTypeMenu, { align: 'end', useCssAnchor: true });
+  });
+  els.addTypeMenu.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-create-kind]');
+    if (!btn) return;
+    try {
+      els.addTypeMenu.hidePopover();
+    } catch {}
+    void openInPlaceEditor('create', null, btn.dataset.createKind);
+  });
+  els.lockBtn.addEventListener('click', () => void lockVaultNow());
+
+  // List arrow-key navigation
+  els.entriesList.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    const { filteredEntries, selectedId } = getState();
+    if (!filteredEntries.length) return;
+    const curIdx = filteredEntries.findIndex((item) => item.id === selectedId);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      const next = filteredEntries[Math.min(filteredEntries.length - 1, Math.max(0, curIdx + 1))];
+      if (next) {
+        void selectEntry(next.id);
+        els.entriesList.querySelector(`.entry-row[data-id="${next.id}"]`)?.focus();
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      const prev = filteredEntries[Math.max(0, curIdx - 1)];
+      if (prev) {
+        void selectEntry(prev.id);
+        els.entriesList.querySelector(`.entry-row[data-id="${prev.id}"]`)?.focus();
+      }
+    }
+  });
+
+  // Delete confirmation dialog
+  els.confirmDeleteBtn.addEventListener('click', async () => {
+    if (!pendingDeleteId) return;
+    els.confirmDeleteBtn.disabled = true;
+    showDialogError(els.deleteError, '');
+    try {
+      const res = await api.deleteEntry(pendingDeleteId);
+      updateLatency(res.elapsedUs);
+      els.deleteDialog.close();
+      await loadEntries(true);
+      void ensureAuditLoaded(true);
+      showToast('Item permanently deleted from vault.', 'info');
+    } catch (err) {
+      showDialogError(els.deleteError, err.message || 'Delete failed');
+    } finally {
+      els.confirmDeleteBtn.disabled = false;
+    }
+  });
+
+  // Close-dialog delegate buttons
+  document.addEventListener('click', (e) => {
+    const closeTarget = e.target.closest('[data-close-dialog]');
+    if (closeTarget) {
+      const dlg = byId(closeTarget.dataset.closeDialog);
+      if (dlg?.open) dlg.close();
+    }
+  });
+
+  // QR URI copy
+  els.qrCopyUriBtn.addEventListener('click', () => {
+    if (currentQrUri) void fallbackBrowserCopy(currentQrUri, '2FA setup URI');
+  });
+
+  // Generator controls
+  els.genDialog.querySelectorAll('[data-gen-mode]').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const m = tab.dataset.genMode;
+      els.genDialog.querySelectorAll('[data-gen-mode]').forEach((b) => {
+        b.setAttribute('aria-selected', b === tab ? 'true' : 'false');
+        b.classList.toggle('active', b === tab);
+      });
+      els.genOptsPassword.hidden = m !== 'password';
+      els.genOptsPassphrase.hidden = m !== 'passphrase';
+      els.genOptsPin.hidden = m !== 'pin';
+      void runGeneratorPreview(m);
+    });
+  });
+  [
+    [els.genPwLen, els.genPwLenVal],
+    [els.genPpWords, els.genPpWordsVal],
+    [els.genPinLen, els.genPinLenVal],
+  ].forEach(([slider, valEl]) => {
+    slider?.addEventListener('input', () => {
+      valEl.textContent = slider.value;
+      syncSliderVisual(slider);
+      void runGeneratorPreview(genMode);
+    });
+  });
+  [els.genOptUpper, els.genOptLower, els.genOptDigits, els.genOptSymbols, els.genOptNoAmbig, els.genPpSep, els.genPpCap, els.genPpNum]
+    .forEach((ctrl) => ctrl?.addEventListener('change', () => void runGeneratorPreview(genMode)));
+  els.genRegenerateBtn.addEventListener('click', () => void runGeneratorPreview(genMode));
+  els.genCopyBtn.addEventListener('click', async () => {
+    if (!lastGeneratedSecret) return;
+    await fallbackBrowserCopy(lastGeneratedSecret, 'generated password');
+  });
+
+  // Transfer dialog
+  els.transferDialog.querySelectorAll('[data-xfer-tab]').forEach((tab) => {
+    tab.addEventListener('click', () => openTransferDialog(tab.dataset.xferTab));
+  });
+  els.exportFormat.addEventListener('change', syncExportFormatUI);
+  els.exportForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.exportError, '');
+    els.exportSubmitBtn.disabled = true;
+    try {
+      const { blob, filename, exported, elapsedUs } = await api.exportVault(
+        els.exportFormat.value,
+        els.exportPassword.value,
+        Boolean(els.exportConsent?.checked)
+      );
+      updateLatency(elapsedUs);
+      const url = URL.createObjectURL(blob);
+      const a = el('a', { href: url, download: filename });
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      els.exportPassword.value = '';
+      showToast(`Exported ${exported} item(s) to ${filename}.`, 'success');
+    } catch (err) {
+      showDialogError(els.exportError, err.message || 'Export failed');
+    } finally {
+      els.exportSubmitBtn.disabled = false;
+    }
+  });
+
+  els.importForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.importError, '');
+    els.importResult.hidden = true;
+    const file = els.importFile.files?.[0];
+    if (!file) return;
+    els.importSubmitBtn.disabled = true;
+    try {
+      const fd = new FormData();
+      fd.set('file', file);
+      fd.set('format', els.importFormat.value);
+      if (els.importPassword.value) fd.set('password', els.importPassword.value);
+      const res = await api.importVault(fd);
+      updateLatency(res.elapsedUs);
+      els.importPassword.value = '';
+      els.importResult.textContent = `Imported ${res.imported} item(s), skipped ${res.skipped} duplicate(s) (${res.format}).`;
+      els.importResult.hidden = false;
+      await loadEntries(true);
+      void ensureAuditLoaded(true);
+    } catch (err) {
+      if (err.data?.needsPassword && err.data?.detectedFormat) {
+        els.importFormat.value = err.data.detectedFormat;
+        showDialogError(els.importError, err.data.error);
+        els.importPassword.focus();
+      } else {
+        showDialogError(els.importError, err.message || 'Import failed');
+      }
+    } finally {
+      els.importSubmitBtn.disabled = false;
+    }
+  });
+
+  // Emergency Kit & Keyslots
+  els.ksScheme.addEventListener('change', () => {
+    els.ksCustomRow.hidden = els.ksScheme.value !== 'custom';
+  });
+  els.keyslotCreateForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.emergencyError, '');
+    const scheme = els.ksScheme.value;
+    let threshold = 2;
+    let shares = 3;
+    if (scheme === 'recovery') { threshold = 1; shares = 1; }
+    else if (scheme === '2of3') { threshold = 2; shares = 3; }
+    else if (scheme === '3of5') { threshold = 3; shares = 5; }
+    else {
+      threshold = Number(els.ksThreshold.value || 2);
+      shares = Number(els.ksShares.value || 3);
+    }
+    els.ksCreateBtn.disabled = true;
+    try {
+      const res = await api.createKeyslot({
+        threshold,
+        shares,
+        label: els.ksLabel.value.trim(),
+      });
+      updateLatency(res.elapsedUs);
+      els.ksGeneratedTitle.textContent = `${res.label} (${res.threshold}-of-${res.shares})`;
+      clear(els.ksSecretsList);
+      clear(els.printKitArea);
+      els.printKitArea.append(
+        el('h1', { textContent: `Lockfast Emergency Recovery Kit · ${res.label}` }),
+        el('p', { textContent: `Scheme: ${res.threshold}-of-${res.shares} · Created ${new Date().toISOString()}` })
+      );
+      (res.secrets || []).forEach((s, idx) => {
+        els.ksSecretsList.appendChild(
+          el(
+            'div',
+            { className: 'ks-secret-row' },
+            el('code', { className: 'mono-text', textContent: s }),
+            el('button', { type: 'button', className: 'btn btn-ghost btn-xs', textContent: 'Copy', onClick: () => void fallbackBrowserCopy(s, `Share #${idx + 1}`) })
+          )
+        );
+        els.printKitArea.appendChild(el('p', { className: 'mono-text', textContent: `Share ${idx + 1}: ${s}` }));
+      });
+      els.ksGeneratedBox.hidden = false;
+      els.ksLabel.value = '';
+      await refreshKeyslotsTable();
+    } catch (err) {
+      showDialogError(els.emergencyError, err.message || 'Failed minting keyslot');
+    } finally {
+      els.ksCreateBtn.disabled = false;
+    }
+  });
+  els.ksPrintBtn.addEventListener('click', () => window.print());
+
+  els.rotateDekForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.emergencyError, '');
+    els.rotateDekBtn.disabled = true;
+    try {
+      const res = await api.rotateDek(els.rotateDekPw.value);
+      updateLatency(res.elapsedUs);
+      els.rotateDekPw.value = '';
+      els.ksGeneratedBox.hidden = true;
+      await refreshKeyslotsTable();
+      showToast('Vault DEK rotated & old keyslots revoked.', 'success');
+    } catch (err) {
+      showDialogError(els.emergencyError, err.message || 'DEK rotation failed');
+    } finally {
+      els.rotateDekBtn.disabled = false;
+    }
+  });
+
+  // Vault Create Form
+  els.vaultCreateForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.vaultCreateError, '');
+    if (els.vaultCreatePw.value !== els.vaultCreateConfirm.value) {
+      showDialogError(els.vaultCreateError, 'Passwords do not match');
+      return;
+    }
+    const name = els.vaultCreateName.value.trim();
+    const pw = els.vaultCreatePw.value;
+    try {
+      const res = await api.createNamedVault(name, pw);
+      updateLatency(res.elapsedUs);
+      els.vaultCreatePw.value = '';
+      els.vaultCreateConfirm.value = '';
+      els.vaultCreateDialog.close();
+      await refreshState();
+      showToast(`Created & unlocked vault "${res.filename}"`, 'success');
+    } catch (err) {
+      showDialogError(els.vaultCreateError, err.message || 'Vault creation failed');
+    }
+  });
+
+  // Settings
+  els.settingsDialog.querySelectorAll('.theme-opt').forEach((btn) => {
+    btn.addEventListener('click', () => applyThemePreference(btn.dataset.themeVal));
+  });
+  els.settingsDialog.querySelectorAll('.density-opt').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      applyDensityPreference(btn.dataset.densityVal);
+      void persistVaultPrefs({ density: btn.dataset.densityVal });
+    });
+  });
+  els.autoLockToggle.addEventListener('change', async () => {
+    try {
+      await api.updateSettings({ autoLockOnExit: els.autoLockToggle.checked });
+      setState((s) => ({ status: { ...(s.status || {}), autoLockOnExit: els.autoLockToggle.checked } }));
+    } catch (err) {
+      showDialogError(els.settingsError, err.message);
+    }
+  });
+  els.idleLockSelect.addEventListener('change', () => {
+    const sec = Number(els.idleLockSelect.value || 0);
+    saveIdlePreference(sec);
+    setState({ idleTimeoutSec: sec });
+    startIdleTimer();
+    void persistVaultPrefs({ idleTimeoutSec: sec });
+  });
+  els.masterForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.masterFormError, '');
+    if (els.newMasterPw.value !== els.confirmMasterPw.value) {
+      showDialogError(els.masterFormError, 'New passwords do not match');
+      return;
+    }
+    els.masterSaveBtn.disabled = true;
+    try {
+      const res = await api.changeMasterPassword(els.curMasterPw.value, els.newMasterPw.value);
+      updateLatency(res.elapsedUs);
+      els.curMasterPw.value = '';
+      els.newMasterPw.value = '';
+      els.confirmMasterPw.value = '';
+      showToast('Master password updated across Argon2id slot.', 'success');
+    } catch (err) {
+      showDialogError(els.masterFormError, err.message || 'Password change failed');
+    } finally {
+      els.masterSaveBtn.disabled = false;
+    }
+  });
+
+  // Global keyboard shortcuts & activity clock
+  const bumpActivity = () => setState({ lastActivityAt: Date.now() });
+  ['pointerdown', 'keydown', 'scroll'].forEach((ev) => window.addEventListener(ev, bumpActivity, { passive: true }));
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && getState().unlocked) {
+      const { idleTimeoutSec, lastActivityAt } = getState();
+      if (idleTimeoutSec > 0 && (Date.now() - lastActivityAt) >= idleTimeoutSec * 1000) {
+        void lockVaultNow('Vault auto-locked after browser inactivity timeout.');
+        return;
+      }
+      void api.fetchStatus().then((st) => {
+        if (!st.unlocked) handleExternalLockDetected();
+      }).catch(() => {});
+      if (getState().activeNav === 'totp') void loadTotpDashboard();
+      else if (getState().inspectedEntry?.hasTotp) startTotpCountdown();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.isComposing) return;
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      paletteApi?.open('all');
+      return;
+    }
+    if (document.querySelector('dialog[open]')) return;
+    if (!getState().unlocked) return;
+
+    const tag = document.activeElement?.tagName;
+    const isTyping = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable;
+    if (isTyping) {
+      if (e.key === 'Escape' && document.activeElement === els.searchQuery && els.searchQuery.value) {
+        els.clearSearchBtn.click();
+      }
+      return;
+    }
+
+    if (e.key === '/' || (mod && e.key.toLowerCase() === 'f')) {
+      e.preventDefault();
+      els.searchQuery.focus();
+    } else if (e.key === '?') {
+      e.preventDefault();
+      els.helpDialog.showModal();
+    } else if (e.key === 'a' && !mod && !getState().composerOpen) {
+      e.preventDefault();
+      void openInPlaceEditor('create', null, 'login');
+    } else if (e.key === 'e' && !mod && getState().inspectedEntry && !getState().composerOpen) {
+      e.preventDefault();
+      void openInPlaceEditor('edit', getState().inspectedEntry);
+    } else if (e.key === 'f' && !mod && getState().inspectedEntry && !getState().composerOpen) {
+      e.preventDefault();
+      const ent = getState().inspectedEntry;
+      void toggleFavoriteForId(ent.id, !ent.favorite);
+    } else if (e.key === 'c' && !mod && getState().inspectedEntry && !getState().composerOpen) {
+      e.preventDefault();
+      void copySpecificEntryField(getState().inspectedEntry.id, 'password', null);
+    } else if (e.key === 'L' && !mod && e.shiftKey) {
+      e.preventDefault();
+      void lockVaultNow();
+    }
+  });
+}
+
+/* ---------------- Bootstrap ---------------- */
+
+async function bootstrap() {
+  applyThemePreference(loadStoredTheme());
+  applyDensityPreference(loadDensity());
+  setState({
+    sortBy: loadSortBy(),
+    sortDir: loadSortDir(),
+    idleTimeoutSec: loadIdlePreference(),
+  });
+  syncMobileSidebarInert();
+
+  paletteApi = initQuickAccess({
+    dialog: els.paletteDialog,
+    getEntries: () => getState().entries,
+    getAuditMap: () => getState().auditMap,
+    getTotpMap: () => new Map((getState().totpItems || []).map((t) => [t.id, t])),
+    isUnlocked: () => getState().unlocked,
+    onSelectEntry: (id) => {
+      setState({ selectedId: id });
+      void switchView('all');
+    },
+    onCopyEntryField: (id, field) => void copySpecificEntryField(id, field, null),
+    onAction: (action) => {
+      if (action === 'toggle-theme') {
+        const cur = getState().theme;
+        applyThemePreference(cur === 'dark' ? 'light' : cur === 'light' ? 'auto' : 'dark');
+      } else if (action === 'open-generator') openGeneratorDialog();
+      else if (action === 'open-help') els.helpDialog.showModal();
+      else if (action === 'new-login') void openInPlaceEditor('create', null, 'login');
+      else if (action === 'new-note') void openInPlaceEditor('create', null, 'note');
+      else if (action === 'open-watchtower') void switchView('watchtower');
+      else if (action === 'open-totp') void switchView('totp');
+      else if (action === 'open-transfer') openTransferDialog('export');
+      else if (action === 'open-emergency') openEmergencyDialog();
+      else if (action === 'open-settings') openSettingsDialog();
+      else if (action === 'lock-vault') void lockVaultNow();
+    },
+  });
+
+  wireEvents();
+  await consumeHashToken();
+
+  const presence = api.createPresenceClient({
+    onAuthExpired: () => {
+      handleExternalLockDetected();
+    },
+    onSync: (msg) => {
+      if (msg?.type !== 'status') return;
+      if (msg.unlocked === false && getState().unlocked) {
+        handleExternalLockDetected();
+      } else if (msg.reason === 'vault-switched' || (msg.unlocked === true && !getState().unlocked)) {
+        void refreshState();
+      }
+    },
+  });
+  presence.connect();
+
   await refreshState();
 }
 

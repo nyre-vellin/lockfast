@@ -252,6 +252,17 @@ static JsonExportFormat probe_json_buf(const uint8_t *buf,
     }
 }
 
+JsonExportFormat transfer_probe_json_buf(const uint8_t *buf,
+                                         size_t len,
+                                         char *err_buf,
+                                         size_t err_cap) {
+    if (!buf || len == 0U || len > TRANSFER_JSON_MAX_FILE_LEN) {
+        transfer_int_set_err(err_buf, err_cap, "Invalid JSON input buffer.");
+        return JSON_FMT_UNKNOWN;
+    }
+    return probe_json_buf(buf, len, err_buf, err_cap);
+}
+
 JsonExportFormat transfer_probe_json_file(const char *in_path,
                                           char *err_buf,
                                           size_t err_cap) {
@@ -1583,6 +1594,68 @@ static bool serialize_proton_json_locked(sqlite3 *db,
     return true;
 }
 
+bool transfer_export_proton_json_buf(sqlite3 *db,
+                                     const uint8_t dek[VAULT_KEY_LEN],
+                                     uint8_t **out_buf,
+                                     size_t *out_len,
+                                     size_t *out_exported_count,
+                                     char *err_buf,
+                                     size_t err_cap) {
+    if (!db || !dek || !out_buf || !out_len) {
+        transfer_int_set_err(err_buf, err_cap, "Invalid Proton Pass JSON export arguments.");
+        return false;
+    }
+    *out_buf = NULL;
+    *out_len = 0U;
+    if (out_exported_count) {
+        *out_exported_count = 0U;
+    }
+    size_t count = 0U;
+    if (!serialize_proton_json_locked(db, dek, out_buf, out_len, &count, err_buf, err_cap)) {
+        return false;
+    }
+    if (out_exported_count) {
+        *out_exported_count = count;
+    }
+    return true;
+}
+
+bool transfer_export_proton_zip_buf(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    uint8_t **out_buf,
+                                    size_t *out_len,
+                                    size_t *out_exported_count,
+                                    char *err_buf,
+                                    size_t err_cap) {
+    if (!db || !dek || !out_buf || !out_len) {
+        transfer_int_set_err(err_buf, err_cap, "Invalid Proton Pass ZIP export arguments.");
+        return false;
+    }
+    *out_buf = NULL;
+    *out_len = 0U;
+    if (out_exported_count) {
+        *out_exported_count = 0U;
+    }
+    uint8_t *json_buf = NULL;
+    size_t json_len = 0U;
+    size_t count = 0U;
+    if (!serialize_proton_json_locked(db, dek, &json_buf, &json_len, &count, err_buf, err_cap)) {
+        return false;
+    }
+    bool zok = zip_build_single_store_locked("Proton Pass/data.json",
+                                             json_buf,
+                                             json_len,
+                                             out_buf,
+                                             out_len,
+                                             err_buf,
+                                             err_cap);
+    lockfast_secret_free(json_buf);
+    if (zok && out_exported_count) {
+        *out_exported_count = count;
+    }
+    return zok;
+}
+
 bool transfer_export_proton_json(sqlite3 *db,
                                  const uint8_t dek[VAULT_KEY_LEN],
                                  const char *out_path,
@@ -1600,7 +1673,7 @@ bool transfer_export_proton_json(sqlite3 *db,
     uint8_t *json_buf = NULL;
     size_t json_len = 0U;
     size_t count = 0U;
-    if (!serialize_proton_json_locked(db, dek, &json_buf, &json_len, &count, err_buf, err_cap)) {
+    if (!transfer_export_proton_json_buf(db, dek, &json_buf, &json_len, &count, err_buf, err_cap)) {
         return false;
     }
 
@@ -1661,6 +1734,26 @@ bool transfer_export_proton_zip(sqlite3 *db,
 
 /* ---------------- Proton Pass PGP / PGP-ZIP Bridge ---------------- */
 
+ProtonZipKind transfer_probe_proton_zip_buf(const uint8_t *buf,
+                                            size_t len,
+                                            char *err_buf,
+                                            size_t err_cap) {
+    if (!buf || len == 0U || len > TRANSFER_JSON_MAX_FILE_LEN) {
+        transfer_int_set_err(err_buf, err_cap, "Invalid Proton Pass ZIP buffer.");
+        return PROTON_ZIP_INVALID;
+    }
+    if (zip_has_entry(buf, len, "Proton Pass/data.pgp", "/data.pgp")) {
+        return PROTON_ZIP_PGP;
+    }
+    if (zip_has_entry(buf, len, "Proton Pass/data.json", "/data.json")) {
+        return PROTON_ZIP_PLAINTEXT;
+    }
+    transfer_int_set_err(err_buf,
+                         err_cap,
+                         "ZIP archive does not contain Proton Pass data.pgp or data.json.");
+    return PROTON_ZIP_INVALID;
+}
+
 ProtonZipKind transfer_probe_proton_zip_file(const char *in_path,
                                              char *err_buf,
                                              size_t err_cap) {
@@ -1680,17 +1773,7 @@ ProtonZipKind transfer_probe_proton_zip_file(const char *in_path,
         return PROTON_ZIP_INVALID;
     }
 
-    ProtonZipKind kind = PROTON_ZIP_INVALID;
-    if (zip_has_entry(raw, raw_len, "Proton Pass/data.pgp", "/data.pgp")) {
-        kind = PROTON_ZIP_PGP;
-    } else if (zip_has_entry(raw, raw_len, "Proton Pass/data.json", "/data.json")) {
-        kind = PROTON_ZIP_PLAINTEXT;
-    } else {
-        transfer_int_set_err(err_buf,
-                             err_cap,
-                             "ZIP archive does not contain Proton Pass data.pgp or data.json.");
-    }
-
+    ProtonZipKind kind = transfer_probe_proton_zip_buf(raw, raw_len, err_buf, err_cap);
     lockfast_secret_free(raw);
     return kind;
 }
@@ -1905,6 +1988,72 @@ static bool serialize_proton_pgp_armored(sqlite3 *db,
         *out_count = count;
     }
     return true;
+}
+
+bool transfer_export_proton_pgp_buf(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const char *pgp_password,
+                                    bool zip_container,
+                                    uint8_t **out_buf,
+                                    size_t *out_len,
+                                    size_t *out_exported_count,
+                                    char *err_buf,
+                                    size_t err_cap) {
+    if (!db || !dek || !pgp_password || pgp_password[0] == '\0' || !out_buf || !out_len) {
+        transfer_int_set_err(err_buf,
+                             err_cap,
+                             zip_container ? "Invalid Proton Pass PGP ZIP export arguments."
+                                           : "Invalid Proton Pass PGP export arguments.");
+        return false;
+    }
+    *out_buf = NULL;
+    *out_len = 0U;
+    if (out_exported_count) {
+        *out_exported_count = 0U;
+    }
+
+    char *armored = NULL;
+    size_t armored_len = 0U;
+    size_t count = 0U;
+    if (!serialize_proton_pgp_armored(db,
+                                      dek,
+                                      pgp_password,
+                                      &armored,
+                                      &armored_len,
+                                      &count,
+                                      err_buf,
+                                      err_cap)) {
+        return false;
+    }
+
+    bool ok = false;
+    if (zip_container) {
+        ok = zip_build_single_store_locked("Proton Pass/data.pgp",
+                                           (const uint8_t *)armored,
+                                           armored_len,
+                                           out_buf,
+                                           out_len,
+                                           err_buf,
+                                           err_cap);
+    } else {
+        uint8_t *buf = sodium_malloc(armored_len + 1U);
+        if (!buf) {
+            transfer_int_set_err(err_buf, err_cap, "Out of locked memory for PGP export.");
+        } else {
+            memcpy(buf, armored, armored_len);
+            buf[armored_len] = 0U;
+            *out_buf = buf;
+            *out_len = armored_len;
+            ok = true;
+        }
+    }
+
+    crypto_wipe(armored, armored_len);
+    free(armored);
+    if (ok && out_exported_count) {
+        *out_exported_count = count;
+    }
+    return ok;
 }
 
 static bool export_proton_pgp_common(sqlite3 *db,

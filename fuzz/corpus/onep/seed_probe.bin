@@ -1,0 +1,1 @@
+{"attrs":{"version":"1"},"accounts":[{"attrs":{"name":"Acct"},"vaults":[{"attrs":{"name":"Personal"},"items":[{"uuid":"u1","favIndex":1,"categoryUuid":"001","overview":{"title":"T","url":"https://x.test","tags":["t1"]},"details":{"loginFields":[{"designation":"username","value":"alice"},{"designation":"password","value":"pw"}],"notesPlain":"line1\nline2"}}]}]}]}

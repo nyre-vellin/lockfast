@@ -19,31 +19,36 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc make libsodium-dev libsqlite3-dev
+          sudo apt-get install -y gcc make libsodium-dev libsqlite3-dev python3-cryptography
 
-      - name: Build release binary
-        run: make
+      - name: Build release binaries
+        run: make -j4 all tui agent web
 
-      - name: Build TUI release binary
-        run: make tui
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
 
-      - name: Build agent release binary
-        run: make agent
+      - name: Check browser bundles, static checks, and exercise local vault service
+        run: |
+          make web-ui-check
+          git diff --exit-code -- web/public/app.js web/public/styles.css
+          make web-check
+          bun test tests/test_web_api.test.js
+          python3 tests/test_web_workflows.py
 
-      - name: Build Web C11 bridge binary
-        run: make web
+      - name: Build debug binaries
+        run: make -j4 debug tui-debug agent-debug
 
-      - name: Build debug binary
-        run: make debug
+      - name: Run C test suite and differential crypto checks
+        run: |
+          make test
+          make test-crypto-diff
 
-      - name: Build TUI debug binary
-        run: make tui-debug
-
-      - name: Build agent debug binary
-        run: make agent-debug
-
-      - name: Run test suite
-        run: make test
+      - name: Generate SBOM and redacted diagnostics
+        run: |
+          make sbom
+          test -s build/lockfast-sbom.cdx.json
+          make diagnostics
 
       - name: Install Clang for libFuzzer
         run: |

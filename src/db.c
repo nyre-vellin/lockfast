@@ -13,11 +13,399 @@
 #else
 #include <fcntl.h>
 #include <pwd.h>
+#include <stdatomic.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif
+
+static bool verify_ancestor_symlinks(const char *dir_path, uid_t uid, bool log_errors) {
+    if (!dir_path || dir_path[0] == '\0') return false;
+    size_t len = strlen(dir_path);
+    if (len >= PATH_MAX) return false;
+    char buf[PATH_MAX];
+    memcpy(buf, dir_path, len + 1U);
+    while (len > 1U && buf[len - 1U] == '/') {
+        buf[--len] = '\0';
+    }
+    for (size_t i = 1U; i <= len; i++) {
+        if (buf[i] == '/' || buf[i] == '\0') {
+            char saved = buf[i];
+            buf[i] = '\0';
+            struct stat anc_st;
+            if (lstat(buf, &anc_st) == 0 && S_ISLNK(anc_st.st_mode) && anc_st.st_uid == uid) {
+                if (log_errors) {
+                    fprintf(stderr, "Refusing user-owned symlink path component '%s'.\n", buf);
+                }
+                return false;
+            }
+            buf[i] = saved;
+        }
+    }
+    return true;
+}
+
+static bool open_parent_dir_secure(const char *path,
+                                   int *out_dir_fd,
+                                   const char **out_filename,
+                                   bool log_errors) {
+    if (!path || path[0] == '\0' || !out_dir_fd || !out_filename) return false;
+    *out_dir_fd = -1;
+    *out_filename = NULL;
+
+    const char *slash = strrchr(path, '/');
+    const char *filename = path;
+    char dir_buf[PATH_MAX];
+    const char *dir_path = ".";
+
+    if (slash) {
+        filename = slash + 1;
+        if (filename[0] == '\0' || strcmp(filename, ".") == 0 || strcmp(filename, "..") == 0) {
+            if (log_errors) fprintf(stderr, "Invalid vault file path '%s'.\n", path);
+            return false;
+        }
+        size_t dir_len = (size_t)(slash - path);
+        if (dir_len == 0U) {
+            dir_path = "/";
+        } else {
+            if (dir_len >= sizeof(dir_buf)) {
+                if (log_errors) fprintf(stderr, "Vault directory path too long: '%s'.\n", path);
+                return false;
+            }
+            memcpy(dir_buf, path, dir_len);
+            dir_buf[dir_len] = '\0';
+            dir_path = dir_buf;
+        }
+    } else if (strcmp(filename, ".") == 0 || strcmp(filename, "..") == 0) {
+        if (log_errors) fprintf(stderr, "Invalid vault file path '%s'.\n", path);
+        return false;
+    }
+
+    uid_t uid = getuid();
+    gid_t gid = getgid();
+    if (!verify_ancestor_symlinks(dir_path, uid, log_errors)) {
+        return false;
+    }
+
+    int dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir_fd < 0) {
+        if (log_errors) {
+            fprintf(stderr, "Failed to open vault directory '%s': %s\n", dir_path, strerror(errno));
+        }
+        return false;
+    }
+
+    struct stat dir_st;
+    if (fstat(dir_fd, &dir_st) != 0) {
+        if (log_errors) {
+            fprintf(stderr, "Failed to stat vault directory '%s': %s\n", dir_path, strerror(errno));
+        }
+        close(dir_fd);
+        return false;
+    }
+    if (!S_ISDIR(dir_st.st_mode)) {
+        if (log_errors) fprintf(stderr, "Vault parent '%s' is not a directory.\n", dir_path);
+        close(dir_fd);
+        return false;
+    }
+    if (dir_st.st_uid != uid) {
+        if (log_errors) {
+            fprintf(stderr, "Vault directory '%s' is not owned by the current user.\n", dir_path);
+        }
+        close(dir_fd);
+        return false;
+    }
+    if ((dir_st.st_mode & S_IWOTH) != 0 ||
+        ((dir_st.st_mode & S_IWGRP) != 0 && dir_st.st_gid != gid)) {
+        if (log_errors) {
+            fprintf(stderr, "Refusing writable vault directory '%s'.\n", dir_path);
+        }
+        close(dir_fd);
+        return false;
+    }
+
+    *out_dir_fd = dir_fd;
+    *out_filename = filename;
+    return true;
+}
+
+static bool verify_regular_and_chmod(int dir_fd,
+                                     const char *filename,
+                                     bool has_expected_id,
+                                     dev_t expected_dev,
+                                     ino_t expected_ino,
+                                     bool log_errors,
+                                     const char *full_path) {
+    struct stat st;
+    if (fstatat(dir_fd, filename, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (log_errors) {
+            fprintf(stderr, "Failed to stat vault file '%s': %s\n", full_path, strerror(errno));
+        }
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        if (log_errors) fprintf(stderr, "Vault path '%s' is not a regular file.\n", full_path);
+        return false;
+    }
+    if (st.st_uid != getuid()) {
+        if (log_errors) {
+            fprintf(stderr, "Vault file '%s' is not owned by the current user.\n", full_path);
+        }
+        return false;
+    }
+    if (has_expected_id && (st.st_dev != expected_dev || st.st_ino != expected_ino)) {
+        if (log_errors) {
+            fprintf(stderr, "Vault file '%s' changed identity during open.\n", full_path);
+        }
+        return false;
+    }
+    if ((st.st_mode & 0777) != 0600) {
+        int fd = openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct stat fd_st;
+        bool ok = (fstat(fd, &fd_st) == 0 && S_ISREG(fd_st.st_mode) &&
+                   fd_st.st_dev == st.st_dev && fd_st.st_ino == st.st_ino &&
+                   fchmod(fd, 0600) == 0);
+        close(fd);
+        if (!ok && log_errors) {
+            fprintf(stderr, "Failed to enforce 0600 permissions on '%s': %s\n", full_path, strerror(errno));
+        }
+        return ok;
+    }
+    return true;
+}
+
+typedef struct {
+    const sqlite3_io_methods *orig_methods;
+    sqlite3_io_methods wrapped_methods;
+    char path[PATH_MAX];
+} LockfastFileTail;
+
+static sqlite3_vfs g_lockfast_vfs;
+static size_t g_tail_offset = 0U;
+static atomic_int g_lockfast_vfs_state = 0;
+
+static LockfastFileTail *lockfast_file_tail(sqlite3_file *pFile) {
+    return (LockfastFileTail *)((void *)((char *)pFile + g_tail_offset));
+}
+
+static int lockfast_io_xClose(sqlite3_file *pFile) {
+    LockfastFileTail *tail = lockfast_file_tail(pFile);
+    const sqlite3_io_methods *orig = tail->orig_methods;
+    int (*orig_close)(sqlite3_file *) = orig ? orig->xClose : NULL;
+    pFile->pMethods = orig;
+    if (!orig_close) return SQLITE_OK;
+    return orig_close(pFile);
+}
+
+static int lockfast_io_xShmMap(sqlite3_file *pFile,
+                               int iPg,
+                               int pgsz,
+                               int isWrite,
+                               void volatile **pp) {
+    LockfastFileTail *tail = lockfast_file_tail(pFile);
+    const sqlite3_io_methods *orig = tail->orig_methods;
+    if (!orig || !orig->xShmMap || tail->path[0] == '\0') {
+        return SQLITE_IOERR_SHMMAP;
+    }
+    char shm_path[PATH_MAX];
+    int n = snprintf(shm_path, sizeof(shm_path), "%s-shm", tail->path);
+    if (n < 0 || (size_t)n >= sizeof(shm_path)) return SQLITE_CANTOPEN;
+
+    int dir_fd = -1;
+    const char *base = NULL;
+    if (!open_parent_dir_secure(shm_path, &dir_fd, &base, false)) {
+        return SQLITE_CANTOPEN;
+    }
+    struct stat pre_st;
+    bool had_pre = false;
+    if (fstatat(dir_fd, base, &pre_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(pre_st.st_mode) || pre_st.st_uid != getuid()) {
+            close(dir_fd);
+            return SQLITE_CANTOPEN;
+        }
+        had_pre = true;
+    } else if (errno != ENOENT) {
+        close(dir_fd);
+        return SQLITE_CANTOPEN;
+    }
+
+    int rc = orig->xShmMap(pFile, iPg, pgsz, isWrite, pp);
+    if (rc == SQLITE_OK) {
+        struct stat post_st;
+        if (fstatat(dir_fd, base, &post_st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!verify_regular_and_chmod(dir_fd, base, had_pre,
+                                          pre_st.st_dev, pre_st.st_ino, false, shm_path)) {
+                rc = SQLITE_CANTOPEN;
+            }
+        } else if (errno != ENOENT) {
+            rc = SQLITE_CANTOPEN;
+        }
+    }
+    close(dir_fd);
+    return rc;
+}
+
+static int lockfast_vfs_xOpen(sqlite3_vfs *pVfs,
+                              sqlite3_filename zName,
+                              sqlite3_file *pFile,
+                              int flags,
+                              int *pOutFlags) {
+    sqlite3_vfs *orig_vfs = (sqlite3_vfs *)pVfs->pAppData;
+    if (!orig_vfs || !orig_vfs->xOpen) return SQLITE_CANTOPEN;
+    if (!zName) {
+        return orig_vfs->xOpen(orig_vfs, NULL, pFile, flags, pOutFlags);
+    }
+
+    int dir_fd = -1;
+    const char *base = NULL;
+    if (!open_parent_dir_secure(zName, &dir_fd, &base, false)) {
+        return SQLITE_CANTOPEN;
+    }
+
+    struct stat pre_st;
+    bool had_pre = false;
+    if (fstatat(dir_fd, base, &pre_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(pre_st.st_mode) || pre_st.st_uid != getuid()) {
+            close(dir_fd);
+            return SQLITE_CANTOPEN;
+        }
+        had_pre = true;
+    } else if (errno != ENOENT || (flags & SQLITE_OPEN_CREATE) == 0) {
+        close(dir_fd);
+        return SQLITE_CANTOPEN;
+    }
+
+    int open_flags = flags;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    open_flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
+    int rc = orig_vfs->xOpen(orig_vfs, zName, pFile, open_flags, pOutFlags);
+    if (rc != SQLITE_OK) {
+        close(dir_fd);
+        return rc;
+    }
+
+    if (!verify_regular_and_chmod(dir_fd, base, had_pre,
+                                  pre_st.st_dev, pre_st.st_ino, false, zName)) {
+        if (pFile->pMethods && pFile->pMethods->xClose) {
+            (void)pFile->pMethods->xClose(pFile);
+        }
+        close(dir_fd);
+        return SQLITE_CANTOPEN;
+    }
+
+    if ((flags & SQLITE_OPEN_MAIN_DB) != 0 && pFile->pMethods) {
+        LockfastFileTail *tail = lockfast_file_tail(pFile);
+        memset(tail, 0, sizeof(*tail));
+        size_t zlen = strlen(zName);
+        if (zlen >= sizeof(tail->path)) {
+            if (pFile->pMethods->xClose) {
+                (void)pFile->pMethods->xClose(pFile);
+            }
+            close(dir_fd);
+            return SQLITE_CANTOPEN;
+        }
+        memcpy(tail->path, zName, zlen + 1U);
+        tail->orig_methods = pFile->pMethods;
+        tail->wrapped_methods = *pFile->pMethods;
+        tail->wrapped_methods.xClose = lockfast_io_xClose;
+        if (pFile->pMethods->iVersion >= 2 && pFile->pMethods->xShmMap) {
+            tail->wrapped_methods.xShmMap = lockfast_io_xShmMap;
+        }
+        pFile->pMethods = &tail->wrapped_methods;
+    }
+
+    close(dir_fd);
+    return SQLITE_OK;
+}
+
+static int lockfast_vfs_xDelete(sqlite3_vfs *pVfs, const char *zName, int syncDir) {
+    sqlite3_vfs *orig_vfs = (sqlite3_vfs *)pVfs->pAppData;
+    if (!orig_vfs || !orig_vfs->xDelete || !zName) return SQLITE_IOERR_DELETE;
+
+    int dir_fd = -1;
+    const char *base = NULL;
+    if (!open_parent_dir_secure(zName, &dir_fd, &base, false)) {
+        return SQLITE_IOERR_DELETE;
+    }
+    struct stat st;
+    if (fstatat(dir_fd, base, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        (!S_ISREG(st.st_mode) || st.st_uid != getuid())) {
+        close(dir_fd);
+        return SQLITE_IOERR_DELETE;
+    }
+    close(dir_fd);
+    return orig_vfs->xDelete(orig_vfs, zName, syncDir);
+}
+
+static int lockfast_vfs_xAccess(sqlite3_vfs *pVfs, const char *zName, int flags, int *pResOut) {
+    sqlite3_vfs *orig_vfs = (sqlite3_vfs *)pVfs->pAppData;
+    if (!orig_vfs || !orig_vfs->xAccess || !zName || !pResOut) return SQLITE_CANTOPEN;
+
+    int dir_fd = -1;
+    const char *base = NULL;
+    if (!open_parent_dir_secure(zName, &dir_fd, &base, false)) {
+        *pResOut = 0;
+        return SQLITE_CANTOPEN;
+    }
+    struct stat st;
+    if (fstatat(dir_fd, base, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        (!S_ISREG(st.st_mode) || st.st_uid != getuid())) {
+        close(dir_fd);
+        *pResOut = 0;
+        return SQLITE_CANTOPEN;
+    }
+    close(dir_fd);
+    return orig_vfs->xAccess(orig_vfs, zName, flags, pResOut);
+}
+
+static const char *lockfast_vfs_name(void) {
+    int st = atomic_load(&g_lockfast_vfs_state);
+    if (st == 2) return g_lockfast_vfs.zName;
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&g_lockfast_vfs_state, &expected, 1)) {
+        sqlite3_vfs *orig = sqlite3_vfs_find("unix");
+        if (!orig || orig->szOsFile <= 0) {
+            atomic_store(&g_lockfast_vfs_state, 0);
+            return NULL;
+        }
+        size_t align = _Alignof(LockfastFileTail);
+        g_tail_offset = ((size_t)orig->szOsFile + align - 1U) & ~(align - 1U);
+        g_lockfast_vfs = *orig;
+        g_lockfast_vfs.szOsFile = (int)(g_tail_offset + sizeof(LockfastFileTail));
+        g_lockfast_vfs.zName = "lockfast_unix";
+        g_lockfast_vfs.pAppData = orig;
+        g_lockfast_vfs.xOpen = lockfast_vfs_xOpen;
+        g_lockfast_vfs.xDelete = lockfast_vfs_xDelete;
+        g_lockfast_vfs.xAccess = lockfast_vfs_xAccess;
+        if (sqlite3_vfs_register(&g_lockfast_vfs, 0) != SQLITE_OK) {
+            atomic_store(&g_lockfast_vfs_state, 0);
+            return NULL;
+        }
+        atomic_store(&g_lockfast_vfs_state, 2);
+        return g_lockfast_vfs.zName;
+    }
+    while ((st = atomic_load(&g_lockfast_vfs_state)) == 1) {
+    }
+    return (st == 2) ? g_lockfast_vfs.zName : NULL;
+}
+
+static bool verify_sidecar_if_present(int dir_fd, const char *filename, const char *suffix, const char *full_path) {
+    char side_base[512];
+    int n = snprintf(side_base, sizeof(side_base), "%s%s", filename, suffix);
+    if (n < 0 || (size_t)n >= sizeof(side_base)) return false;
+    struct stat st;
+    if (fstatat(dir_fd, side_base, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+        fprintf(stderr, "Unsafe SQLite sidecar '%s%s'.\n", full_path, suffix);
+        return false;
+    }
+    return verify_regular_and_chmod(dir_fd, side_base, true, st.st_dev, st.st_ino, true, full_path);
+}
 #endif
 
 #define VAULT_FORMAT_VERSION 3
@@ -889,97 +1277,53 @@ static bool unpack_secret(const uint8_t *pt,
                                                                                                                                                                                                                                                                 return true;
                                                                                                                                                                                                                                                                 }
 
-                                                                                                                                                                                                                                                                static bool open_and_verify_vault_file(const char *path) {
-                                                                                                                                                                                                                                                                const char *slash = strrchr(path, '/');
-                                                                                                                                                                                                                                                                const char *filename = path;
-                                                                                                                                                                                                                                                                char *dir_buf = NULL;
-                                                                                                                                                                                                                                                                const char *dir_path = ".";
+static bool open_and_verify_vault_file(const char *path, dev_t *out_dev, ino_t *out_ino) {
+    int dir_fd = -1;
+    const char *filename = NULL;
+    if (!open_parent_dir_secure(path, &dir_fd, &filename, true)) {
+        return false;
+    }
 
-                                                                                                                                                                                                                                                                if (slash) {
-                                                                                                                                                                                                                                                                filename = slash + 1;
-                                                                                                                                                                                                                                                                if (filename[0] == '\0') {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Invalid vault file path '%s'.\n", path);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                size_t dir_len = (size_t)(slash - path);
-                                                                                                                                                                                                                                                                if (dir_len == 0) {
-                                                                                                                                                                                                                                                                dir_path = "/";
-                                                                                                                                                                                                                                                                } else {
-                                                                                                                                                                                                                                                                dir_buf = malloc(dir_len + 1U);
-                                                                                                                                                                                                                                                                if (!dir_buf) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                memcpy(dir_buf, path, dir_len);
-                                                                                                                                                                                                                                                                dir_buf[dir_len] = '\0';
-                                                                                                                                                                                                                                                                dir_path = dir_buf;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                }
+    if (!verify_sidecar_if_present(dir_fd, filename, "-wal", path) ||
+        !verify_sidecar_if_present(dir_fd, filename, "-shm", path) ||
+        !verify_sidecar_if_present(dir_fd, filename, "-journal", path)) {
+        close(dir_fd);
+        return false;
+    }
 
-                                                                                                                                                                                                                                                                int dir_fd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-                                                                                                                                                                                                                                                                if (dir_fd < 0) {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Failed to open vault directory '%s': %s\n", dir_path, strerror(errno));
-                                                                                                                                                                                                                                                                free(dir_buf);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
+    int fd = openat(dir_fd, filename, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    close(dir_fd);
+    if (fd < 0) {
+        fprintf(stderr, "Failed to open vault file '%s': %s\n", path, strerror(errno));
+        return false;
+    }
 
-                                                                                                                                                                                                                                                                struct stat dir_st;
-                                                                                                                                                                                                                                                                if (fstat(dir_fd, &dir_st) != 0) {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Failed to stat vault directory '%s': %s\n", dir_path, strerror(errno));
-                                                                                                                                                                                                                                                                close(dir_fd);
-                                                                                                                                                                                                                                                                free(dir_buf);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                if (!S_ISDIR(dir_st.st_mode)) {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Vault parent '%s' is not a directory.\n", dir_path);
-                                                                                                                                                                                                                                                                close(dir_fd);
-                                                                                                                                                                                                                                                                free(dir_buf);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                if (dir_st.st_uid != getuid()) {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Vault directory '%s' is not owned by the current user.\n", dir_path);
-                                                                                                                                                                                                                                                                close(dir_fd);
-                                                                                                                                                                                                                                                                free(dir_buf);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                if ((dir_st.st_mode & S_IWOTH) != 0) {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Refusing world-writable vault directory '%s'.\n", dir_path);
-                                                                                                                                                                                                                                                                close(dir_fd);
-                                                                                                                                                                                                                                                                free(dir_buf);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                free(dir_buf);
-
-                                                                                                                                                                                                                                                                int fd = openat(dir_fd, filename, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
-                                                                                                                                                                                                                                                                close(dir_fd);
-                                                                                                                                                                                                                                                                if (fd < 0) {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Failed to open vault file '%s': %s\n", path, strerror(errno));
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-
-                                                                                                                                                                                                                                                                struct stat st;
-                                                                                                                                                                                                                                                                if (fstat(fd, &st) != 0) {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Failed to stat vault file '%s': %s\n", path, strerror(errno));
-                                                                                                                                                                                                                                                                close(fd);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                if (!S_ISREG(st.st_mode)) {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Vault path '%s' is not a regular file.\n", path);
-                                                                                                                                                                                                                                                                close(fd);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                if (st.st_uid != getuid()) {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Vault file '%s' is not owned by the current user.\n", path);
-                                                                                                                                                                                                                                                                close(fd);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                if ((st.st_mode & 0777) != 0600 && fchmod(fd, 0600) != 0) {
-                                                                                                                                                                                                                                                                fprintf(stderr, "Failed to enforce 0600 permissions on '%s': %s\n", path, strerror(errno));
-                                                                                                                                                                                                                                                                close(fd);
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                close(fd);
-                                                                                                                                                                                                                                                                return true;
-                                                                                                                                                                                                                                                                }
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        fprintf(stderr, "Failed to stat vault file '%s': %s\n", path, strerror(errno));
+        close(fd);
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, "Vault path '%s' is not a regular file.\n", path);
+        close(fd);
+        return false;
+    }
+    if (st.st_uid != getuid()) {
+        fprintf(stderr, "Vault file '%s' is not owned by the current user.\n", path);
+        close(fd);
+        return false;
+    }
+    if ((st.st_mode & 0777) != 0600 && fchmod(fd, 0600) != 0) {
+        fprintf(stderr, "Failed to enforce 0600 permissions on '%s': %s\n", path, strerror(errno));
+        close(fd);
+        return false;
+    }
+    if (out_dev) *out_dev = st.st_dev;
+    if (out_ino) *out_ino = st.st_ino;
+    close(fd);
+    return true;
+}
                                                                                                                                                                                                                                                                 #else
                                                                                                                                                                                                                                                                 bool db_default_vault_path(char *out_path, size_t cap) {
                                                                                                                                                                                                                                                                 if (!out_path || cap == 0) {
@@ -1006,26 +1350,49 @@ static bool unpack_secret(const uint8_t *pt,
                                                                                                                                                                                                                                                                 }
                                                                                                                                                                                                                                                                 *out_db = NULL;
 
-                                                                                                                                                                                                                                                                bool is_memory = (strcmp(path, ":memory:") == 0);
-                                                                                                                                                                                                                                                                if (!is_memory) {
-                                                                                                                                                                                                                                                                #ifndef _WIN32
-                                                                                                                                                                                                                                                                if (!open_and_verify_vault_file(path)) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                #endif
-                                                                                                                                                                                                                                                                }
+    bool is_memory = (strcmp(path, ":memory:") == 0);
+    const char *vfs_name = NULL;
+#ifndef _WIN32
+    dev_t expected_dev = 0;
+    ino_t expected_ino = 0;
+    if (!is_memory) {
+        vfs_name = lockfast_vfs_name();
+        if (!vfs_name) return false;
+        if (!open_and_verify_vault_file(path, &expected_dev, &expected_ino)) {
+            return false;
+        }
+    }
+#endif
 
-                                                                                                                                                                                                                                                                int flags = is_memory
-                                                                                                                                                                                                                                                                ? (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
-                                                                                                                                                                                                                                                                : SQLITE_OPEN_READWRITE;
+    int flags = is_memory
+        ? (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+        : SQLITE_OPEN_READWRITE;
+#ifdef SQLITE_OPEN_NOFOLLOW
+    if (!is_memory) flags |= SQLITE_OPEN_NOFOLLOW;
+#endif
 
-                                                                                                                                                                                                                                                                sqlite3 *db = NULL;
-                                                                                                                                                                                                                                                                if (sqlite3_open_v2(path, &db, flags, NULL) != SQLITE_OK) {
-                                                                                                                                                                                                                                                                if (db) {
-                                                                                                                                                                                                                                                                sqlite3_close(db);
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(path, &db, flags, vfs_name) != SQLITE_OK) {
+        if (db) {
+            sqlite3_close(db);
+        }
+        return false;
+    }
+
+#ifndef _WIN32
+    if (!is_memory) {
+        int dir_fd = -1;
+        const char *filename = NULL;
+        bool id_ok = open_parent_dir_secure(path, &dir_fd, &filename, true) &&
+                     verify_regular_and_chmod(dir_fd, filename, true,
+                                              expected_dev, expected_ino, true, path);
+        if (dir_fd >= 0) close(dir_fd);
+        if (!id_ok) {
+            sqlite3_close(db);
+            return false;
+        }
+    }
+#endif
 
                                                                                                                                                                                                                                                                 sqlite3_busy_timeout(db, 5000);
 
@@ -1595,55 +1962,54 @@ bool db_change_master_password(sqlite3 *db,
                                                                                                                                                                                                                                                                 return ok;
                                                                                                                                                                                                                                                                 }
 
-                                                                                                                                                                                                                                                                bool db_add_entry(sqlite3 *db,
-                                                                                                                                                                                                                                                                const uint8_t key[VAULT_KEY_LEN],
-                                                                                                                                                                                                                                                                const VaultEntry *entry,
-                                                                                                                                                                                                                                                                int64_t *out_id) {
-                                                                                                                                                                                                                                                                if (!db || !key || !entry) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                if (out_id) {
-                                                                                                                                                                                                                                                                *out_id = 0;
-                                                                                                                                                                                                                                                                }
+bool db_add_entry(sqlite3 *db, const uint8_t key[VAULT_KEY_LEN],
+                  const VaultEntry *entry, int64_t *out_id) {
+    uint8_t uuid[ENTRY_UUID_LEN];
+    randombytes_buf(uuid, sizeof(uuid));
+    return db_insert_entry_with_identity(db, key, entry, uuid, NULL, out_id);
+}
 
-                                                                                                                                                                                                                                                                uint8_t entry_uuid[ENTRY_UUID_LEN];
-                                                                                                                                                                                                                                                                randombytes_buf(entry_uuid, sizeof(entry_uuid));
+bool db_insert_entry_with_identity(sqlite3 *db, const uint8_t key[VAULT_KEY_LEN],
+                                   const VaultEntry *entry, const uint8_t entry_uuid[16],
+                                   const char *created_at, int64_t *out_id) {
+    if (!db || !key || !entry || !entry_uuid) return false;
+    if (out_id) *out_id = 0;
+    uint8_t *meta_blob = NULL;
+    size_t meta_len = 0;
+    uint8_t *sec_blob = NULL;
+    size_t sec_len = 0;
+    if (!encrypt_entry_blobs(key, entry, entry_uuid, &meta_blob, &meta_len, &sec_blob, &sec_len)) {
+        return false;
+    }
 
-                                                                                                                                                                                                                                                                uint8_t *meta_blob = NULL;
-                                                                                                                                                                                                                                                                size_t meta_len = 0;
-                                                                                                                                                                                                                                                                uint8_t *sec_blob = NULL;
-                                                                                                                                                                                                                                                                size_t sec_len = 0;
-                                                                                                                                                                                                                                                                if (!encrypt_entry_blobs(key, entry, entry_uuid, &meta_blob, &meta_len, &sec_blob, &sec_len)) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
+    const char *sql =
+        "INSERT INTO entries (entry_uuid, meta_blob, secret_blob, created_at) VALUES (?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP));";
+    bool cached = false;
+    sqlite3_stmt *stmt = db_stmt_acquire(db, STMT_ADD_ENTRY, sql, &cached);
+    bool ok = false;
+    if (stmt) {
+        if (sqlite3_bind_blob(stmt, 1, entry_uuid, (int)ENTRY_UUID_LEN, SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_bind_blob(stmt, 2, meta_blob, (int)meta_len, SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_bind_blob(stmt, 3, sec_blob, (int)sec_len, SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_bind_text(stmt, 4, created_at, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+            sqlite3_step(stmt) == SQLITE_DONE) {
+            sqlite3_int64 row_id = sqlite3_last_insert_rowid(db);
+            if (row_id > 0) {
+                if (out_id) {
+                    *out_id = (int64_t)row_id;
+                }
+                ok = true;
+            }
+        }
+        db_stmt_release(stmt, cached);
+    }
 
-                                                                                                                                                                                                                                                                const char *sql =
-                                                                                                                                                                                                                                                                "INSERT INTO entries (entry_uuid, meta_blob, secret_blob) VALUES (?, ?, ?);";
-                                                                                                                                                                                                                                                                bool cached = false;
-                                                                                                                                                                                                                                                                sqlite3_stmt *stmt = db_stmt_acquire(db, STMT_ADD_ENTRY, sql, &cached);
-                                                                                                                                                                                                                                                                bool ok = false;
-                                                                                                                                                                                                                                                                if (stmt) {
-                                                                                                                                                                                                                                                                if (sqlite3_bind_blob(stmt, 1, entry_uuid, (int)ENTRY_UUID_LEN, SQLITE_STATIC) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_bind_blob(stmt, 2, meta_blob, (int)meta_len, SQLITE_STATIC) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_bind_blob(stmt, 3, sec_blob, (int)sec_len, SQLITE_STATIC) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_step(stmt) == SQLITE_DONE) {
-                                                                                                                                                                                                                                                                sqlite3_int64 row_id = sqlite3_last_insert_rowid(db);
-                                                                                                                                                                                                                                                                if (row_id > 0) {
-                                                                                                                                                                                                                                                                if (out_id) {
-                                                                                                                                                                                                                                                                *out_id = (int64_t)row_id;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                ok = true;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                db_stmt_release(stmt, cached);
-                                                                                                                                                                                                                                                                }
+    free(meta_blob);
+    free(sec_blob);
+    return ok;
+}
 
-                                                                                                                                                                                                                                                                free(meta_blob);
-                                                                                                                                                                                                                                                                free(sec_blob);
-                                                                                                                                                                                                                                                                return ok;
-                                                                                                                                                                                                                                                                }
-
-                                                                                                                                                                                                                                                                static bool grow_summary_list(VaultSummary **list, size_t *capacity, size_t count) {
+static bool grow_summary_list(VaultSummary **list, size_t *capacity, size_t count) {
                                                                                                                                                                                                                                                                 size_t new_cap = (*capacity == 0) ? 16U : (*capacity * 2U);
                                                                                                                                                                                                                                                                 if (new_cap <= *capacity || new_cap > SIZE_MAX / sizeof(VaultSummary)) {
                                                                                                                                                                                                                                                                 return false;
@@ -2012,27 +2378,49 @@ bool db_get_entry(sqlite3 *db,
                                                                                                                                                                                                                                                                 return ok;
                                                                                                                                                                                                                                                                 }
 
-                                                                                                                                                                                                                                                                bool db_delete_entry(sqlite3 *db, int64_t id, bool *out_deleted) {
-                                                                                                                                                                                                                                                                if (!db || !out_deleted || id <= 0) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                *out_deleted = false;
+bool db_delete_entry(sqlite3 *db, int64_t id, bool *out_deleted) {
+    if (!db || !out_deleted || id <= 0) {
+        return false;
+    }
+    *out_deleted = false;
 
-                                                                                                                                                                                                                                                                const char *sql = "DELETE FROM entries WHERE id = ?;";
-                                                                                                                                                                                                                                                                bool cached = false;
-                                                                                                                                                                                                                                                                sqlite3_stmt *stmt = db_stmt_acquire(db, STMT_DEL_ENTRY, sql, &cached);
-                                                                                                                                                                                                                                                                if (!stmt) {
-                                                                                                                                                                                                                                                                return false;
-                                                                                                                                                                                                                                                                }
+    bool nested_tx = false;
+    if (!tx_begin_immediate(db, "lockfast_del_entry", &nested_tx)) {
+        return false;
+    }
 
-                                                                                                                                                                                                                                                                bool ok = (sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id) == SQLITE_OK &&
-                                                                                                                                                                                                                                                                sqlite3_step(stmt) == SQLITE_DONE);
-                                                                                                                                                                                                                                 if (ok) {
-                                                                                                                                                                                                                                                                *out_deleted = (sqlite3_changes(db) > 0);
-                                                                                                                                                                                                                                                                }
-                                                                                                                                                                                                                                                                db_stmt_release(stmt, cached);
-                                                                                                                                                                                                                                                                return ok;
-                                                                                                                                                                                                                                                                }
+    const char *sql = "DELETE FROM entries WHERE id = ?;";
+    bool cached = false;
+    sqlite3_stmt *stmt = db_stmt_acquire(db, STMT_DEL_ENTRY, sql, &cached);
+    if (!stmt) {
+        tx_rollback(db, "lockfast_del_entry", nested_tx);
+        return false;
+    }
+
+    bool deleted = false;
+    bool ok = (sqlite3_bind_int64(stmt, 1, (sqlite3_int64)id) == SQLITE_OK &&
+               sqlite3_step(stmt) == SQLITE_DONE);
+    if (ok) {
+        deleted = (sqlite3_changes(db) > 0);
+    }
+    db_stmt_release(stmt, cached);
+
+    if (ok && deleted && !db_ext_delete_entry(db, id)) {
+        ok = false;
+    }
+
+    if (ok) {
+        if (!tx_commit(db, "lockfast_del_entry", nested_tx)) {
+            tx_rollback(db, "lockfast_del_entry", nested_tx);
+            return false;
+        }
+        *out_deleted = deleted;
+        return true;
+    }
+
+    tx_rollback(db, "lockfast_del_entry", nested_tx);
+    return false;
+}
 
 /* ---------------- Revocable Keyslots & DEK Rotation ---------------- */
 
@@ -2578,7 +2966,8 @@ bool db_rotate_dek(sqlite3 *db,
                                           verifier_len,
                                           wrapped_dek,
                                           wrapped_len) &&
-             exec_sql(db, "DELETE FROM keyslots;");
+             exec_sql(db, "DELETE FROM keyslots;") &&
+             db_ext_rotate_dek(db, old_dek, new_dek);
     }
 
     if (ok) {

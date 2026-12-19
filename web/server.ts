@@ -1,21 +1,21 @@
 #!/usr/bin/env bun
+import type { ServerWebSocket } from "bun";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
+import {
+  CANONICAL_LIMITS,
+  CANONICAL_SCHEMA,
+  normalizeFieldType,
+  normalizeItemType,
+} from "./shared/types";
 
 const BRIDGE_BIN = path.resolve(import.meta.dirname, "lockfast-web-bridge");
 const PUBLIC_DIR = path.resolve(import.meta.dirname, "public");
 
 const FIELD_LIMITS = {
-  title: 127,
-  username: 127,
-  url: 255,
-  folder: 127,
-  collection: 255,
-  password: 255,
-  notes: 511,
-  totp: 255,
+  ...CANONICAL_LIMITS,
+  extJson: CANONICAL_LIMITS.extSec,
   label: 63,
   share: 127,
 } as const;
@@ -23,6 +23,8 @@ const FIELD_LIMITS = {
 const IMPORT_FORMATS = new Set([
   "auto",
   "lockfast",
+  "1pux",
+  "1p-csv",
   "csv",
   "bitwarden-json",
   "bitwarden-enc-json",
@@ -34,6 +36,8 @@ const IMPORT_FORMATS = new Set([
 
 const EXPORT_FORMATS: Record<string, { ext: string; mime: string }> = {
   lockfast: { ext: "lockfast", mime: "application/octet-stream" },
+  "1pux": { ext: "1pux", mime: "application/zip" },
+  "1p-csv": { ext: "csv", mime: "text/csv; charset=utf-8" },
   "bitwarden-json": { ext: "json", mime: "application/json; charset=utf-8" },
   "bitwarden-org-json": { ext: "json", mime: "application/json; charset=utf-8" },
   "bitwarden-enc-json": { ext: "json", mime: "application/json; charset=utf-8" },
@@ -43,6 +47,14 @@ const EXPORT_FORMATS: Record<string, { ext: string; mime: string }> = {
   "proton-pgp": { ext: "pgp", mime: "application/pgp-encrypted" },
   "proton-pgp-zip": { ext: "zip", mime: "application/zip" },
 };
+
+const ENCRYPTED_EXPORT_FORMATS = new Set([
+  "lockfast",
+  "bitwarden-enc-json",
+  "bitwarden-org-enc-json",
+  "proton-pgp",
+  "proton-pgp-zip",
+]);
 
 function parseArgs(argv: string[]) {
   let port = 8094;
@@ -77,10 +89,73 @@ if (webToken.length < 32) {
   process.exit(1);
 }
 
-const expectedCookieValue = crypto
-  .createHmac("sha256", webToken)
-  .update("lockfast-web-session-v1")
-  .digest("hex");
+function envNonNegSec(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw == null || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 && n <= 86400 ? Math.floor(n) : fallback;
+}
+
+const SESSION_IDLE_MS = Math.max(1, envNonNegSec("LOCKFAST_WEB_SESSION_IDLE_SEC", 12 * 3600)) * 1000;
+const SESSION_HARD_MS = Math.max(1, envNonNegSec("LOCKFAST_WEB_SESSION_HARD_SEC", 24 * 3600)) * 1000;
+const ENV_IDLE_LOCK_SEC =
+  process.env.LOCKFAST_WEB_IDLE_LOCK_SEC != null && process.env.LOCKFAST_WEB_IDLE_LOCK_SEC.trim() !== ""
+    ? envNonNegSec("LOCKFAST_WEB_IDLE_LOCK_SEC", 900)
+    : null;
+const MAX_WEB_SESSIONS = 32;
+const MAX_SMALL_JSON = 16 * 1024;
+const MAX_AUTH_JSON = 64 * 1024;
+const MAX_ENTRY_JSON = 2 * 1024 * 1024;
+
+type WebSessionRecord = { issuedAt: number; lastSeenAt: number };
+type WsClientData = { authKind: "cookie" | "token"; sid: string | null };
+const webSessions = new Map<string, WebSessionRecord>();
+const activeSockets = new Set<ServerWebSocket<WsClientData>>();
+
+function closeSocketsForSession(sid: string, reason: string) {
+  for (const ws of activeSockets) {
+    if (ws.data?.authKind === "cookie" && ws.data.sid === sid) {
+      try {
+        ws.close(4401, reason);
+      } catch {}
+    }
+  }
+}
+
+function issueWebSession(): string {
+  const now = Date.now();
+  sweepExpiredSessions(now);
+  while (webSessions.size >= MAX_WEB_SESSIONS) {
+    const oldest = webSessions.keys().next().value;
+    if (!oldest) break;
+    webSessions.delete(oldest);
+    closeSocketsForSession(oldest, "Session evicted");
+  }
+  const sid = crypto.randomBytes(32).toString("hex");
+  webSessions.set(sid, { issuedAt: now, lastSeenAt: now });
+  return sid;
+}
+
+function isCookieValid(sid: string, touch: boolean, now = Date.now()): boolean {
+  const rec = webSessions.get(sid);
+  if (!rec) return false;
+  if (now - rec.issuedAt > SESSION_HARD_MS || now - rec.lastSeenAt > SESSION_IDLE_MS) {
+    webSessions.delete(sid);
+    closeSocketsForSession(sid, "Session expired");
+    return false;
+  }
+  if (touch) rec.lastSeenAt = now;
+  return true;
+}
+
+function sweepExpiredSessions(now = Date.now()) {
+  for (const [sid, rec] of webSessions.entries()) {
+    if (now - rec.issuedAt > SESSION_HARD_MS || now - rec.lastSeenAt > SESSION_IDLE_MS) {
+      webSessions.delete(sid);
+      closeSocketsForSession(sid, "Session expired");
+    }
+  }
+}
 
 const allowedHosts = new Set([
   `127.0.0.1:${cfg.port}`,
@@ -137,11 +212,20 @@ function getCookie(req: Request, name: string): string {
   return "";
 }
 
-function isAuthenticated(req: Request): boolean {
+type AuthCheckResult =
+  | { ok: true; authKind: "cookie" | "token"; sid: string | null }
+  | { ok: false };
+
+function authenticateRequest(req: Request, touchSession = true): AuthCheckResult {
   const hdr = req.headers.get("x-lockfast-token") || "";
-  if (hdr && timingSafeEqualStr(hdr, webToken)) return true;
+  if (hdr && timingSafeEqualStr(hdr, webToken)) {
+    return { ok: true, authKind: "token", sid: null };
+  }
   const cookie = getCookie(req, "lockfast_sid");
-  return Boolean(cookie && timingSafeEqualStr(cookie, expectedCookieValue));
+  if (cookie && isCookieValid(cookie, touchSession)) {
+    return { ok: true, authKind: "cookie", sid: cookie };
+  }
+  return { ok: false };
 }
 
 function validateApiOrigin(req: Request): boolean {
@@ -151,6 +235,59 @@ function validateApiOrigin(req: Request): boolean {
   if (origin && !allowedOrigins.has(origin)) return false;
   if (req.headers.get("x-requested-with") !== "lockfast-web") return false;
   return true;
+}
+
+function validateSameOriginBeacon(req: Request): boolean {
+  const site = req.headers.get("sec-fetch-site");
+  if (site && site !== "same-origin" && site !== "none") return false;
+  const origin = req.headers.get("origin");
+  if (origin) return allowedOrigins.has(origin);
+  return site === "same-origin" || req.headers.get("x-requested-with") === "lockfast-web";
+}
+
+async function readBoundedJson(
+  req: Request,
+  maxBytes: number
+): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
+  const lenHdr = req.headers.get("content-length");
+  if (lenHdr !== null) {
+    const cl = Number(lenHdr);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      return { ok: false, status: 413, error: `Request body exceeds ${maxBytes} byte limit` };
+    }
+  }
+  if (!req.body) return { ok: true, data: {} };
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, status: 413, error: `Request body exceeds ${maxBytes} byte limit` };
+      }
+      chunks.push(value);
+    }
+  } catch {
+    return { ok: false, status: 400, error: "Failed reading request body" };
+  }
+  if (total === 0) return { ok: true, data: {} };
+  const text = Buffer.concat(chunks, total).toString("utf8").trim();
+  if (!text) return { ok: true, data: {} };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { ok: false, status: 400, error: "Malformed JSON request body" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, status: 400, error: "JSON object required" };
+  }
+  return { ok: true, data: parsed as Record<string, unknown> };
 }
 
 function jsonResponse(
@@ -178,7 +315,7 @@ function validateField(
   if (required && !value.trim()) {
     return { ok: false, error: `${label} is required` };
   }
-  if (/[\u0000-\u001f]/.test(value)) {
+  if (/[\u0000-\u001f\u007f]/.test(value)) {
     return {
       ok: false,
       error: `${label} cannot contain newlines, tabs, or control characters`,
@@ -191,6 +328,119 @@ function validateField(
     };
   }
   return { ok: true, value };
+}
+
+function validateMultilineField(
+  raw: unknown,
+  label: string,
+  maxBytes: number
+): { ok: true; value: string; singleLine: string } | { ok: false; error: string } {
+  const normalized = (raw == null ? "" : String(raw)).replace(/\r\n?/g, "\n");
+  if (/[\u0000-\u0008\u000b-\u001f\u007f]/.test(normalized)) {
+    return { ok: false, error: `${label} contains invalid control characters` };
+  }
+  if (Buffer.byteLength(normalized, "utf8") > maxBytes) {
+    return { ok: false, error: `${label} exceeds ${maxBytes} bytes` };
+  }
+  const single = normalized.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(single);
+  let singleLine = single;
+  if (bytes.length > FIELD_LIMITS.notes) {
+    let end = FIELD_LIMITS.notes;
+    while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+    singleLine = new TextDecoder().decode(bytes.subarray(0, end)).trimEnd();
+  }
+  return { ok: true, value: normalized, singleLine };
+}
+
+function buildEntryExtPayloads(
+  body: Record<string, unknown>,
+  isUpdate: boolean,
+  notesLong: string
+): { ok: true; metaArg: string; secArg: string } | { ok: false; error: string } {
+  const meta: Record<string, unknown> = {};
+  for (const key of ["favorite", "archived"]) {
+    if (body[key] !== undefined) {
+      if (typeof body[key] !== "boolean") return { ok: false, error: key + " must be a boolean" };
+      meta[key] = body[key];
+    }
+  }
+  if (body.itemType !== undefined) {
+    const normType = normalizeItemType(body.itemType);
+    if (!normType) {
+      return { ok: false, error: "Unsupported item category" };
+    }
+    meta.itemType = normType;
+  }
+  for (const [key, count, bytes] of [
+    ["tags", FIELD_LIMITS.tags, FIELD_LIMITS.tagLength],
+    ["extraUrls", FIELD_LIMITS.extraUrls, FIELD_LIMITS.url],
+  ] as const) {
+    if (body[key] === undefined) continue;
+    const values = body[key];
+    if (!Array.isArray(values) || values.length > count)
+      return { ok: false, error: key + " exceeds the supported count or is not an array" };
+    const clean: string[] = [];
+    for (const value of values) {
+      if (typeof value !== "string") return { ok: false, error: key + " values must be text" };
+      const checked = validateField(value, key, bytes);
+      if (!checked.ok) return checked;
+      const trimmed = checked.value.trim();
+      if (trimmed && !clean.includes(trimmed)) clean.push(trimmed);
+    }
+    meta[key] = clean;
+  }
+  const secret: Record<string, unknown> = {};
+  if (body.notes !== undefined) secret.longNotes = notesLong;
+  if (body.sections !== undefined) {
+    if (!Array.isArray(body.sections) || body.sections.length > FIELD_LIMITS.sections)
+      return { ok: false, error: `Sections must be an array of at most ${FIELD_LIMITS.sections} entries` };
+    const sections = [];
+    for (const section of body.sections) {
+      if (
+        !section ||
+        typeof section !== "object" ||
+        !Array.isArray(section.fields) ||
+        section.fields.length > FIELD_LIMITS.fieldsPerSection
+      ) {
+        return { ok: false, error: `Each section requires at most ${FIELD_LIMITS.fieldsPerSection} fields` };
+      }
+      const title = validateField(section.title ?? "Details", "Section title", FIELD_LIMITS.sectionTitle);
+      if (!title.ok) return title;
+      const fields = [];
+      for (const field of section.fields) {
+        if (!field || typeof field !== "object" || typeof field.value !== "string")
+          return { ok: false, error: "Each field requires a text value" };
+        const label = validateField(field.label ?? "Field", "Field label", FIELD_LIMITS.fieldLabel);
+        if (!label.ok) return label;
+        const type = normalizeFieldType(field.type);
+        if (!type) return { ok: false, error: "Unsupported custom field type" };
+        const value = validateMultilineField(field.value, "Field value", FIELD_LIMITS.fieldValue);
+        if (!value.ok) return value;
+        const outFld: { id?: string; label: string; type: string; value: string } = {
+          label: label.value || "Field",
+          type,
+          value: value.value,
+        };
+        if (typeof field.id === "string" && /^[0-9a-fA-F-]{1,64}$/.test(field.id)) {
+          outFld.id = field.id;
+        }
+        fields.push(outFld);
+      }
+      sections.push({ title: title.value || "Details", fields });
+    }
+    secret.sections = sections;
+  }
+  const metaArg = !isUpdate || Object.keys(meta).length ? JSON.stringify(meta) : "keep";
+  const secArg = !isUpdate || Object.keys(secret).length ? JSON.stringify(secret) : "keep";
+  if (
+    Buffer.byteLength(metaArg, "utf8") > FIELD_LIMITS.extMeta ||
+    Buffer.byteLength(secArg, "utf8") > FIELD_LIMITS.extSec
+  ) {
+    return { ok: false, error: "Custom fields or metadata exceed the size limit" };
+  }
+  return { ok: true, metaArg, secArg };
 }
 
 interface BridgeResult {
@@ -208,13 +458,18 @@ interface PersistentWorker {
 }
 
 let worker: PersistentWorker | null = null;
+let vaultGeneration = crypto.randomUUID();
+let pendingCommands = 0;
+class VaultContextChanged extends Error {}
+const contextTransitions = new Set(["lock", "vaults-switch", "vaults-create", "create", "unlock",
+                                    "emergency-recover", "emergency-rotate-dek", "change-master"]);
 let bridgeQueue: Promise<unknown> = Promise.resolve();
 
 function spawnWorker(): PersistentWorker {
   const proc = Bun.spawn([BRIDGE_BIN, "--serve"], {
     stdin: "pipe",
     stdout: "pipe",
-    stderr: "pipe",
+    stderr: "inherit",
     env: process.env,
   });
   const w: PersistentWorker = {
@@ -227,13 +482,18 @@ function spawnWorker(): PersistentWorker {
   void proc.exited.then(() => {
     w.dead = true;
     if (worker === w) {
+      vaultGeneration = crypto.randomUUID();
       worker = null;
     }
   });
   return w;
 }
 
-async function readWorkerLine(w: PersistentWorker, timeoutMs = 60000): Promise<string> {
+async function readWorkerLine(
+  w: PersistentWorker,
+  timeoutMs = 60000,
+  maxBytes = 4 * 1024 * 1024
+): Promise<string> {
   const deadline = Date.now() + timeoutMs;
   while (true) {
     const nlIdx = w.buffer.indexOf("\n");
@@ -250,19 +510,25 @@ async function readWorkerLine(w: PersistentWorker, timeoutMs = 60000): Promise<s
       throw new Error("C11 bridge worker timed out");
     }
     const chunkPromise = w.reader.read();
-    const timeoutPromise = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("C11 bridge worker timed out")), remMs)
-    );
-    const { value, done } = await Promise.race([chunkPromise, timeoutPromise]);
-    if (done) {
-      w.dead = true;
-      const tail = w.buffer.trim();
-      w.buffer = "";
-      if (tail) return tail;
-      throw new Error("C11 bridge worker closed stdout");
-    }
-    if (value) {
-      w.buffer += w.decoder.decode(value, { stream: true });
+    let timerId: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timerId = setTimeout(() => reject(new Error("C11 bridge worker timed out")), remMs);
+    });
+    try {
+      const { value, done } = await Promise.race([chunkPromise, timeoutPromise]);
+      if (done) {
+        w.dead = true;
+        const tail = w.buffer.trim();
+        w.buffer = "";
+        if (tail) return tail;
+        throw new Error("C11 bridge worker closed stdout");
+      }
+      if (value) {
+        w.buffer += w.decoder.decode(value, { stream: true });
+        if (w.buffer.length > maxBytes) throw new Error("Bridge response exceeds size limit");
+      }
+    } finally {
+      if (timerId) clearTimeout(timerId);
     }
   }
 }
@@ -271,6 +537,7 @@ function killWorker() {
   if (!worker) return;
   const w = worker;
   worker = null;
+  vaultGeneration = crypto.randomUUID();
   w.dead = true;
   try {
     w.proc.stdin.end();
@@ -280,97 +547,197 @@ function killWorker() {
   } catch {}
 }
 
+let lastUserActivityAt = Date.now();
+let configuredIdleLockSec = ENV_IDLE_LOCK_SEC ?? 900;
+let lockFenceEpoch = 0;
+
+const EXEMPT_LOCK_FENCE_CMDS = new Set([
+  "lock",
+  "status",
+  "unlock",
+  "create",
+  "vaults-list",
+  "vaults-create",
+  "emergency-recover",
+]);
+
+function syncIdleConfigFromBridgeResult(res: BridgeResult) {
+  if (ENV_IDLE_LOCK_SEC !== null) return;
+  const prefs = res?.prefs as Record<string, unknown> | undefined;
+  if (prefs && typeof prefs.lockTimeoutSec === "number" && Number.isFinite(prefs.lockTimeoutSec)) {
+    const clamped = Math.max(0, Math.min(86400, Math.floor(prefs.lockTimeoutSec)));
+    configuredIdleLockSec = clamped;
+  }
+}
+
+async function enforceServerIdleLock(): Promise<boolean> {
+  if (!lastKnownUnlocked || configuredIdleLockSec <= 0) return false;
+  if (Date.now() - lastUserActivityAt < configuredIdleLockSec * 1000) return false;
+  lockFenceEpoch++;
+  lastKnownUnlocked = false;
+  vaultGeneration = crypto.randomUUID();
+  await runBridge("lock", [], [], 2500).catch(() => {});
+  broadcastWs({
+    type: "status",
+    reason: "idle-timeout",
+    unlocked: false,
+    activeVault: lastKnownVault,
+  });
+  return true;
+}
+
 function runBridge(
   cmd: string,
   args: string[] = [],
   lines: string[] = [],
-  timeoutMs = 60000
+  timeoutMs = 60000,
+  expectedContext?: string,
+  rawTrailingLine?: string
 ): Promise<BridgeResult> {
   for (const s of [cmd, ...args, ...lines]) {
     if (/[\u0000\r\n]/.test(s) || (s === cmd && /\t/.test(s))) {
       return Promise.resolve({ ok: false, error: "Invalid control character in bridge request" });
     }
   }
+  if (rawTrailingLine !== undefined) {
+    if (cmd !== "import-buf" || /[\u0000\r\n]/.test(rawTrailingLine)) {
+      return Promise.resolve({ ok: false, error: "Invalid streaming payload frame" });
+    }
+  }
 
+  if (pendingCommands >= 64) return Promise.resolve({ ok: false, error: "Vault worker busy" });
+  const submittedFence = lockFenceEpoch;
+  pendingCommands++;
   const task = bridgeQueue.then(async (): Promise<BridgeResult> => {
+    if (submittedFence !== lockFenceEpoch && !EXEMPT_LOCK_FENCE_CMDS.has(cmd)) {
+      return { ok: false, error: "Vault is locked (operation cancelled)" };
+    }
+    if (expectedContext !== undefined && expectedContext !== vaultGeneration)
+      throw new VaultContextChanged();
     if (!worker || worker.dead) {
       worker = spawnWorker();
     }
     const w = worker;
     const frameParts = [`${cmd}\t${args.length}\t${lines.length}`, ...args, ...lines];
     const payload = `${frameParts.join("\n")}\n`;
+    const maxOutputBytes = cmd === "export-buf" ? 52 * 1024 * 1024 : 4 * 1024 * 1024;
     try {
       w.proc.stdin.write(payload);
+      if (rawTrailingLine !== undefined) {
+        w.proc.stdin.write(rawTrailingLine);
+        w.proc.stdin.write("\n");
+      }
       await w.proc.stdin.flush();
-      const rawLine = await readWorkerLine(w, timeoutMs);
-      return JSON.parse(rawLine) as BridgeResult;
+      const rawLine = await readWorkerLine(w, timeoutMs, maxOutputBytes);
+      const result = JSON.parse(rawLine) as BridgeResult;
+      // Even a failed switch may already have closed the previous SQLite session.
+      if (contextTransitions.has(cmd)) vaultGeneration = crypto.randomUUID();
+      if (cmd === "status") {
+        result.context = vaultGeneration;
+        syncIdleConfigFromBridgeResult(result);
+      }
+      return result;
     } catch (err) {
       killWorker();
+      if (lastKnownUnlocked) {
+        lastKnownUnlocked = false;
+        broadcastWs({ type: "status", reason: "worker-reset", unlocked: false, activeVault: lastKnownVault });
+      }
       return {
         ok: false,
         error: err instanceof Error ? err.message : "Bridge request failed",
       };
     }
   });
-  bridgeQueue = task.catch(() => {});
+  bridgeQueue = task.catch(() => {}).finally(() => { pendingCommands--; });
   return task;
 }
 
 function bridgeErrorStatus(errMsg: string | undefined): number {
   const msg = (errMsg || "").toLowerCase();
+  if (msg.includes("item changed")) return 409;
   if (msg.includes("locked") || msg.includes("not initialized")) return 423;
   if (msg.includes("not found")) return 404;
   if (msg.includes("wrong master password") || msg.includes("incorrect")) return 401;
   return 400;
 }
 
-function wipeAndDeleteTempDir(dirPath: string, filePath?: string) {
-  try {
-    if (filePath && fs.existsSync(filePath)) {
-      try {
-        const st = fs.statSync(filePath);
-        if (st.size > 0 && st.size <= 32 * 1024 * 1024) {
-          const fd = fs.openSync(filePath, "r+");
-          try {
-            const zeros = Buffer.alloc(Math.min(st.size, 65536));
-            let offset = 0;
-            while (offset < st.size) {
-              const chunk = Math.min(zeros.length, st.size - offset);
-              fs.writeSync(fd, zeros, 0, chunk, offset);
-              offset += chunk;
-            }
-          } finally {
-            fs.closeSync(fd);
-          }
-        }
-      } catch {}
-      fs.unlinkSync(filePath);
-    }
-  } catch {}
-  try {
-    fs.rmSync(dirPath, { recursive: true, force: true });
-  } catch {}
-}
-
 let activeTabs = 0;
 let everHadTab = false;
 let autoLockOnExit = true;
 let shutdownTimer: ReturnType<typeof setTimeout> | null = null;
+let statusPollTimer: ReturnType<typeof setInterval> | null = null;
 let serverRef: ReturnType<typeof Bun.serve> | null = null;
 let shuttingDown = false;
+let lastKnownUnlocked: boolean | null = null;
+let lastKnownVault: string | null = null;
+
+function broadcastWs(payload: Record<string, unknown>) {
+  try {
+    serverRef?.publish("vault-sync", JSON.stringify(payload));
+  } catch {}
+}
+
+function updateKnownStateFromStatus(res: BridgeResult, reason?: string) {
+  if (!res || !res.ok) return;
+  const u = Boolean(res.unlocked);
+  const v = typeof res.activeVault === "string" ? res.activeVault : null;
+  const changed = (lastKnownUnlocked !== null && u !== lastKnownUnlocked) ||
+                  (lastKnownVault !== null && v !== null && v !== lastKnownVault);
+  lastKnownUnlocked = u;
+  if (v) lastKnownVault = v;
+  if (changed) {
+    broadcastWs({
+      type: "status",
+      reason: reason || "state-changed",
+      unlocked: u,
+      initialized: Boolean(res.initialized),
+      activeVault: v,
+    });
+  }
+}
+
+async function pollStatusOnce() {
+  if (shuttingDown) return;
+  sweepExpiredSessions();
+  await enforceServerIdleLock();
+  if (activeTabs <= 0 || shuttingDown) return;
+  const res = await runBridge("status", [], [], 4000);
+  if (res.ok) {
+    updateKnownStateFromStatus(res, "agent-sync");
+  }
+}
+
+function ensureStatusWatcher() {
+  if (activeTabs > 0 && !statusPollTimer) {
+    statusPollTimer = setInterval(() => {
+      void pollStatusOnce();
+    }, 4000);
+  } else if (activeTabs <= 0 && statusPollTimer) {
+    clearInterval(statusPollTimer);
+    statusPollTimer = null;
+  }
+}
 
 async function shutdownNow(reason: string) {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (statusPollTimer) {
+    clearInterval(statusPollTimer);
+    statusPollTimer = null;
+  }
   console.log(`[lockfast-web] shutting down (${reason})`);
   if (autoLockOnExit) {
     try {
-      await runBridge("lock");
+      await Promise.race([
+        runBridge("lock", [], [], 2500),
+        new Promise<void>((r) => setTimeout(r, 2500)),
+      ]);
     } catch {}
   }
   try {
     if (worker && !worker.dead) {
-      await runBridge("quit", [], [], 2000);
+      await runBridge("quit", [], [], 1500);
     }
   } catch {}
   killWorker();
@@ -411,6 +778,12 @@ const STATIC_FILES: Record<string, { file: string; type: string }> = {
 serverRef = Bun.serve({
   hostname: "127.0.0.1",
   port: cfg.port,
+  maxRequestBodySize: 33 * 1024 * 1024,
+  error(error) {
+    if (error instanceof VaultContextChanged)
+      return jsonResponse({ error: "Vault context changed. Reload to continue.", contextChanged: true }, 409);
+    return jsonResponse({ error: "Request failed" }, 500);
+  },
   async fetch(req, server) {
     const host = req.headers.get("host") || "";
     if (!allowedHosts.has(host)) {
@@ -424,11 +797,19 @@ serverRef = Bun.serve({
       if (!allowedOrigins.has(origin)) {
         return new Response("Forbidden origin", { status: 403, headers: BASE_HEADERS });
       }
-      if (server.upgrade(req)) return undefined;
+      const auth = authenticateRequest(req, true);
+      if (!auth.ok) return jsonResponse({ error: "Authentication required" }, 401);
+      if (server.upgrade(req, { data: { authKind: auth.authKind, sid: auth.sid } })) return undefined;
       return new Response("Upgrade failed", { status: 400, headers: BASE_HEADERS });
     }
 
     if (url.pathname === "/__webapp_ping" && req.method === "POST") {
+      if (!validateSameOriginBeacon(req)) {
+        return jsonResponse({ error: "Forbidden" }, 403);
+      }
+      if (!authenticateRequest(req, false).ok) {
+        return jsonResponse({ error: "Authentication required" }, 401);
+      }
       if (activeTabs <= 0) {
         scheduleIdleExit(cfg.idleExitSec, `ping idle (${cfg.idleExitSec}s)`);
       }
@@ -436,8 +817,11 @@ serverRef = Bun.serve({
     }
 
     if (url.pathname === "/__webapp_bye" && req.method === "POST") {
-      if (!validateApiOrigin(req)) {
+      if (!validateSameOriginBeacon(req)) {
         return jsonResponse({ error: "Forbidden" }, 403);
+      }
+      if (!authenticateRequest(req, false).ok) {
+        return jsonResponse({ error: "Authentication required" }, 401);
       }
       if (activeTabs <= 0) {
         scheduleIdleExit(cfg.idleExitSec, `tab closed (${cfg.idleExitSec}s grace)`);
@@ -450,14 +834,18 @@ serverRef = Bun.serve({
     }
 
     const staticDef = STATIC_FILES[url.pathname];
-    if (staticDef && req.method === "GET") {
+    if (staticDef && (req.method === "GET" || req.method === "HEAD")) {
       const fullPath = path.join(PUBLIC_DIR, staticDef.file);
-      return new Response(Bun.file(fullPath), {
-        headers: {
-          ...BASE_HEADERS,
-          "Content-Type": staticDef.type,
-        },
-      });
+      const fileRef = Bun.file(fullPath);
+      const headers = {
+        ...BASE_HEADERS,
+        "Content-Type": staticDef.type,
+        "Content-Length": String(fileRef.size),
+      };
+      if (req.method === "HEAD") {
+        return new Response(null, { status: 200, headers });
+      }
+      return new Response(fileRef, { headers });
     }
 
     if (url.pathname.startsWith("/api/")) {
@@ -473,62 +861,237 @@ serverRef = Bun.serve({
         if (!hdr || !timingSafeEqualStr(hdr, webToken)) {
           return jsonResponse({ error: "Invalid local access token" }, 401);
         }
+        const sid = issueWebSession();
+        const maxAgeSec = Math.floor(SESSION_HARD_MS / 1000);
         return jsonResponse(
           { ok: true },
           200,
           {
-            "Set-Cookie": `lockfast_sid=${expectedCookieValue}; HttpOnly; SameSite=Strict; Path=/`,
+            "Set-Cookie": `lockfast_sid=${sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSec}`,
           }
         );
       }
 
-      if (!isAuthenticated(req)) {
+      if (url.pathname === "/api/auth/logout" && req.method === "POST") {
+        const authCheck = authenticateRequest(req, false);
+        if (!authCheck.ok) {
+          return jsonResponse({ error: "Authentication required" }, 401);
+        }
+        const cookieSid = getCookie(req, "lockfast_sid");
+        if (cookieSid) {
+          webSessions.delete(cookieSid);
+          closeSocketsForSession(cookieSid, "Session signed out");
+        }
+        return jsonResponse(
+          { ok: true },
+          200,
+          {
+            "Set-Cookie": "lockfast_sid=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+          }
+        );
+      }
+
+      const passiveGet =
+        req.method === "GET" &&
+        (url.pathname === "/api/status" ||
+          url.pathname === "/api/audit" ||
+          url.pathname === "/api/totp-all" ||
+          url.searchParams.get("passive") === "1");
+
+      const auth = authenticateRequest(req, !passiveGet);
+      if (!auth.ok) {
         return jsonResponse({ error: "Authentication required" }, 401);
       }
 
+      const expectedContext = req.headers.get("x-lockfast-context") || "";
+      const discovery =
+        (url.pathname === "/api/status" || url.pathname === "/api/vaults" || url.pathname === "/api/schema") &&
+        req.method === "GET";
+      if (!discovery && expectedContext !== vaultGeneration) throw new VaultContextChanged();
+
+      if (
+        url.pathname !== "/api/unlock" &&
+        url.pathname !== "/api/create" &&
+        url.pathname !== "/api/lock" &&
+        url.pathname !== "/api/status" &&
+        url.pathname !== "/api/schema" &&
+        url.pathname !== "/api/vaults" &&
+        url.pathname !== "/api/vaults/switch" &&
+        url.pathname !== "/api/emergency/recover" &&
+        url.pathname !== "/api/settings" &&
+        url.pathname !== "/api/generate" &&
+        url.pathname !== "/api/clipboard/clear"
+      ) {
+        if (await enforceServerIdleLock()) {
+          return jsonResponse({ error: "Vault is locked due to inactivity timeout" }, 423);
+        }
+      }
+
+      if (
+        !passiveGet &&
+        url.pathname !== "/api/lock" &&
+        url.pathname !== "/api/settings" &&
+        url.pathname !== "/api/schema" &&
+        url.pathname !== "/api/generate" &&
+        url.pathname !== "/api/clipboard/clear" &&
+        url.pathname !== "/api/vaults"
+      ) {
+        lastUserActivityAt = Date.now();
+      }
+
+      const callBridge = (cmd: string, args: string[] = [], lines: string[] = [], timeoutMs = 60000) =>
+        runBridge(cmd, args, lines, timeoutMs, discovery ? undefined : expectedContext);
+
+      if (url.pathname === "/api/schema" && req.method === "GET") {
+        const res = await callBridge("schema");
+        return jsonResponse({
+          ok: true,
+          schema: res.ok && res.schema ? res.schema : CANONICAL_SCHEMA,
+          elapsedUs: res.elapsedUs || 0,
+        });
+      }
+
+      if (url.pathname === "/api/migrate" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { password?: unknown };
+        const pw = validateField(body.password, "Master password", FIELD_LIMITS.password, true);
+        if (!pw.ok) return jsonResponse({ error: pw.error }, 400);
+        const res = await callBridge("migrate-v4", [], [pw.value], 120000);
+        if (!res.ok) {
+          return jsonResponse({ error: res.error || "Vault migration failed" }, bridgeErrorStatus(res.error));
+        }
+        return jsonResponse({
+          ok: true,
+          extSchemaVersion: res.extSchemaVersion || 4,
+          backfilled: Number(res.backfilled || 0),
+          backupPath: res.backupPath || "",
+          elapsedUs: res.elapsedUs || 0,
+        });
+      }
+
       if (url.pathname === "/api/status" && req.method === "GET") {
-        const res = await runBridge("status");
+        await enforceServerIdleLock();
+        const res = await callBridge("status");
         if (!res.ok) return jsonResponse({ error: res.error || "Status failed" }, 500);
+        lastKnownUnlocked = Boolean(res.unlocked);
+        if (typeof res.activeVault === "string") lastKnownVault = res.activeVault;
         return jsonResponse({ ...res, autoLockOnExit });
       }
 
       if (url.pathname === "/api/settings" && req.method === "POST") {
-        const body = (await req.json().catch(() => ({}))) as { autoLockOnExit?: boolean };
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { autoLockOnExit?: boolean };
         if (typeof body.autoLockOnExit === "boolean") {
           autoLockOnExit = body.autoLockOnExit;
         }
         return jsonResponse({ autoLockOnExit });
       }
 
+      if (url.pathname === "/api/vaults" && req.method === "GET") {
+        const res = await callBridge("vaults-list");
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed to list vaults" }, 500);
+        return jsonResponse(res);
+      }
+
+      if (url.pathname === "/api/vaults" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { name?: unknown; password?: unknown };
+        const name = validateField(body.name, "Vault name", 60, true);
+        const pw = validateField(body.password, "Master password", FIELD_LIMITS.password, true);
+        if (!name.ok) return jsonResponse({ error: name.error }, 400);
+        if (!pw.ok) return jsonResponse({ error: pw.error }, 400);
+        const res = await callBridge("vaults-create", [name.value.trim()], [pw.value]);
+        if (!res.ok) {
+          return jsonResponse({ error: res.error || "Failed to create vault" }, bridgeErrorStatus(res.error));
+        }
+        lastKnownUnlocked = true;
+        lastUserActivityAt = Date.now();
+        if (typeof res.filename === "string") lastKnownVault = res.filename;
+        broadcastWs({ type: "status", reason: "vault-switched", unlocked: true, activeVault: res.filename });
+        return jsonResponse(res, 201);
+      }
+
+      if (url.pathname === "/api/vaults/switch" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { filename?: unknown };
+        const fname = validateField(body.filename, "Vault filename", 64, true);
+        if (!fname.ok) return jsonResponse({ error: fname.error }, 400);
+        const res = await callBridge("vaults-switch", [fname.value.trim()]);
+        if (!res.ok) {
+          return jsonResponse({ error: res.error || "Failed to switch vault" }, bridgeErrorStatus(res.error));
+        }
+        lastKnownUnlocked = Boolean(res.unlocked);
+        if (lastKnownUnlocked) lastUserActivityAt = Date.now();
+        syncIdleConfigFromBridgeResult(res);
+        if (typeof res.activeVault === "string") lastKnownVault = res.activeVault;
+        broadcastWs({
+          type: "status",
+          reason: "vault-switched",
+          unlocked: Boolean(res.unlocked),
+          activeVault: res.activeVault,
+        });
+        return jsonResponse({ ...res, autoLockOnExit });
+      }
+
+      if (url.pathname === "/api/prefs" && req.method === "GET") {
+        const res = await callBridge("prefs-get");
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed reading preferences" }, bridgeErrorStatus(res.error));
+        return jsonResponse(res);
+      }
+
+      if (url.pathname === "/api/prefs" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, 32768);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data;
+        const json = JSON.stringify(body);
+        if (Buffer.byteLength(json, "utf8") > 32768) {
+          return jsonResponse({ error: "Preferences payload too large" }, 413);
+        }
+        const res = await callBridge("prefs-set", [], [json]);
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed saving preferences" }, bridgeErrorStatus(res.error));
+        if (ENV_IDLE_LOCK_SEC === null && typeof body.lockTimeoutSec === "number" && Number.isFinite(body.lockTimeoutSec)) {
+          configuredIdleLockSec = Math.max(0, Math.min(86400, Math.floor(body.lockTimeoutSec)));
+        }
+        return jsonResponse({ ok: true, elapsedUs: res.elapsedUs || 0 });
+      }
+
       if (
         (url.pathname === "/api/unlock" || url.pathname === "/api/create") &&
         req.method === "POST"
       ) {
-        const body = (await req.json().catch(() => ({}))) as { password?: unknown };
+        const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { password?: unknown };
         const pw = validateField(body.password, "Master password", FIELD_LIMITS.password, true);
         if (!pw.ok) return jsonResponse({ error: pw.error }, 400);
         const cmd = url.pathname === "/api/create" ? "create" : "unlock";
-        const authRes = await runBridge(cmd, [], [pw.value]);
+        const authRes = await callBridge(cmd, [], [pw.value]);
         if (!authRes.ok) {
           return jsonResponse(
             { error: authRes.error || "Operation failed" },
             cmd === "unlock" ? 401 : 400
           );
         }
-        const listRes = await runBridge("list");
-        return jsonResponse({
-          entries: listRes.ok ? listRes.entries || [] : [],
-          elapsedUs: Number(authRes.elapsedUs || 0) + Number(listRes.elapsedUs || 0),
-        });
+        lastKnownUnlocked = true;
+        lastUserActivityAt = Date.now();
+        return jsonResponse({ ok: true, elapsedUs: authRes.elapsedUs || 0 });
       }
 
       if (url.pathname === "/api/lock" && req.method === "POST") {
-        const res = await runBridge("lock");
+        lockFenceEpoch++;
+        const res = await callBridge("lock");
+        if (!res.ok) return jsonResponse({ error: "Agent lock could not be confirmed" }, 503);
+        lastKnownUnlocked = false;
+        broadcastWs({ type: "status", reason: "locked", unlocked: false, activeVault: lastKnownVault });
         return jsonResponse({ ok: true, elapsedUs: res.elapsedUs || 0 });
       }
 
       if (url.pathname === "/api/clipboard/clear" && req.method === "POST") {
-        const res = await runBridge("clear-clipboard");
+        const res = await callBridge("clear-clipboard");
         return jsonResponse({ ok: Boolean(res.ok), elapsedUs: res.elapsedUs || 0 });
       }
 
@@ -536,8 +1099,9 @@ serverRef = Bun.serve({
         const q = url.searchParams.get("q") || "";
         const qCheck = validateField(q, "Search query", 255, false);
         if (!qCheck.ok) return jsonResponse({ error: qCheck.error }, 400);
-        const args = qCheck.value.trim() ? [qCheck.value.trim()] : [];
-        const res = await runBridge("list", args);
+        const trimQ = qCheck.value.trim();
+        const args = url.searchParams.get("passive") === "1" ? [trimQ, "passive"] : trimQ ? [trimQ] : [];
+        const res = await callBridge("list", args);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to list entries" },
@@ -548,29 +1112,37 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/entries" && req.method === "POST") {
-        const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+        const parsed = await readBoundedJson(req, MAX_ENTRY_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data;
         const title = validateField(body.title, "Title", FIELD_LIMITS.title, true);
         const username = validateField(body.username, "Username", FIELD_LIMITS.username);
         const entryUrl = validateField(body.url, "URL", FIELD_LIMITS.url);
         const folder = validateField(body.folder, "Folder", FIELD_LIMITS.folder);
         const collection = validateField(body.collection, "Collection", FIELD_LIMITS.collection);
         const password = validateField(body.password, "Password", FIELD_LIMITS.password);
-        const notes = validateField(body.notes, "Notes", FIELD_LIMITS.notes);
+        const notesRaw = validateMultilineField(body.notes, "Notes", FIELD_LIMITS.longNotes);
         const totp = validateField(body.totp, "TOTP", FIELD_LIMITS.totp);
 
-        for (const check of [title, username, entryUrl, folder, collection, password, notes, totp]) {
+        for (const check of [title, username, entryUrl, folder, collection, password, notesRaw, totp]) {
           if (!check.ok) return jsonResponse({ error: check.error }, 400);
         }
+        if (!notesRaw.ok) return jsonResponse({ error: notesRaw.error }, 400);
 
-        const res = await runBridge("add", [], [
+        const ext = buildEntryExtPayloads(body, false, notesRaw.value);
+        if (!ext.ok) return jsonResponse({ error: ext.error }, 400);
+
+        const res = await callBridge("add", [], [
           title.value,
           username.value,
           entryUrl.value,
           folder.value,
           collection.value,
           password.value,
-          notes.value,
+          notesRaw.singleLine,
           totp.value,
+          ext.metaArg,
+          ext.secArg,
         ]);
         if (!res.ok) {
           return jsonResponse(
@@ -578,11 +1150,62 @@ serverRef = Bun.serve({
             bridgeErrorStatus(res.error)
           );
         }
-        return jsonResponse({ id: res.id, elapsedUs: res.elapsedUs || 0 }, 201);
+        return jsonResponse({ id: res.id, revision: res.revision || undefined, elapsedUs: res.elapsedUs || 0 }, 201);
+      }
+
+      if (url.pathname === "/api/entries/bulk" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as {
+          action?: unknown;
+          ids?: unknown;
+          folder?: unknown;
+        };
+        const action = String(body.action || "").trim();
+        if (!["trash", "restore", "delete", "archive", "unarchive", "favorite", "unfavorite", "move"].includes(action)) {
+          return jsonResponse({ error: "Unsupported bulk action" }, 400);
+        }
+        const ids = Array.isArray(body.ids)
+          ? body.ids.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0)
+          : [];
+        if (ids.length === 0 || ids.length > 500) {
+          return jsonResponse({ error: "Provide 1..500 valid entry IDs" }, 400);
+        }
+        const folderCheck = validateField(body.folder, "Folder", FIELD_LIMITS.folder);
+        if (!folderCheck.ok) return jsonResponse({ error: folderCheck.error }, 400);
+
+        const lines = [ids.join(",")];
+        if (action === "move") lines.push(folderCheck.value);
+        const res = await callBridge("bulk", [action], lines);
+        if (!res.ok) {
+          return jsonResponse({ error: res.error || "Bulk action failed" }, bridgeErrorStatus(res.error));
+        }
+        return jsonResponse({ ok: true, affected: Number(res.affected || 0), elapsedUs: res.elapsedUs || 0 });
+      }
+
+      if (url.pathname === "/api/trash/empty" && req.method === "POST") {
+        const res = await callBridge("empty-trash");
+        if (!res.ok) {
+          return jsonResponse({ error: res.error || "Failed to empty trash" }, bridgeErrorStatus(res.error));
+        }
+        return jsonResponse({ ok: true, deleted: Number(res.deleted || 0), elapsedUs: res.elapsedUs || 0 });
+      }
+
+      if (url.pathname === "/api/totp/preview" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { totp?: unknown };
+        const totp = validateField(body.totp, "TOTP secret", FIELD_LIMITS.totp, true);
+        if (!totp.ok) return jsonResponse({ error: totp.error }, 400);
+        const res = await callBridge("totp-preview", [], [totp.value]);
+        if (!res.ok) {
+          return jsonResponse({ error: res.error || "Invalid TOTP secret" }, bridgeErrorStatus(res.error));
+        }
+        return jsonResponse(res);
       }
 
       if (url.pathname === "/api/audit" && req.method === "GET") {
-        const res = await runBridge("audit");
+        const res = await callBridge("audit");
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Watchtower audit failed" },
@@ -593,7 +1216,7 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/totp-all" && req.method === "GET") {
-        const res = await runBridge("totp-all");
+        const res = await callBridge("totp-all");
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to load TOTP codes" },
@@ -604,7 +1227,9 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/generate" && req.method === "POST") {
-        const body = (await req.json().catch(() => ({}))) as {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as {
           mode?: string;
           length?: number;
           words?: number;
@@ -656,7 +1281,7 @@ serverRef = Bun.serve({
 
         const args = [mode, String(num), flags, sep];
         if (copy) args.push("copy");
-        const res = await runBridge("gen-rich", args);
+        const res = await callBridge("gen-rich", args);
         if (!res.ok) {
           return jsonResponse({ error: res.error || "Password generation failed" }, 500);
         }
@@ -675,7 +1300,9 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/change-master" && req.method === "POST") {
-        const body = (await req.json().catch(() => ({}))) as {
+        const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as {
           currentPassword?: unknown;
           newPassword?: unknown;
         };
@@ -699,7 +1326,7 @@ serverRef = Bun.serve({
             400
           );
         }
-        const res = await runBridge("change-master", [], [curPw.value, newPw.value]);
+        const res = await callBridge("change-master", [], [curPw.value, newPw.value]);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to change master password" },
@@ -710,7 +1337,7 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/keyslots" && req.method === "GET") {
-        const res = await runBridge("keyslots");
+        const res = await callBridge("keyslots");
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to read keyslots" },
@@ -721,7 +1348,9 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/keyslots" && req.method === "POST") {
-        const body = (await req.json().catch(() => ({}))) as {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as {
           threshold?: unknown;
           shares?: unknown;
           label?: unknown;
@@ -741,7 +1370,7 @@ serverRef = Bun.serve({
             400
           );
         }
-        const res = await runBridge(
+        const res = await callBridge(
           "emergency-setup",
           [String(threshold), String(shares)],
           [label.value.trim()]
@@ -757,7 +1386,7 @@ serverRef = Bun.serve({
 
       const keyslotMatch = url.pathname.match(/^\/api\/keyslots\/(\d+)$/);
       if (keyslotMatch && req.method === "DELETE") {
-        const res = await runBridge("emergency-revoke", [keyslotMatch[1]]);
+        const res = await callBridge("emergency-revoke", [keyslotMatch[1]]);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to revoke keyslot" },
@@ -768,10 +1397,12 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/emergency/rotate-dek" && req.method === "POST") {
-        const body = (await req.json().catch(() => ({}))) as { password?: unknown };
+        const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { password?: unknown };
         const pw = validateField(body.password, "Current master password", FIELD_LIMITS.password, true);
         if (!pw.ok) return jsonResponse({ error: pw.error }, 400);
-        const res = await runBridge("emergency-rotate-dek", [], [pw.value]);
+        const res = await callBridge("emergency-rotate-dek", [], [pw.value]);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to rotate vault DEK" },
@@ -782,7 +1413,9 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/emergency/recover" && req.method === "POST") {
-        const body = (await req.json().catch(() => ({}))) as {
+        const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as {
           shares?: unknown;
           newPassword?: unknown;
         };
@@ -806,7 +1439,7 @@ serverRef = Bun.serve({
         if (newPw.value.length < 8) {
           return jsonResponse({ error: "New master password must be at least 8 characters" }, 400);
         }
-        const res = await runBridge("emergency-recover", [], [
+        const res = await callBridge("emergency-recover", [], [
           String(cleanShares.length),
           ...cleanShares,
           newPw.value,
@@ -814,6 +1447,8 @@ serverRef = Bun.serve({
         if (!res.ok) {
           return jsonResponse({ error: res.error || "Emergency recovery failed" }, 400);
         }
+        lastKnownUnlocked = true;
+        lastUserActivityAt = Date.now();
         return jsonResponse(res);
       }
 
@@ -838,19 +1473,28 @@ serverRef = Bun.serve({
             : { ok: true as const, value: "" };
         if (!pwCheck.ok) return jsonResponse({ error: pwCheck.error }, 400);
 
+        if (file.size <= 0) {
+          return jsonResponse({ error: "Import file is empty" }, 400);
+        }
+        if (file.size > 32 * 1024 * 1024) {
+          return jsonResponse({ error: "Import file exceeds 32 MiB limit" }, 413);
+        }
         const safeName =
           path.basename(file.name || "import.bin").replace(/[^a-zA-Z0-9._-]/g, "_") ||
           "import.bin";
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lf-web-imp-"));
-        fs.chmodSync(tmpDir, 0o700);
-        const tmpFile = path.join(tmpDir, safeName);
+        let buf: Buffer | null = null;
         try {
-          const buf = Buffer.from(await file.arrayBuffer());
-          fs.writeFileSync(tmpFile, buf, { mode: 0o600 });
+          buf = Buffer.from(await file.arrayBuffer());
+          const b64 = buf.toString("base64");
+          buf.fill(0);
+          buf = null;
           const res = await runBridge(
-            "import",
-            [formatRaw, tmpFile],
-            pwCheck.value ? [pwCheck.value] : []
+            "import-buf",
+            [formatRaw, safeName, String(b64.length)],
+            pwCheck.value ? [pwCheck.value] : [],
+            120000,
+            expectedContext,
+            b64
           );
           if (!res.ok) {
             if (res.needsPassword) {
@@ -863,19 +1507,31 @@ serverRef = Bun.serve({
           }
           return jsonResponse(res);
         } finally {
-          wipeAndDeleteTempDir(tmpDir, tmpFile);
+          if (buf) buf.fill(0);
         }
       }
 
       if (url.pathname === "/api/export" && req.method === "POST") {
-        const body = (await req.json().catch(() => ({}))) as {
+        const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as {
           format?: unknown;
           password?: unknown;
+          confirmPlaintextExport?: unknown;
         };
         const format = String(body.format || "lockfast").trim();
         const fmtDef = EXPORT_FORMATS[format];
         if (!fmtDef) {
           return jsonResponse({ error: "Unsupported export format" }, 400);
+        }
+        if (!ENCRYPTED_EXPORT_FORMATS.has(format) && body.confirmPlaintextExport !== true) {
+          return jsonResponse(
+            {
+              error:
+                "Plaintext export exposes unencrypted secrets and requires explicit consent (confirmPlaintextExport: true).",
+            },
+            400
+          );
         }
         const pwCheck =
           body.password != null && String(body.password) !== ""
@@ -885,43 +1541,37 @@ serverRef = Bun.serve({
 
         const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
         const filename = `lockfast-export-${format}-${stamp}.${fmtDef.ext}`;
-        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lf-web-exp-"));
-        fs.chmodSync(tmpDir, 0o700);
-        const tmpFile = path.join(tmpDir, filename);
 
-        try {
-          const res = await runBridge(
-            "export",
-            [format, tmpFile],
-            pwCheck.value ? [pwCheck.value] : []
+        const res = await callBridge(
+          "export-buf",
+          [format],
+          pwCheck.value ? [pwCheck.value] : [],
+          120000
+        );
+        if (!res.ok || typeof res.dataB64 !== "string") {
+          return jsonResponse(
+            { error: res.error || "Export failed" },
+            bridgeErrorStatus(res.error)
           );
-          if (!res.ok) {
-            return jsonResponse(
-              { error: res.error || "Export failed" },
-              bridgeErrorStatus(res.error)
-            );
-          }
-          const bytes = fs.readFileSync(tmpFile);
-          return new Response(bytes, {
-            status: 200,
-            headers: {
-              ...BASE_HEADERS,
-              "Content-Type": fmtDef.mime,
-              "Content-Disposition": `attachment; filename="${filename}"`,
-              "X-Lockfast-Exported": String(res.exported || 0),
-              "X-Lockfast-Elapsed-Us": String(res.elapsedUs || 0),
-            },
-          });
-        } finally {
-          wipeAndDeleteTempDir(tmpDir, tmpFile);
         }
+        const bytes = Buffer.from(res.dataB64, "base64");
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            ...BASE_HEADERS,
+            "Content-Type": fmtDef.mime,
+            "Content-Disposition": `attachment; filename="${filename}"`,
+            "X-Lockfast-Exported": String(res.exported || 0),
+            "X-Lockfast-Elapsed-Us": String(res.elapsedUs || 0),
+          },
+        });
       }
 
       const idMatch = url.pathname.match(/^\/api\/entries\/(\d+)$/);
       if (idMatch) {
         const entryId = idMatch[1];
         if (req.method === "GET") {
-          const res = await runBridge("inspect", [entryId]);
+          const res = await callBridge("inspect", [entryId]);
           if (!res.ok) {
             return jsonResponse(
               { error: res.error || "Entry not found" },
@@ -932,7 +1582,9 @@ serverRef = Bun.serve({
         }
 
         if (req.method === "PUT") {
-          const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
+          const parsed = await readBoundedJson(req, MAX_ENTRY_JSON);
+          if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+          const body = parsed.data;
           const title = validateField(body.title, "Title", FIELD_LIMITS.title, true);
           const username = validateField(body.username, "Username", FIELD_LIMITS.username);
           const entryUrl = validateField(body.url, "URL", FIELD_LIMITS.url);
@@ -941,7 +1593,10 @@ serverRef = Bun.serve({
           const passModeRaw = String(body.passwordMode || "keep");
           const passMode = ["keep", "set", "clear"].includes(passModeRaw) ? passModeRaw : "keep";
           const newPass = validateField(body.password, "Password", FIELD_LIMITS.password);
-          const notes = validateField(body.notes, "Notes", FIELD_LIMITS.notes);
+          const keepNotes = body.notes === undefined;
+          const notesRaw = keepNotes
+            ? { ok: true as const, value: "", singleLine: "" }
+            : validateMultilineField(body.notes, "Notes", FIELD_LIMITS.longNotes);
           const totpModeRaw = String(body.totpMode || "keep");
           const totpMode = ["keep", "set", "clear"].includes(totpModeRaw) ? totpModeRaw : "keep";
           const newTotp = validateField(body.totp, "TOTP", FIELD_LIMITS.totp);
@@ -953,13 +1608,17 @@ serverRef = Bun.serve({
             folder,
             collection,
             newPass,
-            notes,
+            notesRaw,
             newTotp,
           ]) {
             if (!check.ok) return jsonResponse({ error: check.error }, 400);
           }
+          if (!notesRaw.ok) return jsonResponse({ error: notesRaw.error }, 400);
 
-          const res = await runBridge("update", [entryId], [
+          const ext = buildEntryExtPayloads(body, true, notesRaw.value);
+          if (!ext.ok) return jsonResponse({ error: ext.error }, 400);
+
+          const bridgeLines = [
             title.value,
             username.value,
             entryUrl.value,
@@ -967,44 +1626,121 @@ serverRef = Bun.serve({
             collection.value,
             passMode,
             passMode === "set" ? newPass.value : "",
-            notes.value,
+            notesRaw.singleLine,
             totpMode,
             totpMode === "set" ? newTotp.value : "",
-          ]);
+            ext.metaArg,
+            ext.secArg,
+          ];
+          if (keepNotes) bridgeLines.push("keep-notes");
+
+          const revision = body.revision;
+          if (typeof revision !== "string" || !/^(?:[0-9A-F]{48}){1,2}$/.test(revision))
+            return jsonResponse({ error: "An inspected item revision is required" }, 428);
+          const res = await callBridge("update", [entryId, revision], bridgeLines);
           if (!res.ok) {
             return jsonResponse(
               { error: res.error || "Failed to update entry" },
               bridgeErrorStatus(res.error)
             );
           }
-          return jsonResponse({ ok: true, elapsedUs: res.elapsedUs || 0 });
+          return jsonResponse({ ok: true, revision: res.revision || undefined, elapsedUs: res.elapsedUs || 0 });
         }
 
         if (req.method === "DELETE") {
-          const res = await runBridge("delete", [entryId]);
+          const res = await callBridge("delete", [entryId]);
           if (!res.ok) {
             return jsonResponse(
               { error: res.error || "Failed to delete entry" },
               bridgeErrorStatus(res.error)
             );
           }
-          return jsonResponse({ ok: true, elapsedUs: res.elapsedUs || 0 });
+          return jsonResponse({ ok: true, revision: res.revision || undefined, elapsedUs: res.elapsedUs || 0 });
         }
+      }
+
+      const dupMatch = url.pathname.match(/^\/api\/entries\/(\d+)\/duplicate$/);
+      if (dupMatch && req.method === "POST") {
+        const res = await callBridge("duplicate", [dupMatch[1]]);
+        if (!res.ok) {
+          return jsonResponse({ error: res.error || "Failed to duplicate entry" }, bridgeErrorStatus(res.error));
+        }
+        return jsonResponse({ ok: true, id: res.id, elapsedUs: res.elapsedUs || 0 }, 201);
+      }
+
+      const metaMatch = url.pathname.match(/^\/api\/entries\/(\d+)\/meta$/);
+      if (metaMatch && req.method === "PATCH") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data;
+        const favMode = body.favorite === true ? "true" : body.favorite === false ? "false" : "keep";
+        const archMode = body.archived === true ? "true" : body.archived === false ? "false" : "keep";
+        const trashMode = body.trashed === true ? "trash" : body.trashed === false ? "restore" : "keep";
+        const folderMode = body.folder !== undefined ? "set" : "keep";
+        const folderVal = validateField(body.folder, "Folder", FIELD_LIMITS.folder);
+        if (!folderVal.ok) return jsonResponse({ error: folderVal.error }, 400);
+        const collMode = body.collection !== undefined ? "set" : "keep";
+        const collVal = validateField(body.collection, "Collection", FIELD_LIMITS.collection);
+        if (!collVal.ok) return jsonResponse({ error: collVal.error }, 400);
+
+        let tagsMode = "keep";
+        let tagsJson = "[]";
+        if (Array.isArray(body.tags)) {
+          tagsMode = "set";
+          const clean = body.tags
+            .slice(0, FIELD_LIMITS.tags)
+            .map((t) => String(t || "").trim())
+            .filter((t) => t && !/[\u0000-\u001f\u007f]/.test(t) && Buffer.byteLength(t, "utf8") <= FIELD_LIMITS.tagLength);
+          tagsJson = JSON.stringify([...new Set(clean)]);
+        }
+
+        const normMetaType = body.itemType !== undefined ? normalizeItemType(body.itemType) : null;
+        if (body.itemType !== undefined && !normMetaType) {
+          return jsonResponse({ error: "Unsupported item category" }, 400);
+        }
+        const typeMode = normMetaType ? "set" : "keep";
+        const typeVal = normMetaType || "login";
+
+        const res = await callBridge("set-meta", [metaMatch[1]], [
+          favMode,
+          archMode,
+          trashMode,
+          folderMode,
+          folderMode === "set" ? folderVal.value : "",
+          collMode,
+          collMode === "set" ? collVal.value : "",
+          tagsMode,
+          tagsJson,
+          typeMode,
+          typeVal,
+        ]);
+        if (!res.ok) {
+          return jsonResponse({ error: res.error || "Failed to update entry state" }, bridgeErrorStatus(res.error));
+        }
+        return jsonResponse({ ok: true, elapsedUs: res.elapsedUs || 0 });
       }
 
       const revealMatch = url.pathname.match(/^\/api\/entries\/(\d+)\/reveal$/);
       if (revealMatch && req.method === "POST") {
         const entryId = revealMatch[1];
-        const body = (await req.json().catch(() => ({}))) as { field?: string };
-        const field = ["password", "notes", "totpSpec"].includes(String(body.field))
-          ? String(body.field)
-          : "password";
-        const res = await runBridge("reveal", [entryId, field]);
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { field?: string };
+        const rawField = String(body.field || "password");
+        const allowed =
+          ["password", "notes", "totpSpec", "totpUri", "all-edit"].includes(rawField) ||
+          /^sec:(?:\d+:\d+|[0-9a-fA-F-]{8,64})$/.test(rawField) ||
+          /^hist:\d+$/.test(rawField);
+        const field = allowed ? rawField : "password";
+        const res = await callBridge("reveal", [entryId, field]);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to reveal secret" },
             bridgeErrorStatus(res.error)
           );
+        }
+        if (field === "all-edit") {
+          return jsonResponse(res);
         }
         return jsonResponse({ value: res.value ?? "", elapsedUs: res.elapsedUs || 0 });
       }
@@ -1012,7 +1748,8 @@ serverRef = Bun.serve({
       const totpMatch = url.pathname.match(/^\/api\/entries\/(\d+)\/totp$/);
       if (totpMatch && req.method === "GET") {
         const entryId = totpMatch[1];
-        const res = await runBridge("totp", [entryId]);
+        const args = url.searchParams.get("passive") === "1" ? [entryId, "passive"] : [entryId];
+        const res = await callBridge("totp", args);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to generate TOTP" },
@@ -1023,6 +1760,8 @@ serverRef = Bun.serve({
           hasTotp: Boolean(res.hasTotp),
           totpCode: res.totpCode || "",
           totpRemainingSec: Number(res.totpRemainingSec || 0),
+          totpPeriodSec: Number(res.totpPeriodSec || 30),
+          totpDigits: Number(res.totpDigits || 6),
           elapsedUs: res.elapsedUs || 0,
         });
       }
@@ -1030,11 +1769,16 @@ serverRef = Bun.serve({
       const copyMatch = url.pathname.match(/^\/api\/entries\/(\d+)\/copy$/);
       if (copyMatch && req.method === "POST") {
         const entryId = copyMatch[1];
-        const body = (await req.json().catch(() => ({}))) as { field?: string };
-        const field = ["password", "username", "totp", "notes"].includes(String(body.field))
-          ? String(body.field)
-          : "password";
-        const res = await runBridge("copy", [entryId, field]);
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { field?: string };
+        const rawField = String(body.field || "password");
+        const allowed =
+          ["password", "username", "totp", "notes"].includes(rawField) ||
+          /^sec:(?:\d+:\d+|[0-9a-fA-F-]{8,64})$/.test(rawField) ||
+          /^hist:\d+$/.test(rawField);
+        const field = allowed ? rawField : "password";
+        const res = await callBridge("copy", [entryId, field]);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to copy" },
@@ -1048,7 +1792,11 @@ serverRef = Bun.serve({
               ? "username"
               : field === "notes"
                 ? "notes"
-                : "password";
+                : field.startsWith("sec:")
+                  ? "field value"
+                  : field.startsWith("hist:")
+                    ? "historical password"
+                    : "password";
         return jsonResponse({
           ok: true,
           remainingSec: Number(res.remainingSec || 0),
@@ -1063,14 +1811,29 @@ serverRef = Bun.serve({
     return new Response("Not Found", { status: 404, headers: BASE_HEADERS });
   },
   websocket: {
-    open() {
+    open(ws: ServerWebSocket<WsClientData>) {
+      activeSockets.add(ws);
+      ws.subscribe("vault-sync");
       activeTabs += 1;
       everHadTab = true;
       cancelIdleExit();
+      ensureStatusWatcher();
     },
-    message() {},
-    close() {
+    message(ws: ServerWebSocket<WsClientData>, message: string | Buffer) {
+      const byteLen = typeof message === "string" ? Buffer.byteLength(message, "utf8") : message.byteLength;
+      if (byteLen > 1024) {
+        ws.close(1009, "Message too large");
+        return;
+      }
+      if (ws.data?.authKind === "cookie" && (!ws.data.sid || !isCookieValid(ws.data.sid, false))) {
+        ws.close(4401, "Session expired");
+      }
+    },
+    close(ws: ServerWebSocket<WsClientData>) {
+      activeSockets.delete(ws);
+      ws.unsubscribe("vault-sync");
       activeTabs = Math.max(0, activeTabs - 1);
+      ensureStatusWatcher();
       if (activeTabs === 0) {
         scheduleIdleExit(cfg.idleExitSec, `all tabs closed (${cfg.idleExitSec}s grace)`);
       }

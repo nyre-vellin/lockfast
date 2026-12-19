@@ -1,591 +1,761 @@
-import { el, clear, mount } from '../dom.js';
-import { getSquircleAvatarData, inlineSvgIcon } from '../icons.js';
-import { renderColoredPassword, estimatePasswordStrength } from '../format.js';
+import { clear, el, mount } from '../dom.js';
+import {
+  CANONICAL_LIMITS,
+  cloneTemplateSections,
+  FIELD_TYPES,
+  getCategoryMeta,
+  ITEM_CATEGORIES,
+  normalizeItemType,
+} from '../categories.js';
+import { createSquircleAvatar, estimatePasswordStrength, formatTotpCode } from '../format.js';
+import { applyAvatar, icon } from '../icons.js';
 
-function updateHeroPreviewAvatar(node, titleVal, urlVal, entry) {
-  const cleanTitle = (titleVal || '').trim();
-  const cleanUrl = (urlVal || '').trim();
-  if (!cleanTitle && !cleanUrl && !entry?.username) {
-    node.className = 'item-avatar item-avatar-hero item-avatar-glyph';
-    node.dataset.kind = entry?.hasPasskey ? 'passkey' : 'note';
-    node.replaceChildren(inlineSvgIcon(entry?.hasPasskey ? 'passkey' : 'note', 'ico'));
-    node.style.removeProperty('--av-c1');
-    node.style.removeProperty('--av-c2');
-    node.style.removeProperty('--av-pastel-bg');
-    node.style.removeProperty('--av-pastel-fg');
-    return;
-  }
+const FIELD_TYPE_LABELS = {
+  text: 'Text',
+  concealed: 'Concealed',
+  url: 'URL',
+  totp: 'One-time password',
+  email: 'Email',
+  date: 'Date',
+  monthYear: 'Month and year',
+  phone: 'Phone',
+  address: 'Address',
+  sshKey: 'SSH private key',
+  reference: 'Reference',
+};
 
-  const av = getSquircleAvatarData(cleanTitle || entry?.title || 'Item', cleanUrl);
-  node.className = 'item-avatar item-avatar-hero';
-  node.dataset.kind = 'login';
-  node.textContent = av.initials;
-  node.style.setProperty('--av-c1', av.c1);
-  node.style.setProperty('--av-c2', av.c2);
-  node.style.setProperty('--av-pastel-bg', av.pastelBg);
-  node.style.setProperty('--av-pastel-fg', av.pastelFg);
-}
+function createSectionRowUI(sectionData, onChangeCallback) {
+  const titleInput = el('input', {
+    type: 'text',
+    className: 'section-title-input',
+    maxlength: String(CANONICAL_LIMITS.sectionTitle || 256),
+    value: sectionData.title || 'Details',
+    placeholder: 'Section name (e.g. Recovery, Card)',
+  });
 
-function buildModePills(name, options, initialVal, onChange) {
-  const group = el('div', { className: 'editor-mode-pills' });
-  for (const [val, label] of options) {
-    const input = el('input', {
-      type: 'radio',
-      name,
-      value: val,
-      checked: val === initialVal,
-      onChange: () => onChange(val),
+  const fieldsList = el('div', { className: 'composer-sec-fields' });
+
+  function addFieldRow(fld = { label: '', type: 'text', value: '' }) {
+    const labelIn = el('input', {
+      type: 'text',
+      className: 'fld-label-input',
+      maxlength: String(CANONICAL_LIMITS.fieldLabel || 256),
+      value: fld.label || '',
+      placeholder: 'Field name',
     });
-    group.appendChild(el('label', { className: 'editor-mode-pill' }, input, el('span', null, label)));
+    const typeSel = el(
+      'select',
+      { className: 'fld-type-select', 'aria-label': 'Field type' },
+      ...FIELD_TYPES.map((value) =>
+        el('option', { value, textContent: FIELD_TYPE_LABELS[value] || value })
+      )
+    );
+    typeSel.value = FIELD_TYPES.includes(fld.type) ? fld.type : 'text';
+
+    let secretVisible = false;
+    function buildValueControl(typeId, val) {
+      const multi = typeId === 'sshKey' || typeId === 'address' || String(val || '').includes('\n');
+      if (multi) {
+        const ta = el('textarea', {
+          className: `fld-value-input fld-value-textarea${typeId === 'sshKey' ? ' mono-text' : ''}${typeId === 'sshKey' && !secretVisible ? ' is-secret-blur' : ''}`,
+          rows: typeId === 'sshKey' ? '3' : '2',
+          maxlength: String(CANONICAL_LIMITS.fieldValue || 8192),
+          placeholder: typeId === 'sshKey' ? '-----BEGIN OPENSSH PRIVATE KEY-----' : 'Value',
+          autocomplete: 'off',
+          spellcheck: 'false',
+        });
+        ta.value = val || '';
+        return ta;
+      }
+      return el('input', {
+        type: !secretVisible && ['concealed', 'totp'].includes(typeId) ? 'password' : 'text',
+        className: 'fld-value-input',
+        maxlength: String(CANONICAL_LIMITS.fieldValue || 8192),
+        value: val || '',
+        placeholder: typeId === 'monthYear' ? 'MM/YYYY' : typeId === 'date' ? 'YYYY-MM-DD' : 'Value',
+        autocomplete: 'off',
+      });
+    }
+
+    let valInput = buildValueControl(typeSel.value, fld.value || '');
+    const valWrap = el('div', { className: 'composer-fld-val-wrap' });
+
+    function refreshValueControl(keepValue = true) {
+      const prevVal = keepValue ? valInput.value : '';
+      const next = buildValueControl(typeSel.value, prevVal);
+      valInput.replaceWith(next);
+      valInput = next;
+    }
+
+    typeSel.addEventListener('change', () => {
+      refreshValueControl(true);
+      onChangeCallback?.();
+    });
+
+    const toggleEye = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn-icon btn-xs',
+        title: 'Show / Hide field value',
+        onClick: () => {
+          secretVisible = !secretVisible;
+          if (valInput.tagName === 'TEXTAREA') {
+            valInput.classList.toggle('is-secret-blur', typeSel.value === 'sshKey' && !secretVisible);
+          } else {
+            valInput.type = secretVisible || !['concealed', 'totp'].includes(typeSel.value) ? 'text' : 'password';
+          }
+        },
+      },
+      icon('eye', 'ico ico-xs')
+    );
+
+    valWrap.append(valInput, toggleEye);
+
+    const delBtn = el(
+      'button',
+      {
+        type: 'button',
+        className: 'btn-icon btn-xs text-danger',
+        title: 'Remove field',
+        'aria-label': 'Remove field',
+        onClick: () => {
+          row.remove();
+          onChangeCallback?.();
+        },
+      },
+      icon('x', 'ico ico-xs')
+    );
+
+    const row = el(
+      'div',
+      {
+        className: 'composer-custom-fld',
+        dataset: { fieldId: fld.id || '' },
+      },
+      labelIn,
+      typeSel,
+      valWrap,
+      delBtn
+    );
+    fieldsList.appendChild(row);
   }
-  return group;
+
+  for (const f of sectionData.fields || []) {
+    addFieldRow(f);
+  }
+
+  const card = el(
+    'div',
+    { className: 'composer-section-card stack' },
+    el(
+      'div',
+      { className: 'composer-sec-head' },
+      titleInput,
+      el(
+        'div',
+        { className: 'composer-sec-head-actions' },
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-ghost btn-xs',
+            onClick: () => addFieldRow({ label: '', type: 'text', value: '' }),
+          },
+          '+ Add Field'
+        ),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn-icon btn-xs text-danger',
+            title: 'Remove section',
+            onClick: () => card.remove(),
+          },
+          icon('trash', 'ico ico-xs')
+        )
+      )
+    ),
+    fieldsList
+  );
+
+  card._readSection = () => {
+    const fields = [];
+    for (const row of fieldsList.querySelectorAll('.composer-custom-fld')) {
+      const fid = row.dataset.fieldId || '';
+      const label = row.querySelector('.fld-label-input')?.value?.trim() || '';
+      const type = row.querySelector('.fld-type-select')?.value || 'text';
+      const value = row.querySelector('.fld-value-input')?.value || '';
+      if (label || value) {
+        const obj = { label: label || 'Field', type, value };
+        if (fid) obj.id = fid;
+        fields.push(obj);
+      }
+    }
+    return {
+      title: titleInput.value.trim() || 'Details',
+      fields,
+    };
+  };
+
+  return card;
 }
 
 export function renderInPlaceEditor({
   container,
-  mode = 'edit',
+  mode = 'create',
   entry = null,
-  existingNotes = '',
+  initialType = 'login',
   onSave,
   onCancel,
-  onGenerateSecret,
+  onGenerate,
+  onPreviewTotp,
 }) {
-  if (!container) return null;
-  const isEdit = mode === 'edit' && Boolean(entry);
-  const initialTitle = isEdit ? (entry.title || '') : entry ? `${entry.title || 'Entry'} (Copy)` : '';
-  const initialUsername = entry?.username || '';
-  const initialUrl = entry?.url || '';
-  const initialFolder = entry?.folder || '';
-  const initialCollection = entry?.collection || '';
-  const initialNotes = isEdit ? (existingNotes || '') : '';
+  let activeType = normalizeItemType(mode === 'edit' ? (entry?.itemType || initialType || 'login') : (initialType || 'login'));
+  let catMeta = getCategoryMeta(activeType);
 
-  let pwMode = isEdit ? 'keep' : 'set';
-  let totpMode = isEdit ? 'keep' : 'set';
-  let genMode = 'password';
-  let latestGenerated = '';
-
-  const formId = 'inline-edit-form';
-  const saveBtn = el(
-    'button',
-    {
-      type: 'submit',
-      id: 'inline-edit-save-btn',
-      className: 'btn btn-primary btn-sm',
-      form: formId,
+  const isEdit = mode === 'edit' && entry != null;
+  const avatarPreview = createSquircleAvatar({
+    entry: {
+      title: entry?.title || 'New Item',
+      url: entry?.url || '',
+      itemType: activeType,
     },
-    'Save',
-  );
-
-  const cancelBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'inline-edit-cancel-btn',
-      className: 'btn btn-ghost btn-sm',
-      onClick: onCancel,
-    },
-    el('span', null, 'Cancel'),
-    el('kbd', null, 'Esc'),
-  );
-
-  const stickyLabel = isEdit ? `Editing #${entry.id}` : entry ? 'Duplicate Item' : 'New Item';
-  const stickyBar = el(
-    'header',
-    { className: 'detail-sticky-bar' },
-    el('div', { className: 'detail-sticky-left' }, el('span', { className: 'editor-status-badge' }, stickyLabel)),
-    el('div', { className: 'detail-sticky-actions' }, cancelBtn, saveBtn),
-  );
-
-  const errorBanner = el('p', {
-    id: 'inline-edit-error',
-    className: 'form-error',
-    role: 'alert',
-    hidden: true,
+    sizeClass: 'lg',
   });
 
-  const avatarPreview = el('div', { id: 'inline-edit-avatar', ariaHidden: 'true' });
+  const typeSelect = el(
+    'select',
+    { id: 'ed-item-type', className: 'ed-type-select', 'aria-label': 'Item template category' },
+    ...ITEM_CATEGORIES.map((c) => el('option', { value: c.id, textContent: c.label }))
+  );
+  typeSelect.value = activeType;
+
   const titleInput = el('input', {
-    id: 'inline-edit-title',
-    name: 'title',
+    id: 'ed-title',
     type: 'text',
-    className: 'editor-hero-title-input',
+    className: 'ed-title-input',
     maxlength: '127',
     required: true,
-    autocomplete: 'off',
-    placeholder: 'Item title',
-    value: initialTitle,
+    value: entry?.title || '',
+    placeholder: `${catMeta.label} name…`,
   });
 
   const usernameInput = el('input', {
-    id: 'inline-edit-username',
-    name: 'username',
+    id: 'ed-username',
     type: 'text',
     maxlength: '127',
+    value: entry?.username || '',
+    placeholder: catMeta.primaryUserPlaceholder || 'alice@example.com',
     autocomplete: 'off',
     autocorrect: 'off',
     autocapitalize: 'none',
     spellcheck: 'false',
-    placeholder: 'username or email',
-    value: initialUsername,
   });
+  const usernameLabelEl = el('label', { for: 'ed-username', textContent: catMeta.primaryUserLabel || 'Username' });
 
   const pwInput = el('input', {
-    id: 'inline-edit-password',
-    name: 'password',
+    id: 'ed-password',
     type: 'password',
     maxlength: '255',
+    value: entry?.password || '',
+    placeholder: isEdit ? 'Password (loaded securely)' : 'Enter or generate a strong password',
     autocomplete: 'new-password',
-    disabled: isEdit,
-    placeholder: isEdit
-      ? (entry.hasPassword ? '(keeping existing password)' : '(no password set)')
-      : 'Enter or generate a strong password',
+  });
+  const pwLabelEl = el('label', { for: 'ed-password', textContent: catMeta.primarySecretLabel || 'Password' });
+
+  const pwToggleBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-subtle btn-sm',
+    'aria-pressed': 'false',
+    textContent: 'Show',
+    onClick: () => {
+      const nextShow = pwInput.type === 'password';
+      pwInput.type = nextShow ? 'text' : 'password';
+      pwToggleBtn.setAttribute('aria-pressed', nextShow ? 'true' : 'false');
+      pwToggleBtn.textContent = nextShow ? 'Hide' : 'Show';
+    },
   });
 
-  const pwToggleBtn = el(
-    'button',
-    {
-      type: 'button',
-      id: 'inline-edit-pw-toggle',
-      className: 'btn btn-subtle btn-sm',
-      ariaPressed: 'false',
-      onClick: () => {
-        const show = pwInput.type === 'password';
-        pwInput.type = show ? 'text' : 'password';
-        pwToggleBtn.textContent = show ? 'Hide' : 'Show';
-        pwToggleBtn.setAttribute('aria-pressed', show ? 'true' : 'false');
-      },
-    },
-    'Show',
+  const strengthBar = el('div', { id: 'ed-strength-bar', className: 'strength-bar' });
+  const strengthText = el('span', { className: 'muted ed-strength-hint', textContent: 'Empty' });
+
+  function updateStrength() {
+    const info = estimatePasswordStrength(pwInput.value);
+    strengthBar.style.width = `${info.score}%`;
+    strengthBar.dataset.tier = info.tier;
+    strengthText.textContent = info.score > 0 ? `${info.label} · ${info.entropyBits} bits` : 'Optional';
+  }
+  pwInput.addEventListener('input', updateStrength);
+
+  // Sequenced Generator Popover with request ID guard
+  let genMode = 'password';
+  let genReqSeq = 0;
+  let genSliderDebounce = null;
+  const genPopover = el('div', {
+    id: 'ed-gen-popover',
+    className: 'inline-gen-popover popover-menu',
+    popover: 'auto',
+  });
+  const genLenSlider = el('input', {
+    id: 'ed-gen-len',
+    type: 'range',
+    min: '8',
+    max: '64',
+    value: '24',
+  });
+  const genLenReadout = el('strong', { textContent: '24' });
+  const genModeToggle = el('button', {
+    type: 'button',
+    className: 'btn btn-subtle btn-xs',
+    textContent: 'Passphrase',
+  });
+
+  async function applySequencedGen() {
+    const seq = ++genReqSeq;
+    const lenOrWords = genMode === 'passphrase' ? Math.max(4, Math.min(8, Math.round(Number(genLenSlider.value) / 6))) : Number(genLenSlider.value);
+    const pw = await onGenerate({ mode: genMode, length: lenOrWords, words: lenOrWords });
+    if (seq !== genReqSeq || !pw) return;
+    pwInput.value = pw;
+    updateStrength();
+  }
+
+  genLenSlider.addEventListener('input', () => {
+    genLenReadout.textContent = genLenSlider.value;
+    if (genSliderDebounce) clearTimeout(genSliderDebounce);
+    genSliderDebounce = setTimeout(() => {
+      void applySequencedGen();
+    }, 90);
+  });
+
+  genModeToggle.addEventListener('click', async () => {
+    genMode = genMode === 'password' ? 'passphrase' : 'password';
+    genModeToggle.textContent = genMode === 'password' ? 'Passphrase' : 'Random chars';
+    await applySequencedGen();
+  });
+
+  const genRefreshBtn = el('button', {
+    type: 'button',
+    className: 'btn btn-primary btn-xs',
+    textContent: 'Generate',
+    onClick: () => void applySequencedGen(),
+  });
+
+  mount(
+    genPopover,
+    el(
+      'div',
+      { className: 'inline-gen-head' },
+      el('span', { textContent: 'Strong Secret' }),
+      el('div', { className: 'inline-gen-actions' }, genModeToggle, genRefreshBtn)
+    ),
+    el(
+      'div',
+      { className: 'inline-gen-controls' },
+      el('label', { for: 'ed-gen-len' }, 'Length: ', genLenReadout),
+      genLenSlider
+    )
   );
 
   const genTriggerBtn = el(
     'button',
     {
       type: 'button',
-      id: 'inline-gen-popover-btn',
       className: 'btn btn-secondary btn-sm',
-      popovertarget: 'inline-gen-popover',
-      ariaExpanded: 'false',
+      popovertarget: 'ed-gen-popover',
+      onClick: () => {
+        if (!pwInput.value) void applySequencedGen();
+      },
     },
-    inlineSvgIcon('dice', 'ico ico-xs'),
-    el('span', null, 'Generate'),
+    icon('dice', 'ico ico-sm'),
+    el('span', { textContent: 'Generate' })
   );
 
-  const strengthBar = el('div', { id: 'inline-edit-strength-bar', className: 'strength-bar' });
-  const strengthLabel = el('span', { id: 'inline-edit-strength-label', className: 'field-hint' }, '');
+  // Websites (Primary + Extra URLs)
+  const urlsContainer = el('div', { className: 'ed-urls-stack stack' });
+  const primaryUrlInput = el('input', {
+    id: 'ed-url',
+    type: 'text',
+    maxlength: '255',
+    value: entry?.url || '',
+    placeholder: 'https://example.com',
+    autocomplete: 'off',
+    autocorrect: 'off',
+    autocapitalize: 'none',
+    spellcheck: 'false',
+  });
 
-  const syncStrength = () => {
-    const s = estimatePasswordStrength(pwInput.value);
-    strengthBar.style.setProperty('--pw-pct', `${s.pct}%`);
-    strengthBar.style.setProperty('--pw-bar-color', s.color);
-    if (!pwInput.value) {
-      strengthLabel.textContent = isEdit && pwMode === 'keep' ? 'Existing password untouched unless replaced.' : '';
-    } else {
-      const tier = s.tier.charAt(0).toUpperCase() + s.tier.slice(1);
-      strengthLabel.textContent = `${tier} (${s.bits} bits estimated)`;
-    }
-  };
-
-  // Inline Password Generator Popover Elements
-  const genPreviewBox = el('div', { id: 'inline-gen-preview', className: 'inline-gen-preview mono-text' }, 'Generating…');
-  const genEntropyPill = el('span', { className: 'strength-pill', dataset: { tier: 'strong' } }, '—');
-
-  const pwLenVal = el('strong', null, '24');
-  const pwLenRange = el('input', { type: 'range', min: '8', max: '64', value: '24' });
-  const chkUpper = el('input', { type: 'checkbox', checked: true });
-  const chkLower = el('input', { type: 'checkbox', checked: true });
-  const chkDigits = el('input', { type: 'checkbox', checked: true });
-  const chkSymbols = el('input', { type: 'checkbox', checked: true });
-
-  const pwOptsPane = el(
-    'div',
-    { className: 'inline-gen-opts' },
-    el('div', { className: 'inline-gen-range-row' }, el('span', null, 'Length: ', pwLenVal), pwLenRange),
-    el(
-      'div',
-      { className: 'inline-gen-flags' },
-      el('label', { className: 'chip-check' }, chkUpper, 'A-Z'),
-      el('label', { className: 'chip-check' }, chkLower, 'a-z'),
-      el('label', { className: 'chip-check' }, chkDigits, '0-9'),
-      el('label', { className: 'chip-check' }, chkSymbols, '!@#'),
-    ),
-  );
-
-  const ppWordsVal = el('strong', null, '5');
-  const ppWordsRange = el('input', { type: 'range', min: '3', max: '10', value: '5' });
-  const ppNumChk = el('input', { type: 'checkbox', checked: true });
-  const ppOptsPane = el(
-    'div',
-    { className: 'inline-gen-opts', hidden: true },
-    el('div', { className: 'inline-gen-range-row' }, el('span', null, 'Words: ', ppWordsVal), ppWordsRange),
-    el('label', { className: 'chip-check' }, ppNumChk, 'Append digit'),
-  );
-
-  const pinLenVal = el('strong', null, '6');
-  const pinLenRange = el('input', { type: 'range', min: '4', max: '12', value: '6' });
-  const pinOptsPane = el(
-    'div',
-    { className: 'inline-gen-opts', hidden: true },
-    el('div', { className: 'inline-gen-range-row' }, el('span', null, 'Digits: ', pinLenVal), pinLenRange),
-  );
-
-  const runPreview = async () => {
-    const payload = { mode: genMode, copy: false };
-    if (genMode === 'password') {
-      payload.length = Number(pwLenRange.value) || 24;
-      payload.upper = chkUpper.checked;
-      payload.lower = chkLower.checked;
-      payload.digits = chkDigits.checked;
-      payload.symbols = chkSymbols.checked;
-      payload.noAmbiguous = true;
-    } else if (genMode === 'passphrase') {
-      payload.words = Number(ppWordsRange.value) || 5;
-      payload.separator = '-';
-      payload.capitalize = true;
-      payload.includeNumber = ppNumChk.checked;
-    } else {
-      payload.length = Number(pinLenRange.value) || 6;
-    }
-    try {
-      const res = await onGenerateSecret(payload);
-      latestGenerated = res.password || '';
-      renderColoredPassword(genPreviewBox, latestGenerated);
-      const tier = res.strengthTier || 'strong';
-      genEntropyPill.dataset.tier = tier;
-      genEntropyPill.textContent = `${res.entropyBits || 0} bits · ${tier.toUpperCase()}`;
-    } catch (err) {
-      genPreviewBox.textContent = err.message || 'Generation failed';
-    }
-  };
-
-  const tabBtns = [
-    ['password', 'Password'],
-    ['passphrase', 'Passphrase'],
-    ['pin', 'PIN'],
-  ].map(([m, lbl]) => {
-    const btn = el(
+  function addExtraUrlRow(val = '') {
+    const inp = el('input', {
+      type: 'text',
+      className: 'ed-extra-url-input',
+      maxlength: '255',
+      value: val,
+      placeholder: 'https://alternate-domain.example',
+      autocomplete: 'off',
+      autocorrect: 'off',
+      autocapitalize: 'none',
+      spellcheck: 'false',
+    });
+    const rm = el(
       'button',
       {
         type: 'button',
-        className: 'inline-gen-tab',
-        ariaPressed: m === 'password' ? 'true' : 'false',
-        onClick: () => {
-          genMode = m;
-          for (const b of tabBtns) {
-            b.setAttribute('aria-pressed', b.dataset.mode === m ? 'true' : 'false');
-          }
-          pwOptsPane.hidden = m !== 'password';
-          ppOptsPane.hidden = m !== 'passphrase';
-          pinOptsPane.hidden = m !== 'pin';
-          void runPreview();
-        },
+        className: 'btn-icon btn-xs text-danger',
+        title: 'Remove URL',
+        onClick: () => row.remove(),
       },
-      lbl,
+      icon('x', 'ico ico-xs')
     );
-    btn.dataset.mode = m;
-    return btn;
-  });
-
-  const syncRange = (slider) => {
-    slider.style.setProperty('--attr-min', slider.min || '0');
-    slider.style.setProperty('--attr-max', slider.max || '100');
-    slider.style.setProperty('--control-value', slider.value);
-  };
-
-  for (const [ctrl, display] of [[pwLenRange, pwLenVal], [ppWordsRange, ppWordsVal], [pinLenRange, pinLenVal]]) {
-    syncRange(ctrl);
-    ctrl.addEventListener('input', () => {
-      display.textContent = ctrl.value;
-      syncRange(ctrl);
-      void runPreview();
-    });
+    const row = el('div', { className: 'input-with-actions' }, inp, rm);
+    urlsContainer.appendChild(row);
   }
-  for (const chk of [chkUpper, chkLower, chkDigits, chkSymbols, ppNumChk]) {
-    chk.addEventListener('change', () => { void runPreview(); });
+  for (const u of entry?.extraUrls || []) {
+    addExtraUrlRow(u);
   }
 
-  let pwModeGroup = null;
-  const setPwMode = (val) => {
-    pwMode = val;
-    const enable = val === 'set';
-    pwInput.disabled = !enable;
-    if (!enable) pwInput.value = '';
-    if (pwModeGroup) {
-      const radio = pwModeGroup.querySelector(`input[value="${val}"]`);
-      if (radio) radio.checked = true;
-    }
-    syncStrength();
-  };
-
-  const genPopover = el(
-    'div',
-    {
-      id: 'inline-gen-popover',
-      className: 'inline-gen-popover',
-      popover: 'auto',
-      onToggle: (e) => {
-        const isOpen = e.newState === 'open';
-        genTriggerBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-        if (isOpen) void runPreview();
-      },
-    },
-    el('div', { className: 'inline-gen-tabs' }, ...tabBtns),
-    el('div', { className: 'inline-gen-preview-head' }, genEntropyPill),
-    genPreviewBox,
-    pwOptsPane,
-    ppOptsPane,
-    pinOptsPane,
-    el(
-      'div',
-      { className: 'inline-gen-actions' },
-      el(
-        'button',
-        { type: 'button', className: 'btn btn-subtle btn-sm', onClick: () => { void runPreview(); } },
-        'Regenerate',
-      ),
-      el(
-        'button',
-        {
-          type: 'button',
-          id: 'inline-gen-use-btn',
-          className: 'btn btn-primary btn-sm',
-          onClick: async () => {
-            if (!latestGenerated) await runPreview();
-            if (!latestGenerated) return;
-            if (isEdit && pwMode !== 'set') setPwMode('set');
-            pwInput.disabled = false;
-            pwInput.value = latestGenerated;
-            pwInput.type = 'text';
-            pwToggleBtn.textContent = 'Hide';
-            pwToggleBtn.setAttribute('aria-pressed', 'true');
-            syncStrength();
-            if (typeof genPopover.hidePopover === 'function') genPopover.hidePopover();
-            pwInput.focus();
-          },
-        },
-        'Use Password',
-      ),
-    ),
-  );
-
-  if (isEdit) {
-    pwModeGroup = buildModePills(
-      'inline-pw-mode',
-      [['keep', 'Keep existing'], ['set', 'Replace'], ['clear', 'Clear']],
-      'keep',
-      setPwMode,
-    );
-  }
-
-  pwInput.addEventListener('input', syncStrength);
-
+  // TOTP + Live Debounced Preview Badge
   const totpInput = el('input', {
-    id: 'inline-edit-totp',
-    name: 'totp',
+    id: 'ed-totp',
     type: 'text',
     maxlength: '255',
+    value: entry?.totpSpec || '',
+    placeholder: 'Base32 secret (JBSWY3D...) or otpauth://totp/...',
     autocomplete: 'off',
     autocorrect: 'off',
     autocapitalize: 'none',
     spellcheck: 'false',
-    disabled: isEdit,
-    placeholder: isEdit
-      ? (entry.hasTotp ? '(keeping existing TOTP)' : 'JBSWY3DPEHPK3PXP or otpauth://totp/...')
-      : 'JBSWY3DPEHPK3PXP or otpauth://totp/...',
   });
+  const totpPreviewBadge = el('span', { className: 'ed-totp-preview', hidden: true });
+  let totpDebounce = null;
+  let totpPreviewSeq = 0;
 
-  const totpModeGroup = isEdit
-    ? buildModePills(
-        'inline-totp-mode',
-        [['keep', 'Keep existing'], ['set', 'Replace'], ['clear', 'Clear']],
-        'keep',
-        (val) => {
-          totpMode = val;
-          const enable = val === 'set';
-          totpInput.disabled = !enable;
-          if (!enable) totpInput.value = '';
-        },
-      )
-    : null;
-
-  const urlInput = el('input', {
-    id: 'inline-edit-url',
-    name: 'url',
-    type: 'text',
-    maxlength: '255',
-    autocomplete: 'off',
-    autocorrect: 'off',
-    autocapitalize: 'none',
-    spellcheck: 'false',
-    placeholder: 'https://example.com',
-    value: initialUrl,
+  async function refreshTotpPreviewNow() {
+    const spec = totpInput.value.trim();
+    if (!spec || typeof onPreviewTotp !== 'function') {
+      totpPreviewBadge.hidden = true;
+      return;
+    }
+    const seq = ++totpPreviewSeq;
+    try {
+      const res = await onPreviewTotp(spec);
+      if (seq !== totpPreviewSeq) return;
+      totpPreviewBadge.hidden = false;
+      totpPreviewBadge.classList.remove('is-error');
+      totpPreviewBadge.textContent = `Live: ${formatTotpCode(res.totpCode)} (${res.totpRemainingSec}s)`;
+    } catch {
+      if (seq !== totpPreviewSeq) return;
+      totpPreviewBadge.hidden = false;
+      totpPreviewBadge.classList.add('is-error');
+      totpPreviewBadge.textContent = 'Invalid secret format';
+    }
+  }
+  totpInput.addEventListener('input', () => {
+    if (totpDebounce) clearTimeout(totpDebounce);
+    if (!totpInput.value.trim()) {
+      totpPreviewBadge.hidden = true;
+      return;
+    }
+    totpDebounce = setTimeout(() => {
+      void refreshTotpPreviewNow();
+    }, 280);
   });
 
   const folderInput = el('input', {
-    id: 'inline-edit-folder',
-    name: 'folder',
+    id: 'ed-folder',
     type: 'text',
     maxlength: '127',
-    list: 'folder-datalist',
+    value: entry?.folder || '',
+    placeholder: 'e.g. Work, Personal',
     autocomplete: 'off',
-    placeholder: 'e.g. Work, Finance',
-    value: initialFolder,
   });
+  folderInput.setAttribute('list', 'folder-datalist');
 
   const collectionInput = el('input', {
-    id: 'inline-edit-collection',
-    name: 'collection',
+    id: 'ed-collection',
     type: 'text',
     maxlength: '255',
-    list: 'collection-datalist',
+    value: entry?.collection || '',
+    placeholder: 'e.g. Engineering, Ops',
     autocomplete: 'off',
-    placeholder: 'e.g. Favorites, DevOps',
-    value: initialCollection,
   });
+  collectionInput.setAttribute('list', 'collection-datalist');
 
-  const notesCount = el('span', { className: 'field-hint' });
-  const notesInput = el('input', {
-    id: 'inline-edit-notes',
-    name: 'notes',
+  // Tag chip editor
+  const tagsSet = new Set(Array.isArray(entry?.tags) ? entry.tags : []);
+  const tagsWrap = el('div', { className: 'tags-editor-chips' });
+  const tagInput = el('input', {
+    id: 'ed-tag-input',
     type: 'text',
-    maxlength: '511',
+    maxlength: '40',
+    placeholder: 'Add tag (Enter)…',
     autocomplete: 'off',
-    placeholder: 'Optional single-line notes',
-    value: initialNotes,
+  });
+  function renderTagChips() {
+    clear(tagsWrap);
+    for (const tag of tagsSet) {
+      tagsWrap.appendChild(
+        el(
+          'span',
+          { className: 'tag-chip' },
+          el('span', { textContent: tag }),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'tag-chip-rm',
+              'aria-label': `Remove tag ${tag}`,
+              onClick: () => {
+                tagsSet.delete(tag);
+                renderTagChips();
+              },
+            },
+            '×'
+          )
+        )
+      );
+    }
+  }
+  tagInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ',') {
+      e.preventDefault();
+      const val = tagInput.value.replace(/,/g, '').trim();
+      if (val && tagsSet.size < 32) {
+        tagsSet.add(val.slice(0, 40));
+        tagInput.value = '';
+        renderTagChips();
+      }
+    }
+  });
+  renderTagChips();
+
+  // Multi-line Notes (<textarea>)
+  const notesByteCount = el('small', { id: 'ed-notes-bytes', className: 'muted' });
+  const notesInput = el('textarea', {
+    id: 'ed-notes',
+    rows: activeType === 'note' ? '9' : '4',
+    className: 'ed-notes-textarea',
+    maxlength: '65536',
+    placeholder: 'Multi-line private notes, recovery codes, or instructions…',
+  });
+  notesInput.value = entry?.notes || '';
+  const updateNotesBytes = () => {
+    const len = new TextEncoder().encode(notesInput.value || '').length;
+    notesByteCount.textContent = `(${len.toLocaleString()} / 65,536 bytes)`;
+  };
+  notesInput.addEventListener('input', updateNotesBytes);
+  updateNotesBytes();
+
+  // Custom Sections container
+  const sectionsContainer = el('div', { className: 'composer-sections-stack stack' });
+  const initialSections =
+    Array.isArray(entry?.sections) && entry.sections.length > 0
+      ? entry.sections
+      : cloneTemplateSections(activeType);
+  for (const s of initialSections) {
+    sectionsContainer.appendChild(createSectionRowUI(s));
+  }
+
+  // Template switching handler (only when creating or explicitly switching template)
+  typeSelect.addEventListener('change', () => {
+    activeType = typeSelect.value;
+    catMeta = getCategoryMeta(activeType);
+    usernameLabelEl.textContent = catMeta.primaryUserLabel || 'Username';
+    usernameInput.placeholder = catMeta.primaryUserPlaceholder || '';
+    pwLabelEl.textContent = catMeta.primarySecretLabel || 'Password';
+    titleInput.placeholder = `${catMeta.label} name…`;
+    notesInput.rows = activeType === 'note' ? 9 : 4;
+    applyAvatar(avatarPreview, titleInput.value || catMeta.label, primaryUrlInput.value, activeType);
+
+    const hasUserTypedCustom = [...sectionsContainer.querySelectorAll('.fld-value-input')].some((i) => i.value.trim() !== '');
+    if (!isEdit && !hasUserTypedCustom) {
+      clear(sectionsContainer);
+      for (const s of cloneTemplateSections(activeType)) {
+        sectionsContainer.appendChild(createSectionRowUI(s));
+      }
+    }
   });
 
-  const updateBytes = () => {
-    const bytes = new TextEncoder().encode(notesInput.value || '').length;
-    notesCount.textContent = `(${bytes} / 511 bytes, single-line)`;
-  };
-  notesInput.addEventListener('input', updateBytes);
-  updateBytes();
+  const errorBanner = el('p', { id: 'ed-error-banner', className: 'form-error', role: 'alert', hidden: true });
+  const saveBtn = el('button', {
+    type: 'submit',
+    id: 'ed-save-btn',
+    className: 'btn btn-primary btn-sm',
+    textContent: isEdit ? 'Save Changes' : `Save ${catMeta.label}`,
+  });
+  const cancelBtn = el('button', {
+    type: 'button',
+    id: 'ed-cancel-btn',
+    className: 'btn btn-ghost btn-sm',
+    textContent: 'Cancel',
+    onClick: onCancel,
+  });
 
-  const refreshHeroPreview = () => {
-    updateHeroPreviewAvatar(avatarPreview, titleInput.value, urlInput.value, entry);
-  };
-  titleInput.addEventListener('input', refreshHeroPreview);
-  urlInput.addEventListener('input', refreshHeroPreview);
-  refreshHeroPreview();
-  syncStrength();
+  const syncAvatar = () => applyAvatar(avatarPreview, titleInput.value || catMeta.label, primaryUrlInput.value, activeType);
+  titleInput.addEventListener('input', syncAvatar);
+  primaryUrlInput.addEventListener('input', syncAvatar);
 
-  const heroEditRow = el(
+  const toolbar = el(
     'div',
-    { className: 'inspector-hero editor-hero' },
-    el(
-      'div',
-      { className: 'hero-identity editor-hero-identity' },
-      avatarPreview,
-      el(
-        'div',
-        { className: 'editor-hero-field' },
-        el('label', { htmlFor: 'inline-edit-title', className: 'field-label' }, 'Title'),
-        titleInput,
-      ),
-    ),
-  );
-
-  const credsCard = el(
-    'section',
-    { className: 'detail-card detail-card-grouped', ariaLabelledby: 'edit-creds-heading' },
-    el('h2', { id: 'edit-creds-heading', className: 'card-section-title' }, 'Credentials'),
-    el(
-      'div',
-      { className: 'editor-field-row' },
-      el('label', { htmlFor: 'inline-edit-username', className: 'field-label' }, 'Username / Email'),
-      usernameInput,
-    ),
-    el(
-      'div',
-      { className: 'editor-field-row' },
-      el('label', { htmlFor: 'inline-edit-password', className: 'field-label' }, 'Password'),
-      pwModeGroup,
-      el('div', { className: 'input-with-actions' }, pwInput, pwToggleBtn, genTriggerBtn),
-      el('div', { className: 'strength-meter', ariaHidden: 'true' }, strengthBar),
-      strengthLabel,
-      genPopover,
-    ),
-    el(
-      'div',
-      { className: 'editor-field-row' },
-      el('label', { htmlFor: 'inline-edit-totp', className: 'field-label' }, 'One-Time Password (TOTP)'),
-      totpModeGroup,
-      totpInput,
-    ),
-  );
-
-  const orgCard = el(
-    'section',
-    { className: 'detail-card detail-card-grouped', ariaLabelledby: 'edit-web-heading' },
-    el('h2', { id: 'edit-web-heading', className: 'card-section-title' }, 'Website & Organization'),
-    el(
-      'div',
-      { className: 'editor-field-row' },
-      el('label', { htmlFor: 'inline-edit-url', className: 'field-label' }, 'Website URL'),
-      urlInput,
-    ),
-    el(
-      'div',
-      { className: 'field-row-split editor-split-row' },
-      el('div', { className: 'field' }, el('label', { htmlFor: 'inline-edit-folder', className: 'field-label' }, 'Folder'), folderInput),
-      el('div', { className: 'field' }, el('label', { htmlFor: 'inline-edit-collection', className: 'field-label' }, 'Collection'), collectionInput),
-    ),
-    entry?.hasPasskey
-      ? el('p', { className: 'info-pill editor-passkey-note' }, 'FIDO2 Passkey attached to this item will be preserved untouched.')
-      : null,
-  );
-
-  const notesCard = el(
-    'section',
-    { className: 'detail-card detail-card-grouped', ariaLabelledby: 'edit-notes-heading' },
-    el('h2', { id: 'edit-notes-heading', className: 'card-section-title' }, 'Notes'),
-    el(
-      'div',
-      { className: 'editor-field-row' },
-      el('div', { className: 'field-label-bar' }, el('label', { htmlFor: 'inline-edit-notes', className: 'field-label' }, 'Secure Notes'), notesCount),
-      notesInput,
-    ),
+    { className: 'inspector-toolbar ed-toolbar' },
+    el('span', { className: 'ed-mode-pill', textContent: isEdit ? 'Editing Item' : 'New Item' }),
+    el('div', { className: 'inspector-toolbar-spacer' }),
+    cancelBtn,
+    saveBtn
   );
 
   const form = el(
     'form',
     {
-      id: formId,
-      className: 'detail-canvas-body editor-form-body',
+      id: 'in-place-editor-form',
+      className: 'ed-form stack',
       onSubmit: async (e) => {
         e.preventDefault();
+        const extraTag = tagInput.value.replace(/,/g, '').trim();
+        if (extraTag && tagsSet.size < 32) tagsSet.add(extraTag);
+
+        const sections = [...sectionsContainer.children]
+          .map((card) => card._readSection?.())
+          .filter((s) => s && (s.fields.length > 0 || s.title !== 'Details'));
+        const extraUrls = [...urlsContainer.querySelectorAll('.ed-extra-url-input')]
+          .map((i) => i.value.trim())
+          .filter(Boolean);
+
         errorBanner.hidden = true;
         saveBtn.disabled = true;
         try {
           await onSave({
+            id: entry?.id || null,
             mode,
-            id: isEdit ? entry.id : null,
+            itemType: activeType,
+            favorite: Boolean(entry?.favorite),
+            archived: Boolean(entry?.archived),
             title: titleInput.value.trim(),
-            username: usernameInput.value.trim(),
-            url: urlInput.value.trim(),
+            username: usernameInput.value,
+            password: pwInput.value,
+            url: primaryUrlInput.value.trim(),
+            extraUrls,
+            totp: totpInput.value.trim(),
             folder: folderInput.value.trim(),
             collection: collectionInput.value.trim(),
-            passwordMode: pwMode,
-            password: pwMode === 'set' ? pwInput.value : '',
-            totpMode,
-            totp: totpMode === 'set' ? totpInput.value.trim() : '',
-            notes: notesInput.value.trim(),
+            tags: [...tagsSet],
+            notes: notesInput.value,
+            sections,
           });
         } catch (err) {
-          errorBanner.textContent = err.message || 'Failed to save entry';
+          errorBanner.textContent = err?.message || 'Failed to save item';
           errorBanner.hidden = false;
         } finally {
           saveBtn.disabled = false;
         }
       },
     },
-    errorBanner,
-    heroEditRow,
-    el('div', { className: 'detail-cards' }, credsCard, orgCard, notesCard),
+    toolbar,
+    el(
+      'div',
+      { className: 'ed-hero' },
+      avatarPreview,
+      el(
+        'div',
+        { className: 'ed-hero-fields' },
+        el(
+          'div',
+          { className: 'field' },
+          el('label', { for: 'ed-item-type', textContent: 'Template Type' }),
+          typeSelect
+        ),
+        el(
+          'div',
+          { className: 'field' },
+          el('label', { for: 'ed-title', textContent: 'Item Title *' }),
+          titleInput
+        )
+      )
+    ),
+    el(
+      'div',
+      { className: 'ed-fields-group stack' },
+      el('div', { className: 'field' }, usernameLabelEl, usernameInput),
+      el(
+        'div',
+        { className: 'field' },
+        pwLabelEl,
+        el('div', { className: 'input-with-actions' }, pwInput, pwToggleBtn, genTriggerBtn, genPopover),
+        el('div', { className: 'strength-meter-row' }, el('div', { className: 'strength-meter' }, strengthBar), strengthText)
+      ),
+      el(
+        'div',
+        { className: 'field' },
+        el(
+          'div',
+          { className: 'field-label-split' },
+          el('label', { for: 'ed-totp', textContent: 'Two-Factor Authentication (TOTP)' }),
+          totpPreviewBadge
+        ),
+        totpInput
+      ),
+      el(
+        'div',
+        { className: 'field' },
+        el(
+          'div',
+          { className: 'field-label-split' },
+          el('label', { for: 'ed-url', textContent: 'Website Addresses' }),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn-text-xs',
+              onClick: () => addExtraUrlRow(''),
+            },
+            '+ Add URL'
+          )
+        ),
+        primaryUrlInput,
+        urlsContainer
+      ),
+      sectionsContainer,
+      el(
+        'div',
+        { className: 'composer-add-section-row' },
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-secondary btn-xs',
+            onClick: () => sectionsContainer.appendChild(createSectionRowUI({ title: 'Additional Fields', fields: [{ label: '', type: 'text', value: '' }] })),
+          },
+          '+ Add Section'
+        )
+      ),
+      el(
+        'div',
+        { className: 'form-grid' },
+        el('div', { className: 'field' }, el('label', { for: 'ed-folder', textContent: 'Folder' }), folderInput),
+        el('div', { className: 'field' }, el('label', { for: 'ed-collection', textContent: 'Collection' }), collectionInput)
+      ),
+      el(
+        'div',
+        { className: 'field' },
+        el('label', { for: 'ed-tag-input', textContent: 'Tags' }),
+        el('div', { className: 'tags-editor-box' }, tagsWrap, tagInput)
+      ),
+      el(
+        'div',
+        { className: 'field' },
+        el('label', { for: 'ed-notes' }, 'Notes ', notesByteCount),
+        notesInput
+      ),
+      entry?.hasPasskey ? el('p', { className: 'info-pill', textContent: 'Bound FIDO2 Passkey cryptographic material will be preserved untouched.' }) : null
+    ),
+    errorBanner
   );
 
   clear(container);
-  mount(container, stickyBar, form);
+  mount(container, form);
+  updateStrength();
+  if (entry?.totpSpec) void refreshTotpPreviewNow();
+  requestAnimationFrame(() => titleInput.focus());
 
   return { titleInput, saveBtn, cancelBtn, errorBanner, genPopover };
 }

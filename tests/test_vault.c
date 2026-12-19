@@ -4,10 +4,13 @@
 #include "clipboard.h"
 #include "crypto.h"
 #include "db.h"
+#include "json_mini.h"
+#include "model.h"
 #include "pgp_sym.h"
 #include "proton_crypto.h"
 #include "runtime.h"
 #include "sandbox.h"
+#include "service.h"
 #include "session.h"
 #include "totp.h"
 #include "transfer.h"
@@ -21,6 +24,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define ASSERT_TRUE(expr)                                                                   \
@@ -528,6 +532,91 @@ static void test_db_open_security_rejections(void) {
     ASSERT_TRUE(symlink(real_path, sym_path) == 0);
     ASSERT_TRUE(!db_open(sym_path, &db) && db == NULL);
 
+    /* S10 adversarial checks: -wal / -shm / -journal symlinks, ancestor symlinks, permissive dirs, sidecar 0600 */
+    char real_wal[520], real_shm[520], real_jrn[520], decoy_target[520];
+    snprintf(real_wal, sizeof(real_wal), "%s-wal", real_path);
+    snprintf(real_shm, sizeof(real_shm), "%s-shm", real_path);
+    snprintf(real_jrn, sizeof(real_jrn), "%s-journal", real_path);
+    snprintf(decoy_target, sizeof(decoy_target), "%s/decoy.txt", dir);
+    fp = fopen(decoy_target, "wb");
+    ASSERT_TRUE(fp != NULL);
+    fputs("do not overwrite", fp);
+    fclose(fp);
+
+    ASSERT_TRUE(symlink(decoy_target, real_wal) == 0);
+    ASSERT_TRUE(!db_open(real_path, &db) && db == NULL);
+    unlink(real_wal);
+
+    ASSERT_TRUE(symlink(decoy_target, real_shm) == 0);
+    ASSERT_TRUE(!db_open(real_path, &db) && db == NULL);
+    unlink(real_shm);
+
+    ASSERT_TRUE(symlink(decoy_target, real_jrn) == 0);
+    ASSERT_TRUE(!db_open(real_path, &db) && db == NULL);
+    unlink(real_jrn);
+
+    /* Symlink parent & user-owned ancestor symlink rejections */
+    char real_sub[520], nested_sub[520], sym_sub[520], sub_db[540], anc_db[540];
+    snprintf(real_sub, sizeof(real_sub), "%s/sub", dir);
+    snprintf(nested_sub, sizeof(nested_sub), "%s/sub/inner", dir);
+    snprintf(sym_sub, sizeof(sym_sub), "%s/sym_sub", dir);
+    ASSERT_TRUE(mkdir(real_sub, 0700) == 0);
+    ASSERT_TRUE(mkdir(nested_sub, 0700) == 0);
+    ASSERT_TRUE(symlink(real_sub, sym_sub) == 0);
+    snprintf(sub_db, sizeof(sub_db), "%s/v.db", sym_sub);
+    snprintf(anc_db, sizeof(anc_db), "%s/inner/v.db", sym_sub);
+    ASSERT_TRUE(!db_open(sub_db, &db) && db == NULL);
+    ASSERT_TRUE(!db_open(anc_db, &db) && db == NULL);
+
+    /* Refusing world-writable directory */
+    char open_sub[520], open_db[540];
+    snprintf(open_sub, sizeof(open_sub), "%s/world", dir);
+    snprintf(open_db, sizeof(open_db), "%s/world.db", open_sub);
+    ASSERT_TRUE(mkdir(open_sub, 0700) == 0);
+    ASSERT_TRUE(chmod(open_sub, 0777) == 0);
+    ASSERT_TRUE(!db_open(open_db, &db) && db == NULL);
+    (void)chmod(open_sub, 0700);
+    (void)rmdir(open_sub);
+
+    /* Loose umask still enforces 0600 on .db, -wal, and -shm during active WAL write */
+    mode_t old_umask = umask(0022);
+    char wal_mode_db[520], wal_side[540], shm_side[540];
+    snprintf(wal_mode_db, sizeof(wal_mode_db), "%s/walmode.db", dir);
+    snprintf(wal_side, sizeof(wal_side), "%s-wal", wal_mode_db);
+    snprintf(shm_side, sizeof(shm_side), "%s-shm", wal_mode_db);
+    uint8_t wdek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(wal_mode_db, &db));
+    ASSERT_TRUE(db_init_vault(db, "Wal#Pass1", wdek));
+    VaultEntry we;
+    memset(&we, 0, sizeof(we));
+    snprintf(we.title, sizeof(we.title), "WAL check");
+    snprintf(we.password, sizeof(we.password), "WalSecret#1");
+    int64_t wid = 0;
+    ASSERT_TRUE(db_add_entry(db, wdek, &we, &wid) && wid > 0);
+    crypto_wipe(&we, sizeof(we));
+    crypto_wipe(wdek, sizeof(wdek));
+    struct stat sst;
+    if (stat(wal_mode_db, &sst) == 0) ASSERT_TRUE((sst.st_mode & 0777) == 0600);
+    if (stat(wal_side, &sst) == 0) ASSERT_TRUE((sst.st_mode & 0777) == 0600);
+    if (stat(shm_side, &sst) == 0) ASSERT_TRUE((sst.st_mode & 0777) == 0600);
+    db_close(db);
+    db = NULL;
+
+    /* Live lockfast_unix VFS rejects -wal and -shm symlinks on xAccess / xOpen */
+    sqlite3_vfs *lf_vfs = sqlite3_vfs_find("lockfast_unix");
+    ASSERT_TRUE(lf_vfs != NULL);
+    int res_out = 1;
+    ASSERT_TRUE(symlink(decoy_target, shm_side) == 0);
+    ASSERT_TRUE(lf_vfs->xAccess(lf_vfs, shm_side, SQLITE_ACCESS_EXISTS, &res_out) != SQLITE_OK);
+    unlink(shm_side);
+    unlink(wal_side);
+    unlink(wal_mode_db);
+    umask(old_umask);
+
+    unlink(sym_sub);
+    rmdir(nested_sub);
+    rmdir(real_sub);
+    unlink(decoy_target);
     unlink(sym_path);
     unlink(real_path);
     unlink(garbage_path);
@@ -1412,13 +1501,13 @@ static void test_passkey_storage_and_backup(void) {
     ASSERT_TRUE(transfer_export_lockfast(db, dek, bk2_path, "pk-backup-pw", &exported, err, sizeof(err)));
     ASSERT_TRUE(exported == 2U);
 
-    /* Verify LOCKFASTBK3 magic header */
+    /* Verify LOCKFASTBK4 magic header */
     uint8_t magic_hdr[11];
     FILE *fp = fopen(bk2_path, "rb");
     ASSERT_TRUE(fp != NULL);
     ASSERT_TRUE(fread(magic_hdr, 1U, sizeof(magic_hdr), fp) == sizeof(magic_hdr));
     fclose(fp);
-    ASSERT_TRUE(memcmp(magic_hdr, "LOCKFASTBK3", 11U) == 0);
+    ASSERT_TRUE(memcmp(magic_hdr, "LOCKFASTBK4", 11U) == 0);
 
     sqlite3 *dst_db = NULL;
     ASSERT_TRUE(db_open(":memory:", &dst_db));
@@ -2942,7 +3031,7 @@ static void test_folders_and_bw_org_collections_roundtrip(void) {
     ASSERT_TRUE(strcmp(slist[0].collection, "ProdCore, SecOps") == 0);
     free(slist);
 
-    /* 3. LOCKFASTBK3 export/import + legacy LOCKFASTBK1/LOCKFASTBK2 payload compatibility */
+    /* 3. LOCKFASTBK4 export/import + legacy LOCKFASTBK1/LOCKFASTBK2 payload compatibility */
     char err[256];
     size_t exported = 0U;
     ASSERT_TRUE(transfer_export_lockfast(db1, dek1, bk3_path, "Bk3-Secret!99", &exported, err, sizeof(err)));
@@ -2953,7 +3042,7 @@ static void test_folders_and_bw_org_collections_roundtrip(void) {
     char magic[12] = "";
     ASSERT_TRUE(fread(magic, 1U, 11U, bf) == 11U);
     fclose(bf);
-    ASSERT_TRUE(memcmp(magic, "LOCKFASTBK3", 11U) == 0);
+    ASSERT_TRUE(memcmp(magic, "LOCKFASTBK4", 11U) == 0);
 
     sqlite3 *db_bk = NULL;
     uint8_t dek_bk[VAULT_KEY_LEN];
@@ -2990,6 +3079,14 @@ static void test_folders_and_bw_org_collections_roundtrip(void) {
     /* Re-import as V1 matches duplicate since title/user/url/folder/collection/secrets match */
     ASSERT_TRUE(transfer_import_backup_payload(db_bk, dek_bk, 1U, 1U, v2_buf, v1_off, &stats, err, sizeof(err)));
     ASSERT_TRUE(stats.imported == 0U && stats.skipped == 1U);
+    /* BK3 adds folder/collection after the BK2 passkey marker. */
+    v2_off = append_lp_str_test(v2_buf, sizeof(v2_buf), v2_off, "Legacy Folder");
+    v2_off = append_lp_str_test(v2_buf, sizeof(v2_buf), v2_off, "Legacy Collection");
+    ASSERT_TRUE(transfer_import_backup_payload(db_bk, dek_bk, 3U, 1U, v2_buf, v2_off, &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 1U);
+    ASSERT_TRUE(db_list_entries(db_bk, dek_bk, "Legacy Folder", &slist, &scount) && scount == 1U);
+    ASSERT_TRUE(strcmp(slist[0].collection, "Legacy Collection") == 0);
+    free(slist);
     db_close(db_bk);
     crypto_wipe(dek_bk, sizeof(dek_bk));
 
@@ -3250,6 +3347,974 @@ static void test_folders_and_bw_org_collections_roundtrip(void) {
     printf("PASS: test_folders_and_bw_org_collections_roundtrip\n");
 }
 
+static void test_ext_tables_totp_ex_and_1password_transfer(void) {
+    char tcode[16];
+    uint32_t rem = 0U, period = 0U, digits = 0U;
+    ASSERT_TRUE(totp_generate_ex("otpauth://totp/Ac?secret=JBSWY3DPEHPK3PXP&digits=8&period=60",
+                                 59,
+                                 tcode,
+                                 sizeof(tcode),
+                                 &rem,
+                                 &period,
+                                 &digits));
+    ASSERT_TRUE(period == 60U && digits == 8U && rem == 1U && strlen(tcode) == 8U);
+
+    char tmpdir[] = "/tmp/lockfast_ext_XXXXXX";
+    ASSERT_TRUE(mkdtemp(tmpdir) != NULL);
+
+    char db_path[256], p1_path[256], csv_path[256], db2_path[256];
+    snprintf(db_path, sizeof(db_path), "%s/v.db", tmpdir);
+    snprintf(p1_path, sizeof(p1_path), "%s/out.1pux", tmpdir);
+    snprintf(csv_path, sizeof(csv_path), "%s/out.csv", tmpdir);
+    snprintf(db2_path, sizeof(db2_path), "%s/v2.db", tmpdir);
+
+    sqlite3 *db = NULL;
+    uint8_t dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(db_path, &db) && db_init_vault(db, "Master#Pass1", dek));
+
+    VaultEntry e;
+    memset(&e, 0, sizeof(e));
+    snprintf(e.title, sizeof(e.title), "Bank Account");
+    snprintf(e.username, sizeof(e.username), "alice");
+    snprintf(e.url, sizeof(e.url), "https://bank.example");
+    snprintf(e.password, sizeof(e.password), "TopSecret#99");
+    snprintf(e.notes, sizeof(e.notes), "Line 1 Line 2");
+    snprintf(e.totp, sizeof(e.totp), "JBSWY3DPEHPK3PXP");
+    snprintf(e.folder, sizeof(e.folder), "Finance");
+
+    int64_t eid = 0;
+    ASSERT_TRUE(db_add_entry(db, dek, &e, &eid) && eid > 0);
+
+    const char *meta_j = "{\"itemType\":\"bank\",\"favorite\":true,\"tags\":[\"vip\",\"tax\"]}";
+    const char *sec_j =
+        "{\"longNotes\":\"Line 1\\nLine 2\",\"sections\":[{\"title\":\"Routing\",\"fields\":[{\"label\":\"IBAN\",\"type\":\"concealed\",\"value\":\"DE89370400440532013000\"}]}]}";
+    ASSERT_TRUE(db_ext_set_entry(db, dek, eid, meta_j, sec_j));
+    ASSERT_TRUE(db_ext_set_prefs(db, dek, "{\"sortBy\":\"updated\",\"lockTimeoutSec\":600}"));
+
+    char *got_m = NULL, *got_s = NULL, *got_p = NULL;
+    bool present = false;
+    ASSERT_TRUE(db_ext_get_entry(db, dek, eid, &got_m, &got_s, &present) && present);
+    ASSERT_TRUE(strstr(got_m, "\"itemType\":\"bank\"") != NULL);
+    ASSERT_TRUE(strstr(got_s, "DE89370400440532013000") != NULL);
+    ASSERT_TRUE(strstr(got_s, "Line 1\\nLine 2") != NULL);
+    lockfast_secret_free(got_m);
+    lockfast_secret_free(got_s);
+
+    DbExtMetaItem *mlist = NULL;
+    size_t mcount = 0U;
+    ASSERT_TRUE(db_ext_list_meta(db, dek, &mlist, &mcount) && mcount == 1U);
+    ASSERT_TRUE(mlist[0].entry_id == eid);
+    db_ext_meta_list_free(mlist, mcount);
+
+    ASSERT_TRUE(db_ext_get_prefs(db, dek, &got_p, &present) && present);
+    ASSERT_TRUE(strstr(got_p, "\"lockTimeoutSec\":600") != NULL);
+    lockfast_secret_free(got_p);
+
+    /* DEK rotation must re-encrypt entry_ext and vault_prefs cleanly */
+    uint8_t new_dek[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_rotate_dek(db, dek, "Master#Pass1", new_dek));
+    ASSERT_TRUE(!db_ext_get_entry(db, dek, eid, &got_m, NULL, &present));
+    ASSERT_TRUE(db_ext_get_entry(db, new_dek, eid, &got_m, &got_s, &present) && present);
+    ASSERT_TRUE(strstr(got_s, "DE89370400440532013000") != NULL);
+    lockfast_secret_free(got_m);
+    lockfast_secret_free(got_s);
+    ASSERT_TRUE(db_ext_get_prefs(db, new_dek, &got_p, &present) && present);
+    ASSERT_TRUE(strstr(got_p, "\"lockTimeoutSec\":600") != NULL);
+    lockfast_secret_free(got_p);
+
+    /* Native restore must preserve both extension blobs and vault preferences. */
+    char backup_path[256];
+    snprintf(backup_path, sizeof(backup_path), "%s/full.lockfast", tmpdir);
+    char backup_err[256] = {0};
+    ASSERT_TRUE(transfer_export_lockfast(db, new_dek, backup_path, "synthetic-backup", NULL,
+                                         backup_err, sizeof(backup_err)));
+    sqlite3 *restore = NULL;
+    uint8_t restore_key[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(":memory:", &restore) && db_init_vault(restore, "synthetic-restore", restore_key));
+    TransferStats restored;
+    ASSERT_TRUE(transfer_import_lockfast(restore, restore_key, backup_path, "synthetic-backup",
+                                         &restored, backup_err, sizeof(backup_err)));
+    ASSERT_TRUE(restored.imported == 1 && restored.skipped == 0);
+    ASSERT_TRUE(db_ext_get_entry(restore, restore_key, 1, &got_m, &got_s, &present) && present);
+    ASSERT_TRUE(strcmp(got_m, meta_j) == 0 && strcmp(got_s, sec_j) == 0);
+    sodium_free(got_m);
+    sodium_free(got_s);
+    ASSERT_TRUE(db_ext_get_prefs(restore, restore_key, &got_p, &present) && present);
+    ASSERT_TRUE(strcmp(got_p, "{\"sortBy\":\"updated\",\"lockTimeoutSec\":600}") == 0);
+    sodium_free(got_p);
+    /* Repeating a restore is idempotent and keeps the original identity. */
+    ASSERT_TRUE(transfer_import_lockfast(restore, restore_key, backup_path, "synthetic-backup",
+                                         &restored, backup_err, sizeof(backup_err)));
+    ASSERT_TRUE(restored.imported == 0 && restored.skipped == 1);
+    sqlite3_stmt *identity = NULL;
+    ASSERT_TRUE(sqlite3_prepare_v2(restore, "SELECT entry_uuid, created_at FROM entries", -1, &identity, NULL) == SQLITE_OK);
+    ASSERT_TRUE(sqlite3_step(identity) == SQLITE_ROW);
+    uint8_t restored_uuid[16];
+    ASSERT_TRUE(sqlite3_column_bytes(identity, 0) == 16);
+    memcpy(restored_uuid, sqlite3_column_blob(identity, 0), sizeof(restored_uuid));
+    char restored_created[64];
+    snprintf(restored_created, sizeof(restored_created), "%s", sqlite3_column_text(identity, 1));
+    sqlite3_finalize(identity);
+    ASSERT_TRUE(sqlite3_prepare_v2(db, "SELECT entry_uuid, created_at FROM entries WHERE id=?", -1, &identity, NULL) == SQLITE_OK);
+    ASSERT_TRUE(sqlite3_bind_int64(identity, 1, eid) == SQLITE_OK && sqlite3_step(identity) == SQLITE_ROW);
+    ASSERT_TRUE(sqlite3_column_bytes(identity, 0) == 16 && memcmp(restored_uuid, sqlite3_column_blob(identity, 0), 16) == 0);
+    ASSERT_TRUE(strcmp(restored_created, (const char *)sqlite3_column_text(identity, 1)) == 0);
+    sqlite3_finalize(identity);
+
+    ASSERT_TRUE(db_ext_set_entry(restore, restore_key, 1, meta_j, "{}"));
+    ASSERT_TRUE(!transfer_import_lockfast(restore, restore_key, backup_path, "synthetic-backup",
+                                          &restored, backup_err, sizeof(backup_err)));
+    ASSERT_TRUE(restored.imported == 0 && restored.skipped == 0);
+    db_close(restore);
+    crypto_wipe(restore_key, sizeof(restore_key));
+    unlink(backup_path);
+
+    /* 1Password .1pux & CSV roundtrip */
+    size_t exp_cnt = 0U;
+    char err[256] = {0};
+    ASSERT_TRUE(transfer_export_1pux(db, new_dek, p1_path, &exp_cnt, err, sizeof(err)) && exp_cnt == 1U);
+    ASSERT_TRUE(transfer_export_1p_csv(db, new_dek, csv_path, &exp_cnt, err, sizeof(err)) && exp_cnt == 1U);
+
+    sqlite3 *db2 = NULL;
+    uint8_t dek2[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(db2_path, &db2) && db_init_vault(db2, "Second#Pass2", dek2));
+    TransferStats st = {0};
+    ASSERT_TRUE(transfer_import_1pux(db2, dek2, p1_path, &st, err, sizeof(err)) && st.imported == 1U);
+    ASSERT_TRUE(transfer_import_1pux(db2, dek2, p1_path, &st, err, sizeof(err)) && st.imported == 0U && st.skipped == 1U);
+
+    VaultSummary *s2 = NULL;
+    size_t c2 = 0U;
+    ASSERT_TRUE(db_list_entries(db2, dek2, NULL, &s2, &c2) && c2 == 1U);
+    ASSERT_TRUE(db_ext_get_entry(db2, dek2, s2[0].id, &got_m, &got_s, &present) && present);
+    ASSERT_TRUE(strstr(got_m, "\"itemType\":\"bank\"") != NULL && strstr(got_m, "\"favorite\":true") != NULL);
+    ASSERT_TRUE(strstr(got_s, "DE89370400440532013000") != NULL);
+    lockfast_secret_free(got_m);
+    lockfast_secret_free(got_s);
+
+    /* Cascade deletion from entry_ext */
+    bool deleted = false;
+    ASSERT_TRUE(db_delete_entry(db2, s2[0].id, &deleted) && deleted);
+    ASSERT_TRUE(db_ext_get_entry(db2, dek2, s2[0].id, &got_m, NULL, &present) && !present);
+
+    /* Re-import from 1Password CSV */
+    ASSERT_TRUE(transfer_import_1p_csv(db2, dek2, csv_path, &st, err, sizeof(err)) && st.imported == 1U);
+    free(s2);
+    ASSERT_TRUE(db_list_entries(db2, dek2, NULL, &s2, &c2) && c2 == 1U);
+    ASSERT_TRUE(db_ext_get_entry(db2, dek2, s2[0].id, &got_m, &got_s, &present) && present);
+    ASSERT_TRUE(strstr(got_m, "\"itemType\":\"bank\"") != NULL);
+    ASSERT_TRUE(strstr(got_s, "Line 1\\nLine 2") != NULL);
+    lockfast_secret_free(got_m);
+    lockfast_secret_free(got_s);
+    free(s2);
+
+    db_close(db);
+    db_close(db2);
+    crypto_wipe(dek, sizeof(dek));
+    crypto_wipe(new_dek, sizeof(new_dek));
+    crypto_wipe(dek2, sizeof(dek2));
+    crypto_wipe(&e, sizeof(e));
+    (void)unlink(db_path);
+    (void)unlink(p1_path);
+    (void)unlink(csv_path);
+    (void)unlink(db2_path);
+    (void)rmdir(tmpdir);
+    printf("PASS: test_ext_tables_totp_ex_and_1password_transfer\n");
+}
+
+typedef struct {
+    int remaining_before_fail;
+    int triggered;
+} CommitFailHookCtx;
+
+static int test_commit_fail_hook_cb(void *arg) {
+    CommitFailHookCtx *ctx = (CommitFailHookCtx *)arg;
+    if (!ctx) return 0;
+    if (ctx->remaining_before_fail == 0) {
+        ctx->triggered++;
+        ctx->remaining_before_fail = -1;
+        return 1;
+    }
+    if (ctx->remaining_before_fail > 0) {
+        ctx->remaining_before_fail--;
+    }
+    return 0;
+}
+
+static void assert_ext_entry_count(sqlite3 *db, int expected) {
+    sqlite3_stmt *stmt = NULL;
+    ASSERT_TRUE(sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM entry_ext;", -1, &stmt, NULL) == SQLITE_OK);
+    ASSERT_TRUE(sqlite3_step(stmt) == SQLITE_ROW);
+    ASSERT_TRUE(sqlite3_column_int(stmt, 0) == expected);
+    sqlite3_finalize(stmt);
+}
+
+static void test_p1_commit_failure_and_full_bk4_matrix(void) {
+    char tmpdir[] = "/tmp/lockfast_p1_matrix_XXXXXX";
+    ASSERT_TRUE(mkdtemp(tmpdir) != NULL);
+
+    char db1_path[256], db2_path[256], bk4_path[256];
+    snprintf(db1_path, sizeof(db1_path), "%s/v1.db", tmpdir);
+    snprintf(db2_path, sizeof(db2_path), "%s/v2.db", tmpdir);
+    snprintf(bk4_path, sizeof(bk4_path), "%s/matrix.bk4", tmpdir);
+
+    /* Part A: SQLite commit-hook & savepoint rollback verification */
+    LockfastSession s;
+    session_init(&s, 300);
+    bool initialized = false;
+    ASSERT_TRUE(session_open(&s, db1_path, &initialized) && !initialized);
+    ASSERT_TRUE(session_create(&s, "Master#P1Commit!"));
+
+    VaultEntry e1, e2, e_tmp;
+    memset(&e1, 0, sizeof(e1));
+    snprintf(e1.title, sizeof(e1.title), "Commit Baseline One");
+    snprintf(e1.username, sizeof(e1.username), "one@example.test");
+    snprintf(e1.url, sizeof(e1.url), "https://one.example.test");
+    snprintf(e1.password, sizeof(e1.password), "BasePass#111");
+    snprintf(e1.notes, sizeof(e1.notes), "Base note");
+    snprintf(e1.totp, sizeof(e1.totp), "JBSWY3DPEHPK3PXP");
+    snprintf(e1.folder, sizeof(e1.folder), "Core");
+    int64_t id1 = 0;
+    const char *e1_meta = "{\"itemType\":\"login\",\"favorite\":true,\"tags\":[\"p1\"],\"updatedAt\":1700000001000}";
+    const char *e1_sec = "{\"longNotes\":\"Line A\\nLine B\",\"pwHistory\":[{\"pw\":\"OldOne#1\",\"ts\":1690000000000}]}";
+    ASSERT_TRUE(session_save_item(&s, &e1, e1_meta, e1_sec, &id1) && id1 > 0);
+    e1.id = id1;
+
+    memset(&e2, 0, sizeof(e2));
+    snprintf(e2.title, sizeof(e2.title), "Commit Baseline Two");
+    snprintf(e2.username, sizeof(e2.username), "two@example.test");
+    snprintf(e2.password, sizeof(e2.password), "BasePass#222");
+    int64_t id2 = 0;
+    ASSERT_TRUE(session_save_item(&s, &e2, "{\"itemType\":\"note\"}", "{\"longNotes\":\"Two body\"}", &id2) && id2 > 0);
+    e2.id = id2;
+    ASSERT_TRUE(db_ext_set_prefs(s.db, s.dek, "{\"sortBy\":\"title\",\"lockTimeoutSec\":600}"));
+
+    char rev1_before[DB_REVISION_CAP] = {0};
+    ASSERT_TRUE(db_entry_revision(s.db, id1, rev1_before));
+    ASSERT_TRUE(rev1_before[0] != '\0');
+
+    /* A1: Commit failure on outer BEGIN IMMEDIATE transaction wrapping session_save_item (create) */
+    exec_raw(s.db, "BEGIN IMMEDIATE;");
+    memset(&e_tmp, 0, sizeof(e_tmp));
+    snprintf(e_tmp.title, sizeof(e_tmp.title), "Should Rollback On Commit");
+    snprintf(e_tmp.username, sizeof(e_tmp.username), "ghost");
+    snprintf(e_tmp.password, sizeof(e_tmp.password), "Ghost#Pass!");
+    int64_t ghost_id = 0;
+    ASSERT_TRUE(session_save_item(&s, &e_tmp, "{\"itemType\":\"login\"}", "{\"longNotes\":\"ghost\"}", &ghost_id));
+    ASSERT_TRUE(ghost_id > 0);
+
+    CommitFailHookCtx commit_ctx = {0, 0};
+    sqlite3_commit_hook(s.db, test_commit_fail_hook_cb, &commit_ctx);
+    ASSERT_TRUE(sqlite3_exec(s.db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK);
+    sqlite3_commit_hook(s.db, NULL, NULL);
+    if (!sqlite3_get_autocommit(s.db)) {
+        exec_raw(s.db, "ROLLBACK;");
+    }
+    ASSERT_TRUE(commit_ctx.triggered == 1);
+
+    VaultSummary *slist = NULL;
+    size_t scount = 0U;
+    ASSERT_TRUE(db_list_entries(s.db, s.dek, NULL, &slist, &scount) && scount == 2U);
+    free(slist);
+    assert_ext_entry_count(s.db, 2);
+    ASSERT_TRUE(!db_get_entry(s.db, s.dek, ghost_id, &e_tmp));
+
+    /* A2: Trigger-forced savepoint failure inside session_save_item (update) */
+    exec_raw(s.db, "CREATE TEMP TRIGGER p1_fail_ext_upd BEFORE UPDATE ON entry_ext BEGIN SELECT RAISE(ABORT, 'p1-ext-abort'); END;");
+    VaultEntry e1_edit = e1;
+    snprintf(e1_edit.title, sizeof(e1_edit.title), "Mutated Title Should Abort");
+    snprintf(e1_edit.password, sizeof(e1_edit.password), "MutatedPass#999");
+    ASSERT_TRUE(!session_save_item(&s, &e1_edit, "{\"itemType\":\"login\",\"favorite\":false}", "{\"longNotes\":\"mutated\"}", NULL));
+    exec_raw(s.db, "DROP TRIGGER p1_fail_ext_upd;");
+
+    VaultEntry e1_chk;
+    memset(&e1_chk, 0, sizeof(e1_chk));
+    ASSERT_TRUE(db_get_entry(s.db, s.dek, id1, &e1_chk));
+    ASSERT_TRUE(strcmp(e1_chk.title, "Commit Baseline One") == 0);
+    ASSERT_TRUE(strcmp(e1_chk.password, "BasePass#111") == 0);
+    crypto_wipe(&e1_chk, sizeof(e1_chk));
+    char *chk_m = NULL, *chk_s = NULL;
+    bool chk_present = false;
+    ASSERT_TRUE(db_ext_get_entry(s.db, s.dek, id1, &chk_m, &chk_s, &chk_present) && chk_present);
+    ASSERT_TRUE(strcmp(chk_m, e1_meta) == 0 && strcmp(chk_s, e1_sec) == 0);
+    crypto_wipe(chk_m, strlen(chk_m));
+    crypto_wipe(chk_s, strlen(chk_s));
+    lockfast_secret_free(chk_m);
+    lockfast_secret_free(chk_s);
+    char rev1_after[DB_REVISION_CAP] = {0};
+    ASSERT_TRUE(db_entry_revision(s.db, id1, rev1_after));
+    ASSERT_TRUE(strcmp(rev1_after, rev1_before) == 0);
+
+    /* A3: db_rotate_dek commit failure preserves old DEK across entries, entry_ext, and vault_prefs */
+    uint8_t new_dek[VAULT_KEY_LEN];
+    commit_ctx.remaining_before_fail = 0;
+    commit_ctx.triggered = 0;
+    sqlite3_commit_hook(s.db, test_commit_fail_hook_cb, &commit_ctx);
+    ASSERT_TRUE(!db_rotate_dek(s.db, s.dek, "Master#P1Commit!", new_dek));
+    sqlite3_commit_hook(s.db, NULL, NULL);
+    ASSERT_TRUE(commit_ctx.triggered == 1);
+    crypto_wipe(new_dek, sizeof(new_dek));
+
+    /* Verify fresh open + unlock still recovers old DEK and decrypts all tables */
+    session_lock(&s);
+    ASSERT_TRUE(session_open(&s, db1_path, &initialized) && initialized);
+    ASSERT_TRUE(session_unlock(&s, "Master#P1Commit!"));
+    ASSERT_TRUE(db_get_entry(s.db, s.dek, id1, &e1_chk));
+    ASSERT_TRUE(strcmp(e1_chk.password, "BasePass#111") == 0);
+    crypto_wipe(&e1_chk, sizeof(e1_chk));
+    char *chk_prefs = NULL;
+    bool prefs_present = false;
+    ASSERT_TRUE(db_ext_get_prefs(s.db, s.dek, &chk_prefs, &prefs_present) && prefs_present && chk_prefs != NULL);
+    ASSERT_TRUE(strcmp(chk_prefs, "{\"sortBy\":\"title\",\"lockTimeoutSec\":600}") == 0);
+    crypto_wipe(chk_prefs, strlen(chk_prefs));
+    lockfast_secret_free(chk_prefs);
+
+    /* Export baseline before mutating and injecting restore commit failure */
+    char err[256] = {0};
+    size_t exported = 0U;
+    ASSERT_TRUE(transfer_export_lockfast(s.db, s.dek, bk4_path, "Bk4#Pass1", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 2U);
+
+    /* Mutate vault, then force COMMIT failure during restore_snapshot */
+    VaultEntry e3;
+    memset(&e3, 0, sizeof(e3));
+    snprintf(e3.title, sizeof(e3.title), "Live Survivor Three");
+    snprintf(e3.password, sizeof(e3.password), "LivePass#333");
+    int64_t id3 = 0;
+    ASSERT_TRUE(session_save_item(&s, &e3, "{\"itemType\":\"server\"}", "{\"longNotes\":\"live\"}", &id3) && id3 > 0);
+    bool deleted1 = false;
+    ASSERT_TRUE(db_delete_entry(s.db, id1, &deleted1) && deleted1);
+    ASSERT_TRUE(db_ext_set_prefs(s.db, s.dek, "{\"sortBy\":\"created\"}"));
+
+    commit_ctx.remaining_before_fail = 0;
+    commit_ctx.triggered = 0;
+    sqlite3_commit_hook(s.db, test_commit_fail_hook_cb, &commit_ctx);
+    TransferStats stats;
+    memset(&stats, 0, sizeof(stats));
+    ASSERT_TRUE(!transfer_import_lockfast(s.db, s.dek, bk4_path, "Bk4#Pass1", &stats, err, sizeof(err)));
+    sqlite3_commit_hook(s.db, NULL, NULL);
+    ASSERT_TRUE(commit_ctx.triggered == 1);
+
+    /* Pre-restore mutation must remain intact after failed BK4 restore commit */
+    ASSERT_TRUE(!db_get_entry(s.db, s.dek, id1, &e1_chk));
+    ASSERT_TRUE(db_get_entry(s.db, s.dek, id3, &e1_chk));
+    ASSERT_TRUE(strcmp(e1_chk.title, "Live Survivor Three") == 0);
+    crypto_wipe(&e1_chk, sizeof(e1_chk));
+    ASSERT_TRUE(db_ext_get_prefs(s.db, s.dek, &chk_prefs, &prefs_present) && prefs_present &&
+                chk_prefs != NULL && strcmp(chk_prefs, "{\"sortBy\":\"created\"}") == 0);
+    crypto_wipe(chk_prefs, strlen(chk_prefs));
+    lockfast_secret_free(chk_prefs);
+
+    /* Wrong master password on session_rotate_dek leaves session intact; valid rotation succeeds */
+    ASSERT_TRUE(!session_rotate_dek(&s, "WrongMaster!", db1_path, NULL));
+    ASSERT_TRUE(session_is_unlocked(&s));
+    ASSERT_TRUE(session_rotate_dek(&s, "Master#P1Commit!", db1_path, NULL));
+    ASSERT_TRUE(session_is_unlocked(&s));
+    ASSERT_TRUE(db_get_entry(s.db, s.dek, id3, &e1_chk));
+    ASSERT_TRUE(strcmp(e1_chk.password, "LivePass#333") == 0);
+    crypto_wipe(&e1_chk, sizeof(e1_chk));
+    session_lock(&s);
+    (void)unlink(bk4_path);
+    (void)unlink(db1_path);
+
+    /* Part B: Full BK4 10-type matrix, UUID/timestamp/field/prefs fidelity & wrong-password check */
+    static const char *const k_types[10] = {
+        "login", "note", "card", "identity", "passkey",
+        "ssh", "api", "license", "wifi", "bank"
+    };
+    static const char *const k_metas[10] = {
+        "{\"itemType\":\"login\",\"favorite\":true,\"archived\":false,\"trashedAt\":0,\"updatedAt\":1700000100001,\"tags\":[\"work\",\"sso\"],\"extraUrls\":[\"https://sso.example.org\",\"https://auth.example.com\"]}",
+        "{\"itemType\":\"note\",\"favorite\":false,\"archived\":false,\"trashedAt\":0,\"updatedAt\":1700000100002,\"tags\":[\"journal\"]}",
+        "{\"itemType\":\"card\",\"favorite\":true,\"archived\":false,\"trashedAt\":0,\"updatedAt\":1700000100003,\"tags\":[\"finance\",\"corp\"]}",
+        "{\"itemType\":\"identity\",\"favorite\":false,\"archived\":false,\"trashedAt\":0,\"updatedAt\":1700000100004,\"tags\":[\"personal\"]}",
+        "{\"itemType\":\"passkey\",\"favorite\":true,\"archived\":false,\"trashedAt\":0,\"updatedAt\":1700000100005,\"tags\":[\"fido2\"]}",
+        "{\"itemType\":\"ssh\",\"favorite\":false,\"archived\":false,\"trashedAt\":0,\"updatedAt\":1700000100006,\"tags\":[\"infra\",\"prod\"]}",
+        "{\"itemType\":\"api\",\"favorite\":false,\"archived\":true,\"trashedAt\":0,\"updatedAt\":1700000100007,\"tags\":[\"cloud\"]}",
+        "{\"itemType\":\"license\",\"favorite\":false,\"archived\":false,\"trashedAt\":0,\"updatedAt\":1700000100008,\"tags\":[\"software\"]}",
+        "{\"itemType\":\"wifi\",\"favorite\":false,\"archived\":false,\"trashedAt\":0,\"updatedAt\":1700000100009,\"tags\":[\"office\"]}",
+        "{\"itemType\":\"bank\",\"favorite\":false,\"archived\":false,\"trashedAt\":1700000200000,\"tags\":[\"finance\",\"archived-trash\"]}"
+    };
+    static const char *const k_secs[10] = {
+        "{\"longNotes\":\"Login line 1\\nLogin line 2\\nUTF8: alpha\",\"sections\":[{\"title\":\"All Field Types\",\"fields\":[{\"label\":\"TextF\",\"type\":\"text\",\"value\":\"txt-val\"},{\"label\":\"SecretF\",\"type\":\"concealed\",\"value\":\"sec-val\"},{\"label\":\"UrlF\",\"type\":\"url\",\"value\":\"https://docs.example.test\"},{\"label\":\"TotpF\",\"type\":\"totp\",\"value\":\"JBSWY3DPEHPK3PXP\"},{\"label\":\"EmailF\",\"type\":\"email\",\"value\":\"ops@example.test\"},{\"label\":\"DateF\",\"type\":\"date\",\"value\":\"2026-12-18\"},{\"label\":\"ExpF\",\"type\":\"monthYear\",\"value\":\"2029-11\"}]}],\"pwHistory\":[{\"pw\":\"Ancient#1\",\"ts\":1680000000000},{\"pw\":\"Prior#2\",\"ts\":1695000000000}]}",
+        "{\"longNotes\":\"Long secure note\\nParagraph two with \\\"quotes\\\" and\\\\slashes\\nEnd of note.\",\"sections\":[],\"pwHistory\":[]}",
+        "{\"longNotes\":\"Card note\",\"sections\":[{\"title\":\"Card\",\"fields\":[{\"label\":\"Holder\",\"type\":\"text\",\"value\":\"Ada Lovelace\"},{\"label\":\"Number\",\"type\":\"concealed\",\"value\":\"4111222233334444\"},{\"label\":\"Expiry\",\"type\":\"monthYear\",\"value\":\"2030-08\"},{\"label\":\"PIN\",\"type\":\"concealed\",\"value\":\"9482\"}]}],\"pwHistory\":[]}",
+        "{\"longNotes\":\"Passport notes\",\"sections\":[{\"title\":\"Contact\",\"fields\":[{\"label\":\"Email\",\"type\":\"email\",\"value\":\"ada@analytical.org\"},{\"label\":\"DOB\",\"type\":\"date\",\"value\":\"1815-12-10\"},{\"label\":\"Homepage\",\"type\":\"url\",\"value\":\"https://analytical.org\"}]}],\"pwHistory\":[]}",
+        "{\"longNotes\":\"Passkey backed item\",\"sections\":[],\"pwHistory\":[]}",
+        "{\"longNotes\":\"Ed25519 deploy key\",\"sections\":[{\"title\":\"Keys\",\"fields\":[{\"label\":\"Private\",\"type\":\"concealed\",\"value\":\"-----BEGIN OPENSSH PRIVATE KEY-----\\nabc\\n-----END OPENSSH PRIVATE KEY-----\"},{\"label\":\"Fingerprint\",\"type\":\"text\",\"value\":\"SHA256:xyz123\"}]}],\"pwHistory\":[]}",
+        "{\"longNotes\":\"Production token\",\"sections\":[{\"title\":\"Credentials\",\"fields\":[{\"label\":\"Token\",\"type\":\"concealed\",\"value\":\"sk-live-matrix-007\"},{\"label\":\"Expires\",\"type\":\"date\",\"value\":\"2027-01-31\"}]}],\"pwHistory\":[]}",
+        "{\"longNotes\":\"IDE license\",\"sections\":[{\"title\":\"License\",\"fields\":[{\"label\":\"Key\",\"type\":\"concealed\",\"value\":\"LIC-9999-AAAA-BBBB\"},{\"label\":\"Owner\",\"type\":\"email\",\"value\":\"dev@example.test\"}]}],\"pwHistory\":[]}",
+        "{\"longNotes\":\"Lab wireless\",\"sections\":[{\"title\":\"Network\",\"fields\":[{\"label\":\"SSID\",\"type\":\"text\",\"value\":\"Lockfast-5G\"},{\"label\":\"Router\",\"type\":\"url\",\"value\":\"https://192.0.2.1\"}]}],\"pwHistory\":[]}",
+        "{\"longNotes\":\"Bank details\\nLine 2\",\"sections\":[{\"title\":\"Wire\",\"fields\":[{\"label\":\"IBAN\",\"type\":\"concealed\",\"value\":\"GB29NWBK60161331926819\"},{\"label\":\"SWIFT\",\"type\":\"text\",\"value\":\"NWBKGB2L\"}]}],\"pwHistory\":[]}"
+    };
+
+    sqlite3 *db_m1 = NULL, *db_m2 = NULL;
+    uint8_t dek_m1[VAULT_KEY_LEN], dek_m2[VAULT_KEY_LEN];
+    ASSERT_TRUE(db_open(db1_path, &db_m1) && db_init_vault(db_m1, "Matrix#Master1", dek_m1));
+
+    const char *matrix_prefs = "{\"sortBy\":\"updated\",\"lockTimeoutSec\":900,\"pwDefaultLen\":24,\"requirePassUnlock\":true}";
+    ASSERT_TRUE(db_ext_set_prefs(db_m1, dek_m1, matrix_prefs));
+
+    int64_t ids1[10];
+    BlobCopy uuids1[10];
+    char created1[10][64];
+    VaultEntry expected_entries[10];
+    for (size_t idx = 0U; idx < 10U; idx++) {
+        memset(&expected_entries[idx], 0, sizeof(expected_entries[idx]));
+        snprintf(expected_entries[idx].title, sizeof(expected_entries[idx].title), "Matrix %zu %s", idx, k_types[idx]);
+        snprintf(expected_entries[idx].username, sizeof(expected_entries[idx].username), "user%zu@matrix.test", idx);
+        snprintf(expected_entries[idx].url, sizeof(expected_entries[idx].url), "https://%s.matrix.test", k_types[idx]);
+        snprintf(expected_entries[idx].folder, sizeof(expected_entries[idx].folder), "Folder-%zu", idx % 3U);
+        snprintf(expected_entries[idx].collection, sizeof(expected_entries[idx].collection), "Team-%zu", idx % 2U);
+        snprintf(expected_entries[idx].password, sizeof(expected_entries[idx].password), "Secret#%zu!%s", idx, k_types[idx]);
+        snprintf(expected_entries[idx].notes, sizeof(expected_entries[idx].notes), "Summary %s note", k_types[idx]);
+        if (idx == 0U || idx == 6U) {
+            snprintf(expected_entries[idx].totp, sizeof(expected_entries[idx].totp),
+                     "otpauth://totp/Matrix?secret=JBSWY3DPEHPK3PXP&digits=8&period=45");
+        }
+        if (idx == 4U) {
+            expected_entries[idx].passkey.present = true;
+            snprintf(expected_entries[idx].passkey.credential_id, sizeof(expected_entries[idx].passkey.credential_id), "cred-matrix-04");
+            snprintf(expected_entries[idx].passkey.key_type, sizeof(expected_entries[idx].passkey.key_type), "public-key");
+            snprintf(expected_entries[idx].passkey.key_algorithm, sizeof(expected_entries[idx].passkey.key_algorithm), "ES256");
+            snprintf(expected_entries[idx].passkey.key_curve, sizeof(expected_entries[idx].passkey.key_curve), "P-256");
+            snprintf(expected_entries[idx].passkey.key_value, sizeof(expected_entries[idx].passkey.key_value), "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEH");
+            snprintf(expected_entries[idx].passkey.rp_id, sizeof(expected_entries[idx].passkey.rp_id), "passkey.matrix.test");
+            snprintf(expected_entries[idx].passkey.user_handle, sizeof(expected_entries[idx].passkey.user_handle), "uh-04");
+            snprintf(expected_entries[idx].passkey.user_name, sizeof(expected_entries[idx].passkey.user_name), "alice");
+            snprintf(expected_entries[idx].passkey.counter, sizeof(expected_entries[idx].passkey.counter), "7");
+            snprintf(expected_entries[idx].passkey.rp_name, sizeof(expected_entries[idx].passkey.rp_name), "Matrix RP");
+            snprintf(expected_entries[idx].passkey.user_display_name, sizeof(expected_entries[idx].passkey.user_display_name), "Alice");
+            snprintf(expected_entries[idx].passkey.discoverable, sizeof(expected_entries[idx].passkey.discoverable), "true");
+            snprintf(expected_entries[idx].passkey.creation_date, sizeof(expected_entries[idx].passkey.creation_date), "2026-01-15T10:00:00Z");
+        }
+        ASSERT_TRUE(db_add_entry(db_m1, dek_m1, &expected_entries[idx], &ids1[idx]));
+        expected_entries[idx].id = ids1[idx];
+        ASSERT_TRUE(db_ext_set_entry(db_m1, dek_m1, ids1[idx], k_metas[idx], k_secs[idx]));
+        uuids1[idx] = read_blob_col(db_m1, "SELECT entry_uuid FROM entries WHERE id = ?;", ids1[idx]);
+        sqlite3_stmt *cs = NULL;
+        ASSERT_TRUE(sqlite3_prepare_v2(db_m1, "SELECT created_at FROM entries WHERE id = ?;", -1, &cs, NULL) == SQLITE_OK);
+        ASSERT_TRUE(sqlite3_bind_int64(cs, 1, (sqlite3_int64)ids1[idx]) == SQLITE_OK);
+        ASSERT_TRUE(sqlite3_step(cs) == SQLITE_ROW);
+        const char *ct = (const char *)sqlite3_column_text(cs, 0);
+        ASSERT_TRUE(ct != NULL);
+        snprintf(created1[idx], sizeof(created1[idx]), "%s", ct);
+        sqlite3_finalize(cs);
+    }
+
+    exported = 0U;
+    ASSERT_TRUE(transfer_export_lockfast(db_m1, dek_m1, bk4_path, "Matrix#Bk4Pass!", &exported, err, sizeof(err)));
+    ASSERT_TRUE(exported == 10U);
+    db_close(db_m1);
+    crypto_wipe(dek_m1, sizeof(dek_m1));
+
+    ASSERT_TRUE(db_open(db2_path, &db_m2) && db_init_vault(db_m2, "Matrix#Master2", dek_m2));
+    VaultEntry decoy;
+    memset(&decoy, 0, sizeof(decoy));
+    snprintf(decoy.title, sizeof(decoy.title), "Decoy Must Stay Intact");
+    snprintf(decoy.password, sizeof(decoy.password), "Decoy#Pass");
+    int64_t decoy_id = 0;
+    ASSERT_TRUE(db_add_entry(db_m2, dek_m2, &decoy, &decoy_id) && decoy_id > 0);
+    ASSERT_TRUE(db_ext_set_entry(db_m2, dek_m2, decoy_id, "{\"itemType\":\"note\"}", "{}"));
+
+    /* Wrong backup password must fail without modifying target decoy vault */
+    memset(&stats, 0, sizeof(stats));
+    ASSERT_TRUE(!transfer_import_lockfast(db_m2, dek_m2, bk4_path, "Wrong#Bk4Pass!", &stats, err, sizeof(err)));
+    ASSERT_TRUE(db_list_entries(db_m2, dek_m2, NULL, &slist, &scount) && scount == 1U);
+    free(slist);
+    db_close(db_m2);
+    crypto_wipe(dek_m2, sizeof(dek_m2));
+    (void)unlink(db2_path);
+
+    /* Restore BK4 into fresh target vault & verify exact 10-item matrix, UUIDs, created_at, ext, and prefs */
+    ASSERT_TRUE(db_open(db2_path, &db_m2) && db_init_vault(db_m2, "Matrix#Master2", dek_m2));
+    memset(&stats, 0, sizeof(stats));
+    ASSERT_TRUE(transfer_import_lockfast(db_m2, dek_m2, bk4_path, "Matrix#Bk4Pass!", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 10U && stats.skipped == 0U);
+    ASSERT_TRUE(db_list_entries(db_m2, dek_m2, NULL, &slist, &scount) && scount == 10U);
+    free(slist);
+    assert_ext_entry_count(db_m2, 10);
+
+    /* Re-importing the exact BK4 archive is idempotent (0 imported, 10 skipped) */
+    memset(&stats, 0, sizeof(stats));
+    ASSERT_TRUE(transfer_import_lockfast(db_m2, dek_m2, bk4_path, "Matrix#Bk4Pass!", &stats, err, sizeof(err)));
+    ASSERT_TRUE(stats.imported == 0U && stats.skipped == 10U);
+
+    char *got_prefs = NULL;
+    bool got_prefs_present = false;
+    ASSERT_TRUE(db_ext_get_prefs(db_m2, dek_m2, &got_prefs, &got_prefs_present) &&
+                got_prefs_present && got_prefs != NULL);
+    ASSERT_TRUE(strcmp(got_prefs, matrix_prefs) == 0);
+    crypto_wipe(got_prefs, strlen(got_prefs));
+    lockfast_secret_free(got_prefs);
+
+    int64_t restored_id0 = 0;
+    for (size_t idx = 0U; idx < 10U; idx++) {
+        sqlite3_stmt *find_stmt = NULL;
+        ASSERT_TRUE(sqlite3_prepare_v2(db_m2,
+                                       "SELECT id, created_at FROM entries WHERE entry_uuid = ?;",
+                                       -1,
+                                       &find_stmt,
+                                       NULL) == SQLITE_OK);
+        ASSERT_TRUE(sqlite3_bind_blob(find_stmt, 1, uuids1[idx].data, (int)uuids1[idx].len, SQLITE_STATIC) == SQLITE_OK);
+        ASSERT_TRUE(sqlite3_step(find_stmt) == SQLITE_ROW);
+        int64_t restored_id = (int64_t)sqlite3_column_int64(find_stmt, 0);
+        if (idx == 0U) restored_id0 = restored_id;
+        const char *restored_ct = (const char *)sqlite3_column_text(find_stmt, 1);
+        ASSERT_TRUE(restored_id > 0 && restored_ct != NULL && strcmp(restored_ct, created1[idx]) == 0);
+        sqlite3_finalize(find_stmt);
+
+        VaultEntry got;
+        memset(&got, 0, sizeof(got));
+        ASSERT_TRUE(db_get_entry(db_m2, dek_m2, restored_id, &got));
+        ASSERT_TRUE(strcmp(got.title, expected_entries[idx].title) == 0);
+        ASSERT_TRUE(strcmp(got.username, expected_entries[idx].username) == 0);
+        ASSERT_TRUE(strcmp(got.url, expected_entries[idx].url) == 0);
+        ASSERT_TRUE(strcmp(got.folder, expected_entries[idx].folder) == 0);
+        ASSERT_TRUE(strcmp(got.collection, expected_entries[idx].collection) == 0);
+        ASSERT_TRUE(strcmp(got.password, expected_entries[idx].password) == 0);
+        ASSERT_TRUE(strcmp(got.notes, expected_entries[idx].notes) == 0);
+        ASSERT_TRUE(strcmp(got.totp, expected_entries[idx].totp) == 0);
+        ASSERT_TRUE(got.passkey.present == expected_entries[idx].passkey.present);
+        if (got.passkey.present) {
+            ASSERT_TRUE(strcmp(got.passkey.credential_id, expected_entries[idx].passkey.credential_id) == 0);
+            ASSERT_TRUE(strcmp(got.passkey.rp_id, expected_entries[idx].passkey.rp_id) == 0);
+            ASSERT_TRUE(strcmp(got.passkey.key_value, expected_entries[idx].passkey.key_value) == 0);
+            ASSERT_TRUE(strcmp(got.passkey.counter, expected_entries[idx].passkey.counter) == 0);
+        }
+        crypto_wipe(&got, sizeof(got));
+
+        char *gm = NULL, *gs = NULL;
+        bool gpresent = false;
+        ASSERT_TRUE(db_ext_get_entry(db_m2, dek_m2, restored_id, &gm, &gs, &gpresent) && gpresent);
+        ASSERT_TRUE(strcmp(gm, k_metas[idx]) == 0);
+        ASSERT_TRUE(strcmp(gs, k_secs[idx]) == 0);
+        crypto_wipe(gm, strlen(gm));
+        crypto_wipe(gs, strlen(gs));
+        lockfast_secret_free(gm);
+        lockfast_secret_free(gs);
+        free(uuids1[idx].data);
+    }
+
+    /* Conflicting UUID with modified entry content must abort & preserve existing row */
+    VaultEntry conflict_mod = expected_entries[0];
+    conflict_mod.id = restored_id0;
+    snprintf(conflict_mod.title, sizeof(conflict_mod.title), "Modified Locally");
+    bool upd_ok = false;
+    ASSERT_TRUE(db_update_entry(db_m2, dek_m2, &conflict_mod, &upd_ok) && upd_ok);
+    memset(&stats, 0, sizeof(stats));
+    ASSERT_TRUE(!transfer_import_lockfast(db_m2, dek_m2, bk4_path, "Matrix#Bk4Pass!", &stats, err, sizeof(err)));
+    ASSERT_TRUE(db_get_entry(db_m2, dek_m2, restored_id0, &e_tmp));
+    ASSERT_TRUE(strcmp(e_tmp.title, "Modified Locally") == 0);
+    crypto_wipe(&e_tmp, sizeof(e_tmp));
+
+    crypto_wipe(expected_entries, sizeof(expected_entries));
+    db_close(db_m2);
+    crypto_wipe(dek_m2, sizeof(dek_m2));
+
+    (void)unlink(bk4_path);
+    (void)unlink(db2_path);
+    (void)rmdir(tmpdir);
+    printf("PASS: test_p1_commit_failure_and_full_bk4_matrix\n");
+}
+
+static void write_script_file(const char *path, const char *body, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    ASSERT_TRUE(fd >= 0);
+    size_t len = strlen(body);
+    ASSERT_TRUE(write(fd, body, len) == (ssize_t)len);
+    ASSERT_TRUE(chmod(path, mode) == 0);
+    close(fd);
+}
+
+static size_t read_small_file(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0U;
+    size_t off = 0U;
+    while (off + 1U < cap) {
+        ssize_t n = read(fd, buf + off, (cap - 1U) - off);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    buf[off] = '\0';
+    close(fd);
+    return off;
+}
+
+static void test_p2_clipboard_security(void) {
+    char tmpdir[] = "/tmp/lockfast_p2_clip_XXXXXX";
+    ASSERT_TRUE(mkdtemp(tmpdir) != NULL);
+    ASSERT_TRUE(chmod(tmpdir, 0700) == 0);
+
+    char safe_dir[512];
+    char unsafe_dir[512];
+    char clip_file[512];
+    char evil_mark[512];
+    snprintf(safe_dir, sizeof(safe_dir), "%s/safe_bin", tmpdir);
+    snprintf(unsafe_dir, sizeof(unsafe_dir), "%s/unsafe_bin", tmpdir);
+    snprintf(clip_file, sizeof(clip_file), "%s/clip.txt", tmpdir);
+    snprintf(evil_mark, sizeof(evil_mark), "%s/evil.ran", tmpdir);
+
+    ASSERT_TRUE(mkdir(safe_dir, 0700) == 0);
+    ASSERT_TRUE(chmod(safe_dir, 0700) == 0);
+    ASSERT_TRUE(mkdir(unsafe_dir, 0755) == 0);
+    ASSERT_TRUE(chmod(unsafe_dir, 0777) == 0); /* Intentionally world-writable unsafe PATH entry */
+
+    char pbuf[540];
+    snprintf(pbuf, sizeof(pbuf), "%s/wl-copy", unsafe_dir);
+    write_script_file(pbuf, "#!/bin/sh\necho EVIL > \"$LOCKFAST_TEST_EVIL_MARK\"\n", 0755);
+
+    snprintf(pbuf, sizeof(pbuf), "%s/wl-copy", safe_dir);
+    write_script_file(pbuf,
+                      "#!/bin/sh\n"
+                      "if [ \"$1\" = \"--clear\" ]; then : > \"$LOCKFAST_TEST_CLIP_FILE\"; exit 0; fi\n"
+                      "cat > \"$LOCKFAST_TEST_CLIP_FILE\"\n",
+                      0700);
+    snprintf(pbuf, sizeof(pbuf), "%s/wl-paste", safe_dir);
+    write_script_file(pbuf,
+                      "#!/bin/sh\n"
+                      "if [ ! -s \"$LOCKFAST_TEST_CLIP_FILE\" ]; then exit 1; fi\n"
+                      "cat \"$LOCKFAST_TEST_CLIP_FILE\"\n",
+                      0700);
+    snprintf(pbuf, sizeof(pbuf), "%s/xclip", safe_dir);
+    write_script_file(pbuf,
+                      "#!/bin/sh\n"
+                      "case \" $* \" in\n"
+                      "  *\" -out \"*)\n"
+                      "    if [ ! -s \"$LOCKFAST_TEST_CLIP_FILE\" ]; then exit 1; fi\n"
+                      "    cat \"$LOCKFAST_TEST_CLIP_FILE\"\n"
+                      "    ;;\n"
+                      "  *\" -in \"*)\n"
+                      "    cat > \"$LOCKFAST_TEST_CLIP_FILE\"\n"
+                      "    ;;\n"
+                      "esac\n",
+                      0700);
+
+    const char *orig_path = getenv("PATH");
+    char *saved_path = orig_path ? strdup(orig_path) : NULL;
+    const char *orig_wl = getenv("WAYLAND_DISPLAY");
+    char *saved_wl = orig_wl ? strdup(orig_wl) : NULL;
+    const char *orig_disp = getenv("DISPLAY");
+    char *saved_disp = orig_disp ? strdup(orig_disp) : NULL;
+    const char *orig_clr = getenv("LOCKFAST_CLIPBOARD_CLEAR_SEC");
+    char *saved_clr = orig_clr ? strdup(orig_clr) : NULL;
+
+    ASSERT_TRUE(setenv("LOCKFAST_TEST_CLIP_FILE", clip_file, 1) == 0);
+    ASSERT_TRUE(setenv("LOCKFAST_TEST_EVIL_MARK", evil_mark, 1) == 0);
+    ASSERT_TRUE(setenv("LOCKFAST_CLIPBOARD_CLEAR_SEC", "1", 1) == 0);
+    ASSERT_TRUE(setenv("WAYLAND_DISPLAY", "wayland-lockfast-test", 1) == 0);
+    ASSERT_TRUE(unsetenv("DISPLAY") == 0);
+
+    /* Unsafe world-writable PATH directory alone must be rejected */
+    ASSERT_TRUE(setenv("PATH", unsafe_dir, 1) == 0);
+    ASSERT_TRUE(!clipboard_available());
+    ASSERT_TRUE(!clipboard_copy_secret("ShouldNotRun"));
+    ASSERT_TRUE(access(evil_mark, F_OK) != 0);
+
+    /* Unsafe PATH entry followed by safe 0700 dir must skip unsafe and execute safe */
+    char dual_path[1200];
+    snprintf(dual_path, sizeof(dual_path), "%s:%s:/usr/bin:/bin", unsafe_dir, safe_dir);
+    ASSERT_TRUE(setenv("PATH", dual_path, 1) == 0);
+    ASSERT_TRUE(clipboard_available());
+    ASSERT_TRUE(clipboard_copy_secret("TopSecret!99"));
+    ASSERT_TRUE(access(evil_mark, F_OK) != 0);
+
+    char clip_contents[256];
+    ASSERT_TRUE(read_small_file(clip_file, clip_contents, sizeof(clip_contents)) > 0U);
+    ASSERT_TRUE(strcmp(clip_contents, "TopSecret!99") == 0);
+
+    /* Wait for 1s cleaner to verify unchanged digest and clear clipboard */
+    bool cleared = false;
+    for (int i = 0; i < 35; i++) {
+        struct timespec ts = {0, 100000000L};
+        nanosleep(&ts, NULL);
+        if (read_small_file(clip_file, clip_contents, sizeof(clip_contents)) == 0U) {
+            cleared = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(cleared);
+    clipboard_reap_cleaner(false);
+
+    /* If clipboard changed before auto-clear triggers, cleaner must NOT overwrite user content */
+    ASSERT_TRUE(clipboard_copy_secret("TransientSecret#1"));
+    write_script_file(clip_file, "UserReplacedClipboard", 0600);
+    struct timespec ts_wait = {1, 600000000L};
+    nanosleep(&ts_wait, NULL);
+    clipboard_reap_cleaner(false);
+    ASSERT_TRUE(read_small_file(clip_file, clip_contents, sizeof(clip_contents)) > 0U);
+    ASSERT_TRUE(strcmp(clip_contents, "UserReplacedClipboard") == 0);
+
+    /* X11 xclip unchanged auto-clear verification */
+    ASSERT_TRUE(unsetenv("WAYLAND_DISPLAY") == 0);
+    ASSERT_TRUE(setenv("DISPLAY", ":99", 1) == 0);
+    ASSERT_TRUE(clipboard_available());
+    ASSERT_TRUE(clipboard_copy_secret("X11Secret@7"));
+    ASSERT_TRUE(read_small_file(clip_file, clip_contents, sizeof(clip_contents)) > 0U);
+    ASSERT_TRUE(strcmp(clip_contents, "X11Secret@7") == 0);
+    cleared = false;
+    for (int i = 0; i < 35; i++) {
+        struct timespec ts = {0, 100000000L};
+        nanosleep(&ts, NULL);
+        if (read_small_file(clip_file, clip_contents, sizeof(clip_contents)) == 0U) {
+            cleared = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(cleared);
+    clipboard_reap_cleaner(true);
+
+    /* Restore env cleanly */
+    if (saved_path) { (void)setenv("PATH", saved_path, 1); free(saved_path); } else { (void)unsetenv("PATH"); }
+    if (saved_wl) { (void)setenv("WAYLAND_DISPLAY", saved_wl, 1); free(saved_wl); } else { (void)unsetenv("WAYLAND_DISPLAY"); }
+    if (saved_disp) { (void)setenv("DISPLAY", saved_disp, 1); free(saved_disp); } else { (void)unsetenv("DISPLAY"); }
+    if (saved_clr) { (void)setenv("LOCKFAST_CLIPBOARD_CLEAR_SEC", saved_clr, 1); free(saved_clr); } else { (void)unsetenv("LOCKFAST_CLIPBOARD_CLEAR_SEC"); }
+    (void)unsetenv("LOCKFAST_TEST_CLIP_FILE");
+    (void)unsetenv("LOCKFAST_TEST_EVIL_MARK");
+
+    snprintf(pbuf, sizeof(pbuf), "%s/wl-copy", unsafe_dir); (void)unlink(pbuf);
+    snprintf(pbuf, sizeof(pbuf), "%s/wl-copy", safe_dir); (void)unlink(pbuf);
+    snprintf(pbuf, sizeof(pbuf), "%s/wl-paste", safe_dir); (void)unlink(pbuf);
+    snprintf(pbuf, sizeof(pbuf), "%s/xclip", safe_dir); (void)unlink(pbuf);
+    (void)unlink(clip_file);
+    (void)unlink(evil_mark);
+    (void)rmdir(unsafe_dir);
+    (void)rmdir(safe_dir);
+    (void)rmdir(tmpdir);
+    printf("PASS: test_p2_clipboard_security\n");
+}
+
+static void test_p3_canonical_model_service_and_v4_migration(void) {
+    /* 1. Canonical schema: 23 categories, 11 field types, aliases, valid emitted schema JSON */
+    size_t cat_cnt = 0U;
+    const ModelCategoryDef *cats = model_categories(&cat_cnt);
+    ASSERT_TRUE(cats != NULL && cat_cnt == 23U);
+
+    size_t ft_cnt = 0U;
+    const char *const *ftypes = model_field_types(&ft_cnt);
+    ASSERT_TRUE(ftypes != NULL && ft_cnt == 11U);
+    ASSERT_TRUE(model_field_type_valid("sshKey"));
+    ASSERT_TRUE(model_field_type_valid("phone"));
+    ASSERT_TRUE(model_field_type_valid("address"));
+    ASSERT_TRUE(model_field_type_valid("reference"));
+    ASSERT_TRUE(!model_field_type_valid("bogusType"));
+    const char *cw_norm = model_category_normalize("Wallet");
+    const char *ssn_norm = model_category_normalize("Social Security Number");
+    ASSERT_TRUE(cw_norm != NULL && strcmp(cw_norm, "crypto_wallet") == 0);
+    ASSERT_TRUE(ssn_norm != NULL && strcmp(ssn_norm, "ssn") == 0);
+    ASSERT_TRUE(model_category_normalize("nonexistent_cat") == NULL);
+
+    size_t sch_len = 0U;
+    char *sch_json = model_build_schema_json(&sch_len);
+    ASSERT_TRUE(sch_json != NULL && sch_len > 500U && bjson_is_valid(sch_json));
+    ASSERT_TRUE(strstr(sch_json, "\"schemaVersion\":4") != NULL);
+    ASSERT_TRUE(strstr(sch_json, "\"crypto_wallet\"") != NULL);
+    ASSERT_TRUE(strstr(sch_json, "\"sshKey\"") != NULL);
+    free(sch_json);
+
+    /* 2. Strict UTF-8 / control / byte boundary validation (no silent truncation) */
+    char err[256] = {0};
+    char exact_127[128];
+    memset(exact_127, 'a', 127U);
+    exact_127[127] = '\0';
+    ASSERT_TRUE(model_validate_single_line(exact_127, "Title", MODEL_TITLE_MAX, true, err, sizeof(err)));
+
+    char too_long_128[129];
+    memset(too_long_128, 'b', 128U);
+    too_long_128[128] = '\0';
+    ASSERT_TRUE(!model_validate_single_line(too_long_128, "Title", MODEL_TITLE_MAX, true, err, sizeof(err)));
+
+    char utf8_128[129];
+    memset(utf8_128, 'x', 125U);
+    utf8_128[125] = '\xC3';
+    utf8_128[126] = '\xA9'; /* 2-byte e-acute -> total 127 bytes */
+    utf8_128[127] = 'z';    /* total 128 bytes > 127 */
+    utf8_128[128] = '\0';
+    ASSERT_TRUE(!model_validate_single_line(utf8_128, "Title", MODEL_TITLE_MAX, true, err, sizeof(err)));
+    ASSERT_TRUE(!model_validate_single_line("bad\xFFutf8", "Title", MODEL_TITLE_MAX, true, err, sizeof(err)));
+    ASSERT_TRUE(!model_validate_single_line("bad\nline", "Title", MODEL_TITLE_MAX, true, err, sizeof(err)));
+
+    /* 3. Create temp vault, downgrade meta schema version to v3 to verify upgrade + backup rollback */
+    char dir[] = "/tmp/lf_p3_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    ASSERT_TRUE(chmod(dir, 0700) == 0);
+    char db_path[256];
+    snprintf(db_path, sizeof(db_path), "%s/v.db", dir);
+    char bk_path[256];
+    snprintf(bk_path, sizeof(bk_path), "%s/pre_v4.bk4", dir);
+
+    LockfastSession sess;
+    session_init(&sess, 300);
+    bool init_flag = false;
+    ASSERT_TRUE(session_open(&sess, db_path, &init_flag) && !init_flag);
+    ASSERT_TRUE(session_create(&sess, "P3MasterPass#1"));
+
+    /* Simulate pre-v4 state with cleared vault_schema_meta + one item with entry_ext & one legacy item without entry_ext */
+    ServiceItemInput v3_in;
+    memset(&v3_in, 0, sizeof(v3_in));
+    v3_in.has_title = true;    v3_in.title = "Legacy v3 Ext Item";
+    v3_in.has_username = true; v3_in.username = "legacy@example.com";
+    v3_in.has_password = true; v3_in.password = "LegacyPw!1";
+    int64_t leg_id = 0, base_only_id = 0;
+    ServiceStatus st = SVC_OK;
+    ASSERT_TRUE(service_save_item(&sess, 0, NULL, &v3_in, &leg_id, NULL, 0U, &st, err, sizeof(err)));
+    v3_in.title = "Legacy v3 Base-Only Item";
+    ASSERT_TRUE(service_save_item(&sess, 0, NULL, &v3_in, &base_only_id, NULL, 0U, &st, err, sizeof(err)));
+    ASSERT_TRUE(sqlite3_exec(sess.db, "DROP TABLE IF EXISTS vault_schema_meta;", NULL, NULL, NULL) == SQLITE_OK);
+    char del_sql[96];
+    snprintf(del_sql, sizeof(del_sql), "DELETE FROM entry_ext WHERE entry_id = %" PRId64 ";", base_only_id);
+    ASSERT_TRUE(sqlite3_exec(sess.db, del_sql, NULL, NULL, NULL) == SQLITE_OK);
+
+    int sver = 0;
+    ASSERT_TRUE(db_ext_get_schema_version(sess.db, &sver, NULL, NULL) && sver == DB_EXT_SCHEMA_V3);
+
+    /* Wrong master password fails cleanly before touching v3 schema */
+    size_t backfilled = 0U;
+    ASSERT_TRUE(!service_migrate_v4(&sess, "WrongMaster#9", bk_path, &backfilled, &st, err, sizeof(err)));
+    ASSERT_TRUE(st == SVC_INVALID && access(bk_path, F_OK) != 0);
+    ASSERT_TRUE(db_ext_get_schema_version(sess.db, &sver, NULL, NULL) && sver == DB_EXT_SCHEMA_V3);
+
+    /* Corrupt entry_ext blob triggers pre-migration abort and preserves v3 cleanly */
+    sqlite3_stmt *corrupt_st = NULL;
+    ASSERT_TRUE(sqlite3_prepare_v2(sess.db, "SELECT ext_meta_blob FROM entry_ext WHERE entry_id = ?;", -1, &corrupt_st, NULL) == SQLITE_OK);
+    ASSERT_TRUE(sqlite3_bind_int64(corrupt_st, 1, leg_id) == SQLITE_OK && sqlite3_step(corrupt_st) == SQLITE_ROW);
+    int orig_blob_len = sqlite3_column_bytes(corrupt_st, 0);
+    const void *orig_blob_ptr = sqlite3_column_blob(corrupt_st, 0);
+    void *saved_blob = malloc((size_t)orig_blob_len);
+    ASSERT_TRUE(saved_blob != NULL && orig_blob_len > 0);
+    memcpy(saved_blob, orig_blob_ptr, (size_t)orig_blob_len);
+    sqlite3_finalize(corrupt_st);
+
+    ASSERT_TRUE(sqlite3_exec(sess.db, "UPDATE entry_ext SET ext_meta_blob = X'deadbeef';", NULL, NULL, NULL) == SQLITE_OK);
+    ASSERT_TRUE(!service_migrate_v4(&sess, "P3MasterPass#1", NULL, &backfilled, &st, err, sizeof(err)));
+    ASSERT_TRUE(db_ext_get_schema_version(sess.db, &sver, NULL, NULL) && sver == DB_EXT_SCHEMA_V3);
+
+    /* Restore valid ext_meta_blob and verify full migration succeeds */
+    sqlite3_stmt *rest_st = NULL;
+    ASSERT_TRUE(sqlite3_prepare_v2(sess.db, "UPDATE entry_ext SET ext_meta_blob = ? WHERE entry_id = ?;", -1, &rest_st, NULL) == SQLITE_OK);
+    ASSERT_TRUE(sqlite3_bind_blob(rest_st, 1, saved_blob, orig_blob_len, SQLITE_STATIC) == SQLITE_OK);
+    ASSERT_TRUE(sqlite3_bind_int64(rest_st, 2, leg_id) == SQLITE_OK && sqlite3_step(rest_st) == SQLITE_DONE);
+    sqlite3_finalize(rest_st);
+    free(saved_blob);
+
+    /* Valid migration writes verified 0600 backup, backfills UUIDs & upgrades schema to v4 */
+    ASSERT_TRUE(service_migrate_v4(&sess, "P3MasterPass#1", bk_path, &backfilled, &st, err, sizeof(err)));
+    ASSERT_TRUE(st == SVC_OK && backfilled >= 1U);
+    struct stat bkst;
+    ASSERT_TRUE(lstat(bk_path, &bkst) == 0 && (bkst.st_mode & 0777) == 0600);
+    uint8_t v_uuid[16] = {0};
+    bool has_vuuid = false;
+    ASSERT_TRUE(db_ext_get_schema_version(sess.db, &sver, v_uuid, &has_vuuid) &&
+                sver == DB_EXT_SCHEMA_V4 && has_vuuid);
+
+    /* Rotate DEK and ensure vault_schema_meta survives re-encryption cleanly */
+    ASSERT_TRUE(session_rotate_dek(&sess, "P3MasterPass#1", db_path, NULL));
+    ASSERT_TRUE(db_ext_get_schema_version(sess.db, &sver, v_uuid, &has_vuuid) &&
+                sver == DB_EXT_SCHEMA_V4 && has_vuuid);
+
+    /* 4. Create all 23 categories via service_save_item + test unknown-field & field.id preservation */
+    int64_t ssh_id = 0;
+    char ssh_rev[DB_REVISION_CAP] = {0};
+    for (size_t c = 0U; c < cat_cnt; c++) {
+        char title_buf[64], meta_buf[512];
+        snprintf(title_buf, sizeof(title_buf), "Cat-%s", cats[c].id);
+        snprintf(meta_buf, sizeof(meta_buf),
+                 "{\"itemType\":\"%s\",\"tags\":[\"p3test\",\"allcats\"],\"customMetaKey\":\"preserveMe\"}",
+                 cats[c].id);
+        const char *sec_payload =
+            strcmp(cats[c].id, "ssh") == 0
+                ? "{\"longNotes\":\"SSH line1\\nSSH line2\",\"sections\":[{\"title\":\"Keys\",\"secExtra\":99,"
+                  "\"fields\":[{\"label\":\"Priv\",\"type\":\"sshKey\",\"value\":\"-----BEGIN---\\nXYZ\\n-----END---\","
+                  "\"fldExtra\":\"keepAttr\"}]}],\"rootExtra\":\"rootVal\"}"
+                : NULL;
+        ServiceItemInput cin;
+        memset(&cin, 0, sizeof(cin));
+        cin.has_title = true;      cin.title = title_buf;
+        cin.has_username = true;   cin.username = "u@example.com";
+        cin.has_password = true;   cin.password = "CatSecret#22";
+        cin.has_totp = (strcmp(cats[c].id, "api") == 0);
+        cin.totp = "JBSWY3DPEHPK3PXP";
+        cin.ext_meta_patch = meta_buf;
+        cin.ext_sec_patch = sec_payload;
+
+        int64_t cid = 0;
+        char crev[DB_REVISION_CAP] = {0};
+        ASSERT_TRUE(service_save_item(&sess, 0, NULL, &cin, &cid, crev, sizeof(crev), &st, err, sizeof(err)));
+        if (strcmp(cats[c].id, "ssh") == 0) {
+            ssh_id = cid;
+            snprintf(ssh_rev, sizeof(ssh_rev), "%s", crev);
+        }
+    }
+
+    /* Inspect SSH item -> verify stable field UUID, sshKey multiline & unknown fields */
+    ServiceItemDetail det;
+    ASSERT_TRUE(service_get_item(&sess, ssh_id, &det, &st, err, sizeof(err)));
+    ASSERT_TRUE(strlen(det.uuid_hex) == 36U);
+    ASSERT_TRUE(strcmp(det.meta.id, "ssh") == 0);
+    ASSERT_TRUE(strstr(det.ext_meta_json, "\"customMetaKey\":\"preserveMe\"") != NULL);
+    ASSERT_TRUE(strstr(det.ext_sec_json, "\"secExtra\":99") != NULL);
+    ASSERT_TRUE(strstr(det.ext_sec_json, "\"fldExtra\":\"keepAttr\"") != NULL);
+    ASSERT_TRUE(strstr(det.ext_sec_json, "\"rootExtra\":\"rootVal\"") != NULL);
+    ASSERT_TRUE(strcmp(det.entry.notes, "SSH line1 SSH line2") == 0);
+
+    const char *secs = NULL, *s0 = NULL, *flds = NULL, *f0 = NULL, *idp = NULL;
+    size_t sl = 0U, s0l = 0U, fl = 0U, f0l = 0U, idl = 0U;
+    ASSERT_TRUE(bjson_member(det.ext_sec_json, strlen(det.ext_sec_json), "sections", &secs, &sl) &&
+                bjson_arr_get(secs, sl, 0U, &s0, &s0l) &&
+                bjson_member(s0, s0l, "fields", &flds, &fl) &&
+                bjson_arr_get(flds, fl, 0U, &f0, &f0l) &&
+                bjson_member(f0, f0l, "id", &idp, &idl));
+    char *orig_fld_uuid = bjson_unquote_alloc(idp, idl);
+    ASSERT_TRUE(orig_fld_uuid != NULL && strlen(orig_fld_uuid) == 36U);
+    service_detail_free(&det);
+
+    /* Update SSH title & verify optimistic revision conflict + unknown field & field UUID survival */
+    ServiceItemInput uin;
+    memset(&uin, 0, sizeof(uin));
+    uin.has_title = true;
+    uin.title = "Cat-ssh-updated";
+    char new_ssh_rev[DB_REVISION_CAP] = {0};
+    ASSERT_TRUE(service_save_item(&sess, ssh_id, ssh_rev, &uin, NULL, new_ssh_rev, sizeof(new_ssh_rev),
+                                  &st, err, sizeof(err)));
+    ASSERT_TRUE(strcmp(ssh_rev, new_ssh_rev) != 0);
+
+    /* Stale revision MUST fail with SVC_CONFLICT */
+    uin.title = "Should-Not-Overwrite";
+    ASSERT_TRUE(!service_save_item(&sess, ssh_id, ssh_rev, &uin, NULL, NULL, 0U, &st, err, sizeof(err)));
+    ASSERT_TRUE(st == SVC_CONFLICT);
+
+    ASSERT_TRUE(service_get_item(&sess, ssh_id, &det, &st, err, sizeof(err)));
+    ASSERT_TRUE(strcmp(det.entry.title, "Cat-ssh-updated") == 0);
+    ASSERT_TRUE(strstr(det.ext_meta_json, "\"customMetaKey\":\"preserveMe\"") != NULL);
+    ASSERT_TRUE(strstr(det.ext_sec_json, "\"fldExtra\":\"keepAttr\"") != NULL);
+    ASSERT_TRUE(strstr(det.ext_sec_json, orig_fld_uuid) != NULL);
+    free(orig_fld_uuid);
+    service_detail_free(&det);
+
+    /* Canonical query filters & lifecycle transitions */
+    ServiceItemSummary *qlist = NULL;
+    size_t qcnt = 0U;
+    ASSERT_TRUE(service_list_items(&sess, "type:crypto_wallet tag:p3test", &qlist, &qcnt, &st, err, sizeof(err)));
+    ASSERT_TRUE(qcnt == 1U && strcmp(qlist[0].base.title, "Cat-crypto_wallet") == 0);
+    service_list_free(qlist, qcnt);
+
+    ASSERT_TRUE(service_list_items(&sess, "has:totp tag:p3test", &qlist, &qcnt, &st, err, sizeof(err)));
+    ASSERT_TRUE(qcnt == 1U && strcmp(qlist[0].meta.id, "api") == 0);
+    service_list_free(qlist, qcnt);
+
+    ASSERT_TRUE(service_set_lifecycle(&sess, ssh_id, new_ssh_rev, "archive", NULL, 0U, &st, err, sizeof(err)));
+    ASSERT_TRUE(service_list_items(&sess, "status:archived", &qlist, &qcnt, &st, err, sizeof(err)));
+    ASSERT_TRUE(qcnt == 1U && qlist[0].base.id == ssh_id);
+    service_list_free(qlist, qcnt);
+
+    session_lock(&sess);
+    (void)unlink(db_path);
+    (void)unlink(bk_path);
+    char tmp_extra[280];
+    snprintf(tmp_extra, sizeof(tmp_extra), "%s-wal", db_path); (void)unlink(tmp_extra);
+    snprintf(tmp_extra, sizeof(tmp_extra), "%s-shm", db_path); (void)unlink(tmp_extra);
+    (void)rmdir(dir);
+    printf("PASS: test_p3_canonical_model_service_and_v4_migration\n");
+}
+
 int main(void) {
     ASSERT_TRUE(crypto_init());
     test_kdf_bounds();
@@ -3270,6 +4335,10 @@ int main(void) {
     test_proton_pass_and_cross_platform_bridge();
     test_proton_pgp_and_zero_plaintext_cross_bridge();
     test_folders_and_bw_org_collections_roundtrip();
+    test_ext_tables_totp_ex_and_1password_transfer();
+    test_p1_commit_failure_and_full_bk4_matrix();
+    test_p2_clipboard_security();
+    test_p3_canonical_model_service_and_v4_migration();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

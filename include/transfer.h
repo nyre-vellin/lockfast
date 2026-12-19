@@ -252,4 +252,140 @@ bool transfer_export_proton_pgp_zip(sqlite3 *db,
                                     char *err_buf,
                                     size_t err_cap);
 
+/* ---------------- 1Password (.1pux & 1Password CSV) ---------------- */
+
+bool transfer_import_1pux_buf(sqlite3 *db,
+                              const uint8_t dek[VAULT_KEY_LEN],
+                              const uint8_t *buf,
+                              size_t len,
+                              TransferStats *out_stats,
+                              char *err_buf,
+                              size_t err_cap);
+
+bool transfer_import_1pux(sqlite3 *db,
+                          const uint8_t dek[VAULT_KEY_LEN],
+                          const char *in_path,
+                          TransferStats *out_stats,
+                          char *err_buf,
+                          size_t err_cap);
+
+bool transfer_export_1pux(sqlite3 *db,
+                          const uint8_t dek[VAULT_KEY_LEN],
+                          const char *out_path,
+                          size_t *out_exported_count,
+                          char *err_buf,
+                          size_t err_cap);
+
+bool transfer_import_1p_csv(sqlite3 *db,
+                            const uint8_t dek[VAULT_KEY_LEN],
+                            const char *in_path,
+                            TransferStats *out_stats,
+                            char *err_buf,
+                            size_t err_cap);
+
+bool transfer_export_1p_csv(sqlite3 *db,
+                            const uint8_t dek[VAULT_KEY_LEN],
+                            const char *out_path,
+                            size_t *out_exported_count,
+                            char *err_buf,
+                            size_t err_cap);
+
+/* Locked in-memory transfer variants (output buffers freed via lockfast_secret_free). */
+bool transfer_export_lockfast_buf(sqlite3 *db,
+                                const uint8_t dek[VAULT_KEY_LEN],
+                                const char *backup_password,
+                                uint8_t **out_buf,
+                                size_t *out_len,
+                                size_t *out_exported_count,
+                                char *err_buf,
+                                size_t err_cap);
+
+bool transfer_import_lockfast_buf(sqlite3 *db,
+                                const uint8_t dek[VAULT_KEY_LEN],
+                                const uint8_t *buf,
+                                size_t len,
+                                const char *backup_password,
+                                TransferStats *out_stats,
+                                char *err_buf,
+                                size_t err_cap);
+
+JsonExportFormat transfer_probe_json_buf(const uint8_t *buf,
+                                         size_t len,
+                                         char *err_buf,
+                                         size_t err_cap);
+
+ProtonZipKind transfer_probe_proton_zip_buf(const uint8_t *buf,
+                                            size_t len,
+                                            char *err_buf,
+                                            size_t err_cap);
+
+bool transfer_export_bitwarden_json_buf(sqlite3 *db,
+                                        const uint8_t dek[VAULT_KEY_LEN],
+                                        bool org_format,
+                                        uint8_t **out_buf,
+                                        size_t *out_len,
+                                        size_t *out_exported_count,
+                                        char *err_buf,
+                                        size_t err_cap);
+
+bool transfer_export_bitwarden_json_encrypted_buf(sqlite3 *db,
+                                                  const uint8_t dek[VAULT_KEY_LEN],
+                                                  const char *backup_password,
+                                                  bool org_format,
+                                                  uint8_t **out_buf,
+                                                  size_t *out_len,
+                                                  size_t *out_exported_count,
+                                                  char *err_buf,
+                                                  size_t err_cap);
+
+bool transfer_export_proton_json_buf(sqlite3 *db,
+                                     const uint8_t dek[VAULT_KEY_LEN],
+                                     uint8_t **out_buf,
+                                     size_t *out_len,
+                                     size_t *out_exported_count,
+                                     char *err_buf,
+                                     size_t err_cap);
+
+bool transfer_export_proton_zip_buf(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    uint8_t **out_buf,
+                                    size_t *out_len,
+                                    size_t *out_exported_count,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+bool transfer_export_proton_pgp_buf(sqlite3 *db,
+                                    const uint8_t dek[VAULT_KEY_LEN],
+                                    const char *pgp_password,
+                                    bool zip_container,
+                                    uint8_t **out_buf,
+                                    size_t *out_len,
+                                    size_t *out_exported_count,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+bool transfer_export_1pux_buf(sqlite3 *db,
+                              const uint8_t dek[VAULT_KEY_LEN],
+                              uint8_t **out_buf,
+                              size_t *out_len,
+                              size_t *out_exported_count,
+                              char *err_buf,
+                              size_t err_cap);
+
+bool transfer_import_1p_csv_buf(sqlite3 *db,
+                                const uint8_t dek[VAULT_KEY_LEN],
+                                const uint8_t *buf,
+                                size_t len,
+                                TransferStats *out_stats,
+                                char *err_buf,
+                                size_t err_cap);
+
+bool transfer_export_1p_csv_buf(sqlite3 *db,
+                                const uint8_t dek[VAULT_KEY_LEN],
+                                uint8_t **out_buf,
+                                size_t *out_len,
+                                size_t *out_exported_count,
+                                char *err_buf,
+                                size_t err_cap);
+
 #endif /* TRANSFER_H */

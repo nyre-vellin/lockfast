@@ -1,260 +1,346 @@
-import { setState } from './state.js';
+const XRW_HEADER = { 'X-Requested-With': 'lockfast-web' };
 
-function ensureFetchLater() {
-  globalThis.fetchLater ??= function fetchLater(url, init = {}) {
-    let timeoutHandle;
-    let activated = false;
-    function sendNow() {
-      if (!(init.signal && init.signal.aborted)) {
-        if ('keepalive' in Request.prototype || init.method !== 'POST' || init.headers) {
-          fetch(url, Object.assign({}, init, { keepalive: true })).catch(() => {});
-          activated = true;
-        } else {
-          activated = navigator.sendBeacon(url, init.body);
-        }
-      }
-      destroy();
-    }
-    function destroy() {
-      document.removeEventListener('visibilitychange', sendNow);
-      clearTimeout(timeoutHandle);
-    }
-    if (document.visibilityState === 'hidden') {
-      queueMicrotask(sendNow);
-    } else {
-      document.addEventListener('visibilitychange', sendNow);
-      if (typeof init.activateAfter === 'number' && init.activateAfter >= 0) {
-        timeoutHandle = setTimeout(sendNow, init.activateAfter);
-      }
-    }
-    if (init.signal) init.signal.addEventListener('abort', destroy);
-    return { get activated() { return activated; } };
-  };
+// Bind this document to a single worker generation. A new generation gets a new DOM,
+// so pending editors and callbacks cannot inherit another vault's authority.
+let vaultContext = '';
+function contextChanged() {
+  location.reload();
+  throw new Error('Vault changed. Reloading.');
 }
 
-export function touchActivity() {
-  setState({ idleLastActivity: Date.now() });
-}
-
-export async function apiFetch(url, options = {}) {
-  touchActivity();
-  const headers = Object.assign(
-    { 'X-Requested-With': 'lockfast-web' },
-    options.headers || {},
-  );
-  if (options.body && !(options.body instanceof FormData) && !headers['Content-Type']) {
-    headers['Content-Type'] = 'application/json';
+async function requestJson(url, opts = {}) {
+  const isForm = opts.body instanceof FormData;
+  const headers = new Headers(opts.headers || {});
+  if (vaultContext) headers.set('X-Lockfast-Context', vaultContext);
+  headers.set('X-Requested-With', 'lockfast-web');
+  if (opts.body && !isForm && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
   }
-  const res = await fetch(url, Object.assign({}, options, {
-    credentials: 'same-origin',
+
+  const res = await fetch(url, {
+    ...opts,
     headers,
-  }));
-  const data = await res.json().catch(() => ({}));
-  if (typeof data.elapsedUs === 'number' && !Number.isNaN(data.elapsedUs)) {
-    setState({ lastLatencyUs: data.elapsedUs });
+    credentials: 'same-origin',
+  });
+
+  const text = await res.text();
+  let data = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+
+  if (data?.contextChanged) contextChanged();
+  if (res.ok && url === '/api/status' && data?.context) {
+    if (vaultContext && vaultContext !== data.context) contextChanged();
+    vaultContext = data.context;
   }
   if (!res.ok) {
-    const err = new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(data?.error || `HTTP ${res.status}`);
     err.status = res.status;
-    err.payload = data;
+    err.data = data;
     throw err;
   }
-  return data;
+  return data || {};
 }
 
-export function authenticateToken(token) {
-  return apiFetch('/api/auth', {
+export function authenticate(token) {
+  return requestJson('/api/auth', {
     method: 'POST',
-    headers: { 'X-Lockfast-Token': token },
+    headers: {
+      ...XRW_HEADER,
+      'x-lockfast-token': token,
+    },
     body: '{}',
   });
 }
 
-export function fetchStatus() {
-  return apiFetch('/api/status');
+export function logoutSession() {
+  return requestJson('/api/auth/logout', { method: 'POST', body: '{}' });
 }
 
-export function createVault(password) {
-  return apiFetch('/api/create', {
+export function fetchStatus() {
+  return requestJson('/api/status');
+}
+
+export function fetchSchema() {
+  return requestJson('/api/schema');
+}
+
+export function migrateVaultV4(password) {
+  return requestJson('/api/migrate', {
     method: 'POST',
     body: JSON.stringify({ password }),
   });
 }
 
 export function unlockVault(password) {
-  return apiFetch('/api/unlock', {
+  return requestJson('/api/unlock', {
+    method: 'POST',
+    body: JSON.stringify({ password }),
+  });
+}
+
+export function createVault(password) {
+  return requestJson('/api/create', {
     method: 'POST',
     body: JSON.stringify({ password }),
   });
 }
 
 export function lockVault() {
-  return apiFetch('/api/lock', { method: 'POST', body: '{}' });
+  return requestJson('/api/lock', { method: 'POST', body: '{}' });
 }
 
-export function fetchEntries() {
-  return apiFetch('/api/entries');
+export function clearClipboard() {
+  return requestJson('/api/clipboard/clear', { method: 'POST', body: '{}' });
 }
 
-export function fetchEntry(id) {
-  return apiFetch(`/api/entries/${id}`);
+export function fetchEntries(query = '', passive = false) {
+  const params = new URLSearchParams();
+  if (query) params.set('q', query);
+  if (passive) params.set('passive', '1');
+  const qs = params.toString();
+  return requestJson(`/api/entries${qs ? `?${qs}` : ''}`);
+}
+
+export function inspectEntry(id) {
+  return requestJson(`/api/entries/${encodeURIComponent(id)}`);
 }
 
 export function createEntry(payload) {
-  return apiFetch('/api/entries', {
+  return requestJson('/api/entries', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 }
 
 export function updateEntry(id, payload) {
-  return apiFetch(`/api/entries/${id}`, {
+  return requestJson(`/api/entries/${encodeURIComponent(id)}`, {
     method: 'PUT',
     body: JSON.stringify(payload),
   });
 }
 
 export function deleteEntry(id) {
-  return apiFetch(`/api/entries/${id}`, { method: 'DELETE' });
+  return requestJson(`/api/entries/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
 
-export function revealEntryField(id, field) {
-  return apiFetch(`/api/entries/${id}/reveal`, {
+export function duplicateEntry(id) {
+  return requestJson(`/api/entries/${encodeURIComponent(id)}/duplicate`, {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export function patchEntryMeta(id, payload) {
+  return requestJson(`/api/entries/${encodeURIComponent(id)}/meta`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function bulkEntries(action, ids, folder = '') {
+  return requestJson('/api/entries/bulk', {
+    method: 'POST',
+    body: JSON.stringify({ action, ids, folder }),
+  });
+}
+
+export function emptyTrash() {
+  return requestJson('/api/trash/empty', {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
+export function revealField(id, field) {
+  return requestJson(`/api/entries/${encodeURIComponent(id)}/reveal`, {
     method: 'POST',
     body: JSON.stringify({ field }),
   });
 }
 
-export function fetchEntryTotp(id) {
-  return apiFetch(`/api/entries/${id}/totp`);
+export function fetchTotp(id, passive = false) {
+  const qs = passive ? '?passive=1' : '';
+  return requestJson(`/api/entries/${encodeURIComponent(id)}/totp${qs}`);
 }
 
-export function copyEntryField(id, field) {
-  return apiFetch(`/api/entries/${id}/copy`, {
+export function previewTotp(totp) {
+  return requestJson('/api/totp/preview', {
     method: 'POST',
-    body: JSON.stringify({ field }),
+    body: JSON.stringify({ totp }),
   });
 }
 
-export function clearClipboard() {
-  return apiFetch('/api/clipboard/clear', { method: 'POST', body: '{}' });
+export function copyField(id, field) {
+  return requestJson(`/api/entries/${encodeURIComponent(id)}/copy`, {
+    method: 'POST',
+    body: JSON.stringify({ field }),
+  });
 }
 
 export function fetchAudit() {
-  return apiFetch('/api/audit');
+  return requestJson('/api/audit');
 }
 
 export function fetchAllTotp() {
-  return apiFetch('/api/totp-all');
+  return requestJson('/api/totp-all');
 }
 
 export function generateSecret(payload) {
-  return apiFetch('/api/generate', {
+  return requestJson('/api/generate', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 }
 
 export function importVault(formData) {
-  return apiFetch('/api/import', {
+  return requestJson('/api/import', {
     method: 'POST',
     body: formData,
   });
 }
 
-export async function exportVault(format, password) {
-  touchActivity();
+export async function exportVault(format, password, confirmPlaintextExport = false) {
   const res = await fetch('/api/export', {
     method: 'POST',
-    credentials: 'same-origin',
     headers: {
+      ...XRW_HEADER,
+      'X-Lockfast-Context': vaultContext,
       'Content-Type': 'application/json',
-      'X-Requested-With': 'lockfast-web',
     },
-    body: JSON.stringify({ format, password }),
+    credentials: 'same-origin',
+    body: JSON.stringify({ format, password, confirmPlaintextExport }),
   });
-  const elapsedHdr = Number(res.headers.get('x-lockfast-elapsed-us'));
-  if (!Number.isNaN(elapsedHdr) && elapsedHdr > 0) {
-    setState({ lastLatencyUs: elapsedHdr });
-  }
+
   if (!res.ok) {
-    const errData = await res.json().catch(() => ({}));
-    throw new Error(errData.error || `Export failed (${res.status})`);
+    let msg = `Export failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.error) msg = data.error;
+    } catch {}
+    throw new Error(msg);
   }
-  const disp = res.headers.get('content-disposition') || '';
-  const fnMatch = disp.match(/filename="([^"]+)"/);
-  const filename = fnMatch ? fnMatch[1] : `lockfast-export-${format}`;
-  const exportedCount = res.headers.get('x-lockfast-exported') || '?';
+
   const blob = await res.blob();
-  return { blob, filename, exportedCount };
+  const disp = res.headers.get('Content-Disposition') || '';
+  const match = disp.match(/filename="([^"]+)"/);
+  const filename = match ? match[1] : `lockfast-export.${format}`;
+  const exported = Number(res.headers.get('X-Lockfast-Exported') || 0);
+  const elapsedUs = Number(res.headers.get('X-Lockfast-Elapsed-Us') || 0);
+  return { blob, filename, exported, elapsedUs };
 }
 
 export function fetchKeyslots() {
-  return apiFetch('/api/keyslots');
+  return requestJson('/api/keyslots');
 }
 
 export function createKeyslot(payload) {
-  return apiFetch('/api/keyslots', {
+  return requestJson('/api/keyslots', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 }
 
 export function revokeKeyslot(id) {
-  return apiFetch(`/api/keyslots/${id}`, { method: 'DELETE' });
+  return requestJson(`/api/keyslots/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
 }
 
 export function rotateDek(password) {
-  return apiFetch('/api/emergency/rotate-dek', {
+  return requestJson('/api/emergency/rotate-dek', {
     method: 'POST',
     body: JSON.stringify({ password }),
   });
 }
 
 export function recoverVault(shares, newPassword) {
-  return apiFetch('/api/emergency/recover', {
+  return requestJson('/api/emergency/recover', {
     method: 'POST',
     body: JSON.stringify({ shares, newPassword }),
   });
 }
 
 export function updateSettings(payload) {
-  return apiFetch('/api/settings', {
+  return requestJson('/api/settings', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 }
 
 export function changeMasterPassword(currentPassword, newPassword) {
-  return apiFetch('/api/change-master', {
+  return requestJson('/api/change-master', {
     method: 'POST',
     body: JSON.stringify({ currentPassword, newPassword }),
   });
 }
 
-export function createPresenceClient() {
-  ensureFetchLater();
+export function fetchVaults() {
+  return requestJson('/api/vaults');
+}
+
+export function createNamedVault(name, password) {
+  return requestJson('/api/vaults', {
+    method: 'POST',
+    body: JSON.stringify({ name, password }),
+  });
+}
+
+export function switchVault(filename) {
+  return requestJson('/api/vaults/switch', {
+    method: 'POST',
+    body: JSON.stringify({ filename }),
+  });
+}
+
+export function fetchPrefs() {
+  return requestJson('/api/prefs');
+}
+
+export function savePrefs(prefs) {
+  return requestJson('/api/prefs', {
+    method: 'POST',
+    body: JSON.stringify(prefs),
+  });
+}
+
+export function createPresenceClient({ onSync, onAuthExpired } = {}) {
   let ws = null;
   let reconnectTimer = null;
-  let byeController = null;
+  let byeSent = false;
 
-  function scheduleBye() {
-    if (byeController) byeController.abort();
-    byeController = new AbortController();
+  function sendByeOnHide() {
+    if (byeSent) return;
+    byeSent = true;
     try {
-      globalThis.fetchLater('/__webapp_bye', {
+      if (typeof navigator.sendBeacon === 'function') {
+        const ok = navigator.sendBeacon('/__webapp_bye', new Blob(['{}'], { type: 'application/json' }));
+        if (ok) return;
+      }
+    } catch {}
+    try {
+      fetch('/__webapp_bye', {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
           'X-Requested-With': 'lockfast-web',
         },
         body: '{}',
-        signal: byeController.signal,
-      });
+        keepalive: true,
+        credentials: 'same-origin',
+      }).catch(() => {});
     } catch {}
   }
 
   function connect() {
+    byeSent = false;
     const proto = location.protocol === 'https:' ? 'wss://' : 'ws://';
     try {
       ws = new WebSocket(`${proto}${location.host}/__webapp_ws`);
@@ -263,10 +349,20 @@ export function createPresenceClient() {
           clearTimeout(reconnectTimer);
           reconnectTimer = null;
         }
-        scheduleBye();
       });
-      ws.addEventListener('close', () => {
+      ws.addEventListener('message', (evt) => {
+        if (typeof onSync !== 'function' || !evt?.data) return;
+        try {
+          const msg = JSON.parse(String(evt.data));
+          onSync(msg);
+        } catch {}
+      });
+      ws.addEventListener('close', (evt) => {
         ws = null;
+        if (evt?.code === 4401) {
+          onAuthExpired?.();
+          return;
+        }
         if (!document.hidden && !reconnectTimer) {
           reconnectTimer = setTimeout(() => {
             reconnectTimer = null;
@@ -278,6 +374,7 @@ export function createPresenceClient() {
   }
 
   window.addEventListener('pagehide', () => {
+    sendByeOnHide();
     if (ws && ws.readyState === WebSocket.OPEN) {
       try {
         ws.close(1000, 'pagehide');
@@ -286,8 +383,11 @@ export function createPresenceClient() {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && (!ws || ws.readyState === WebSocket.CLOSED)) {
-      connect();
+    if (!document.hidden) {
+      byeSent = false;
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
+        connect();
+      }
     }
   });
 

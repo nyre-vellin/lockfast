@@ -2161,6 +2161,33 @@ static bool write_new_exclusive_file(const char *out_path,
     return transfer_int_close_sync_fd(fd, out_path, err_buf, err_cap);
 }
 
+bool transfer_export_bitwarden_json_buf(sqlite3 *db,
+                                        const uint8_t dek[VAULT_KEY_LEN],
+                                        bool org_format,
+                                        uint8_t **out_buf,
+                                        size_t *out_len,
+                                        size_t *out_exported_count,
+                                        char *err_buf,
+                                        size_t err_cap) {
+    if (!db || !dek || !out_buf || !out_len) {
+        transfer_int_set_err(err_buf, err_cap, "Invalid Bitwarden JSON export arguments.");
+        return false;
+    }
+    *out_buf = NULL;
+    *out_len = 0U;
+    if (out_exported_count) {
+        *out_exported_count = 0U;
+    }
+    size_t count = 0U;
+    if (!serialize_bitwarden_json_locked(db, dek, org_format, out_buf, out_len, &count, err_buf, err_cap)) {
+        return false;
+    }
+    if (out_exported_count) {
+        *out_exported_count = count;
+    }
+    return true;
+}
+
 static bool export_bitwarden_json_common(sqlite3 *db,
                                          const uint8_t dek[VAULT_KEY_LEN],
                                          const char *out_path,
@@ -2179,7 +2206,7 @@ static bool export_bitwarden_json_common(sqlite3 *db,
     uint8_t *json_buf = NULL;
     size_t json_len = 0U;
     size_t count = 0U;
-    if (!serialize_bitwarden_json_locked(db, dek, org_mode, &json_buf, &json_len, &count, err_buf, err_cap)) {
+    if (!transfer_export_bitwarden_json_buf(db, dek, org_mode, &json_buf, &json_len, &count, err_buf, err_cap)) {
         return false;
     }
 
@@ -2711,19 +2738,21 @@ bool transfer_import_bitwarden_json_encrypted(sqlite3 *db,
     return ok;
 }
 
-static bool export_bitwarden_json_encrypted_common(sqlite3 *db,
-                                                   const uint8_t dek[VAULT_KEY_LEN],
-                                                   const char *out_path,
-                                                   const char *backup_password,
-                                                   bool org_mode,
-                                                   size_t *out_exported_count,
-                                                   char *err_buf,
-                                                   size_t err_cap) {
-    if (!db || !dek || !out_path || out_path[0] == '\0' ||
-        !backup_password || backup_password[0] == '\0') {
+bool transfer_export_bitwarden_json_encrypted_buf(sqlite3 *db,
+                                                  const uint8_t dek[VAULT_KEY_LEN],
+                                                  const char *backup_password,
+                                                  bool org_format,
+                                                  uint8_t **out_buf,
+                                                  size_t *out_len,
+                                                  size_t *out_exported_count,
+                                                  char *err_buf,
+                                                  size_t err_cap) {
+    if (!db || !dek || !backup_password || backup_password[0] == '\0' || !out_buf || !out_len) {
         transfer_int_set_err(err_buf, err_cap, "Invalid encrypted Bitwarden JSON export arguments.");
         return false;
     }
+    *out_buf = NULL;
+    *out_len = 0U;
     if (out_exported_count) {
         *out_exported_count = 0U;
     }
@@ -2731,7 +2760,7 @@ static bool export_bitwarden_json_encrypted_common(sqlite3 *db,
     uint8_t *pt_json = NULL;
     size_t pt_len = 0U;
     size_t count = 0U;
-    if (!serialize_bitwarden_json_locked(db, dek, org_mode, &pt_json, &pt_len, &count, err_buf, err_cap)) {
+    if (!serialize_bitwarden_json_locked(db, dek, org_format, &pt_json, &pt_len, &count, err_buf, err_cap)) {
         return false;
     }
 
@@ -2833,17 +2862,58 @@ static bool export_bitwarden_json_encrypted_common(sqlite3 *db,
         free(enc_data);
     }
 
-    bool wr_ok = false;
     if (env_ok) {
-        wr_ok = write_new_exclusive_file(out_path,
-                                         env.buf,
-                                         env.len,
-                                         "Failed writing encrypted Bitwarden JSON output",
-                                         err_buf,
-                                         err_cap);
+        *out_buf = env.buf;
+        *out_len = env.len;
+        env.buf = NULL;
+        env.cap = 0U;
+        env.len = 0U;
     }
     jw_free_locked(&env);
 
+    if (!env_ok) {
+        return false;
+    }
+    if (out_exported_count) {
+        *out_exported_count = count;
+    }
+    return true;
+}
+
+static bool export_bitwarden_json_encrypted_common(sqlite3 *db,
+                                                   const uint8_t dek[VAULT_KEY_LEN],
+                                                   const char *out_path,
+                                                   const char *backup_password,
+                                                   bool org_mode,
+                                                   size_t *out_exported_count,
+                                                   char *err_buf,
+                                                   size_t err_cap) {
+    if (!db || !dek || !out_path || out_path[0] == '\0' ||
+        !backup_password || backup_password[0] == '\0') {
+        transfer_int_set_err(err_buf, err_cap, "Invalid encrypted Bitwarden JSON export arguments.");
+        return false;
+    }
+    uint8_t *buf = NULL;
+    size_t len = 0U;
+    size_t count = 0U;
+    if (!transfer_export_bitwarden_json_encrypted_buf(db,
+                                                      dek,
+                                                      backup_password,
+                                                      org_mode,
+                                                      &buf,
+                                                      &len,
+                                                      &count,
+                                                      err_buf,
+                                                      err_cap)) {
+        return false;
+    }
+    bool wr_ok = write_new_exclusive_file(out_path,
+                                          buf,
+                                          len,
+                                          "Failed writing encrypted Bitwarden JSON output",
+                                          err_buf,
+                                          err_cap);
+    lockfast_secret_free(buf);
     if (!wr_ok) {
         return false;
     }

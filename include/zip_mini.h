@@ -59,4 +59,16 @@ bool zip_write_single_store_file(const char *out_path,
                                  char *err_buf,
                                  size_t err_cap);
 
+/*
+ * Builds a single-entry standard ZIP (method 0 STORE, CRC-32, DOS timestamp) in a
+ * NUL-terminated buffer allocated via sodium_malloc(). Caller frees via lockfast_secret_free().
+ */
+bool zip_build_single_store_locked(const char *entry_name,
+                                   const uint8_t *data,
+                                   size_t data_len,
+                                   uint8_t **out_buf,
+                                   size_t *out_len,
+                                   char *err_buf,
+                                   size_t err_cap);
+
 #endif /* ZIP_MINI_H */

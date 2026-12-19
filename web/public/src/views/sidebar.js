@@ -1,332 +1,385 @@
-import { el, clear, mount } from '../dom.js';
-import { icon } from '../icons.js';
+import { clear, el, mount } from '../dom.js';
+import { getCategoryMeta, inferEntryType, ITEM_CATEGORIES } from '../categories.js';
+import { icon, inlineSvgIcon } from '../icons.js';
 
-function computeSidebarStats(allEntries, auditCache, favoriteIds) {
-  const favSet = new Set(favoriteIds || []);
-  const folders = new Map();
-  const cols = new Map();
-  let loginCount = 0;
-  let noteCount = 0;
+function computeSidebarStats(entries, auditSummary) {
+  const nonTrashed = [];
+  let activeCount = 0;
   let favCount = 0;
+  let archiveCount = 0;
+  let trashCount = 0;
+  const catCounts = new Map();
+  const folderCounts = new Map();
+  const colCounts = new Map();
+  const tagCounts = new Map();
 
-  for (const e of allEntries) {
-    if (e.folder) folders.set(e.folder, (folders.get(e.folder) || 0) + 1);
-    if (e.collection) cols.set(e.collection, (cols.get(e.collection) || 0) + 1);
-    if (e.username || e.url) loginCount += 1;
-    else noteCount += 1;
-    if (favSet.has(e.id) || (e.collection || '').toLowerCase() === 'favorites') {
-      favCount += 1;
+  for (const e of entries) {
+    if (Number(e.trashedAt || 0) > 0) {
+      trashCount++;
+      continue;
+    }
+    nonTrashed.push(e);
+    if (e.archived) {
+      archiveCount++;
+      continue;
+    }
+    activeCount++;
+    if (e.favorite) favCount++;
+
+    const type = inferEntryType(e);
+    catCounts.set(type, (catCounts.get(type) || 0) + 1);
+    if (e.folder) folderCounts.set(e.folder, (folderCounts.get(e.folder) || 0) + 1);
+    if (e.collection) colCounts.set(e.collection, (colCounts.get(e.collection) || 0) + 1);
+    if (Array.isArray(e.tags)) {
+      for (const t of e.tags) {
+        if (t) tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
+      }
     }
   }
 
-  const summary = auditCache?.summary || null;
-  const watchtowerIssues = summary
-    ? summary.weakCount + summary.reusedEntryCount + summary.insecureUrlCount
-    : 0;
+  let watchtowerAlerts = 0;
+  if (auditSummary) {
+    watchtowerAlerts =
+      Number(auditSummary.weakCount || 0) +
+      Number(auditSummary.reusedGroupCount || 0) +
+      Number(auditSummary.insecureUrlCount || 0) +
+      Number(auditSummary.staleCount || 0);
+  }
 
   return {
-    total: allEntries.length,
-    favCount,
-    loginCount,
-    noteCount,
-    watchtowerIssues,
-    totpCount: summary ? summary.totpCount : 0,
-    passkeyCount: summary ? summary.passkeyCount : 0,
-    folders,
-    collections: cols,
+    all: activeCount,
+    favorites: favCount,
+    archive: archiveCount,
+    trash: trashCount,
+    totp: Number(auditSummary?.totpCount || 0),
+    watchtowerAlerts,
+    catCounts,
+    folders: [...folderCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])),
+    collections: [...colCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])),
+    tags: [...tagCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])),
   };
 }
 
-function buildNavItem({ viewKey, iconName, label, countId = null, countVal = null, badgeVal = null, activeView, onSelect }) {
-  const isCurrent = activeView === viewKey;
-  let trailing = null;
-  if (badgeVal !== null) {
-    trailing = el(
-      'span',
-      { id: countId, className: 'nav-badge', hidden: badgeVal <= 0 },
-      String(badgeVal),
-    );
-  } else if (countVal !== null) {
-    const hideCount = countId === 'count-totp' || countId === 'count-passkeys' || countId === 'count-favorites';
-    trailing = el(
-      'span',
-      { id: countId, className: 'nav-count', hidden: hideCount && countVal <= 0 },
-      String(countVal),
-    );
-  }
-
+function buildNavItem({
+  viewKey,
+  iconName,
+  label,
+  countId = null,
+  countVal = null,
+  badgeVal = null,
+  activeView,
+  onSelect,
+}) {
+  const isActive = activeView === viewKey;
+  const hideCount = countVal == null;
+  const ic = icon(iconName, 'ico nav-ico');
   return el(
     'button',
     {
       type: 'button',
-      className: 'nav-item',
+      className: `nav-item${isActive ? ' active' : ''}`,
       dataset: { view: viewKey },
-      ariaCurrent: isCurrent ? 'page' : null,
-      onClick: () => { onSelect(viewKey); },
+      'aria-current': isActive ? 'page' : null,
+      onClick: () => onSelect(viewKey),
     },
-    icon(iconName, 'ico nav-ico'),
-    el('span', { className: 'nav-label' }, label),
-    trailing,
+    ic,
+    el('span', { className: 'nav-label', textContent: label }),
+    el('span', {
+      id: countId,
+      className: 'nav-count',
+      hidden: hideCount || (viewKey === 'trash' && countVal === 0),
+      textContent: countVal != null ? String(countVal) : '',
+    }),
+    badgeVal != null && badgeVal > 0
+      ? el('span', {
+          id: countId ? `${countId}-alert` : null,
+          className: 'nav-alert-badge',
+          textContent: String(badgeVal),
+          title: `${badgeVal} Watchtower security recommendations`,
+        })
+      : null
   );
 }
 
 function buildCollapsibleSection({ id, title, isCollapsed, onToggle, children }) {
-  const bodyId = `sidebar-sec-${id}`;
   return el(
     'section',
-    { className: 'nav-section', dataset: { collapsed: isCollapsed ? 'true' : 'false' } },
+    { className: `nav-section${isCollapsed ? ' collapsed' : ''}` },
     el(
       'button',
       {
         type: 'button',
-        className: 'nav-section-toggle',
-        ariaExpanded: isCollapsed ? 'false' : 'true',
-        'aria-controls': bodyId,
-        onClick: () => { onToggle(id); },
+        className: 'nav-section-head',
+        'aria-expanded': isCollapsed ? 'false' : 'true',
+        onClick: () => onToggle(id),
       },
-      el('span', { className: 'nav-section-label' }, title),
-      icon('chevron-down', 'ico ico-xs nav-chevron'),
+      inlineSvgIcon('chevron-down', 'ico ico-xs nav-chevron'),
+      el('span', { textContent: title })
     ),
-    el(
-      'div',
-      { id: bodyId, className: 'nav-section-body', hidden: isCollapsed },
-      el('div', { className: 'nav-group' }, ...children),
-    ),
+    el('div', { className: 'nav-section-body', hidden: isCollapsed }, ...children)
   );
 }
 
-export function renderSidebar({ container, state, handlers }) {
-  if (!container) return;
-  const { allEntries, auditCache, activeView, collapsedSections, favoriteIds, currentStatus } = state;
-  const stats = computeSidebarStats(allEntries, auditCache, favoriteIds);
-  const collapsed = collapsedSections || { categories: false, folders: false, collections: false };
+function formatVaultDisplayName(filename) {
+  if (!filename) return 'Personal Vault';
+  const base = String(filename).replace(/\.db$/i, '');
+  if (base === 'vault') return 'Personal Vault';
+  return base.charAt(0).toUpperCase() + base.slice(1);
+}
 
-  const header = el(
-    'div',
-    { className: 'sidebar-header' },
+export function renderSidebar({ container, state, handlers }) {
+  const savedScroll = container.scrollTop;
+  const stats = computeSidebarStats(state.entries, state.audit?.summary);
+  const { activeNav, collapsedSections, activeVault } = state;
+
+  const vaultBtn = el(
+    'button',
+    {
+      type: 'button',
+      id: 'vault-switcher-btn',
+      className: 'vault-switcher-btn',
+      popovertarget: 'vault-switcher-popover',
+      'aria-haspopup': 'menu',
+      'aria-expanded': 'false',
+      title: 'Switch or create encrypted vaults',
+      onClick: (e) => handlers.onOpenVaultSwitcher?.(e.currentTarget),
+    },
     el(
       'div',
-      { className: 'sidebar-vault-id' },
-      el('img', { src: '/icon.svg', alt: '', width: '24', height: '24', className: 'sidebar-vault-logo' }),
-      el(
-        'div',
-        { className: 'sidebar-vault-meta' },
-        el('span', { className: 'sidebar-title' }, 'Personal Vault'),
-        el('span', { className: 'sidebar-vault-sub' }, 'Lockfast C11'),
-      ),
+      { className: 'brand-mark' },
+      el('span', { className: 'brand-squircle' }, icon('vault', 'ico'))
     ),
     el(
       'div',
-      { className: 'sidebar-header-right' },
-      el('span', { id: 'sidebar-total-badge', className: 'vault-count-pill', title: 'Total items' }, String(stats.total)),
-      el(
-        'button',
-        {
-          type: 'button',
-          id: 'close-sidebar-btn',
-          className: 'btn-icon sidebar-close-btn',
-          ariaLabel: 'Close navigation sidebar',
-          onClick: handlers.onCloseMobile,
-        },
-        icon('x'),
-      ),
+      { className: 'brand-meta' },
+      el('span', { className: 'brand-name', textContent: formatVaultDisplayName(activeVault) }),
+      el('span', {
+        className: 'brand-sub',
+        textContent: activeVault || 'Lockfast C11',
+      })
     ),
+    inlineSvgIcon('chevron-down', 'ico ico-xs vault-caret')
   );
 
-  const primaryGroup = el(
+  const primaryBlock = el(
     'div',
-    { className: 'nav-group nav-group-primary' },
+    { className: 'nav-group' },
     buildNavItem({
       viewKey: 'all',
       iconName: 'vault',
       label: 'All Items',
-      countId: 'count-all',
-      countVal: stats.total,
-      activeView,
+      countId: 'nav-count-all',
+      countVal: stats.all,
+      activeView: activeNav,
       onSelect: handlers.onSelectView,
     }),
     buildNavItem({
       viewKey: 'favorites',
       iconName: 'star',
       label: 'Favorites',
-      countId: 'count-favorites',
-      countVal: stats.favCount,
-      activeView,
+      countId: 'nav-count-favorites',
+      countVal: stats.favorites,
+      activeView: activeNav,
       onSelect: handlers.onSelectView,
     }),
     buildNavItem({
       viewKey: 'watchtower',
       iconName: 'shield',
       label: 'Watchtower',
-      countId: 'count-watchtower',
-      badgeVal: stats.watchtowerIssues,
-      activeView,
+      countId: 'nav-count-watchtower',
+      countVal: null,
+      badgeVal: stats.watchtowerAlerts,
+      activeView: activeNav,
       onSelect: handlers.onSelectView,
     }),
     buildNavItem({
       viewKey: 'totp',
       iconName: 'clock',
       label: '2FA Codes',
-      countId: 'count-totp',
-      countVal: stats.totpCount,
-      activeView,
+      countId: 'nav-count-totp',
+      countVal: stats.totp,
+      activeView: activeNav,
       onSelect: handlers.onSelectView,
     }),
+    buildNavItem({
+      viewKey: 'archive',
+      iconName: 'archive',
+      label: 'Archive',
+      countId: 'nav-count-archive',
+      countVal: stats.archive,
+      activeView: activeNav,
+      onSelect: handlers.onSelectView,
+    }),
+    buildNavItem({
+      viewKey: 'trash',
+      iconName: 'trash',
+      label: 'Trash',
+      countId: 'nav-count-trash',
+      countVal: stats.trash,
+      activeView: activeNav,
+      onSelect: handlers.onSelectView,
+    })
   );
 
-  const categoriesSec = buildCollapsibleSection({
+  const coreCatSet = new Set(['login', 'note', 'card', 'identity', 'passkey']);
+  const categoryItems = ITEM_CATEGORIES.filter(
+    (c) => coreCatSet.has(c.id) || (stats.catCounts.get(c.id) || 0) > 0
+  ).map((c) => {
+    const cnt = stats.catCounts.get(c.id) || 0;
+    return buildNavItem({
+      viewKey: `cat:${c.id}`,
+      iconName: c.icon,
+      label: c.plural,
+      countVal: cnt,
+      activeView: activeNav,
+      onSelect: handlers.onSelectView,
+    });
+  });
+
+  const categoriesBlock = buildCollapsibleSection({
     id: 'categories',
     title: 'Categories',
-    isCollapsed: collapsed.categories,
+    isCollapsed: collapsedSections.has('categories'),
     onToggle: handlers.onToggleSection,
-    children: [
-      buildNavItem({
-        viewKey: 'cat:logins',
-        iconName: 'key',
-        label: 'Logins',
-        countId: 'count-logins',
-        countVal: stats.loginCount,
-        activeView,
-        onSelect: handlers.onSelectView,
-      }),
-      buildNavItem({
-        viewKey: 'cat:passkeys',
-        iconName: 'passkey',
-        label: 'Passkeys',
-        countId: 'count-passkeys',
-        countVal: stats.passkeyCount,
-        activeView,
-        onSelect: handlers.onSelectView,
-      }),
-      buildNavItem({
-        viewKey: 'cat:notes',
-        iconName: 'note',
-        label: 'Secure Notes',
-        countId: 'count-notes',
-        countVal: stats.noteCount,
-        activeView,
-        onSelect: handlers.onSelectView,
-      }),
-    ],
+    children: categoryItems,
   });
 
-  const folderEntries = Array.from(stats.folders.entries()).toSorted((a, b) => a[0].localeCompare(b[0]));
-  const collectionEntries = Array.from(stats.collections.entries()).toSorted((a, b) => a[0].localeCompare(b[0]));
+  const tagsBlock =
+    stats.tags.length > 0
+      ? buildCollapsibleSection({
+          id: 'tags',
+          title: 'Tags',
+          isCollapsed: collapsedSections.has('tags'),
+          onToggle: handlers.onToggleSection,
+          children: stats.tags.map(([name, cnt]) =>
+            buildNavItem({
+              viewKey: `tag:${name}`,
+              iconName: 'tag',
+              label: name,
+              countVal: cnt,
+              activeView: activeNav,
+              onSelect: handlers.onSelectView,
+            })
+          ),
+        })
+      : null;
 
-  const tagChildren = [];
-  if (folderEntries.length === 0 && collectionEntries.length === 0) {
-    tagChildren.push(el('span', { className: 'nav-empty-hint' }, 'No folders or collections'));
-  } else {
-    for (const [name, count] of folderEntries) {
-      tagChildren.push(buildNavItem({
-        viewKey: `folder:${name}`,
-        iconName: 'folder',
-        label: name,
-        countVal: count,
-        activeView,
-        onSelect: handlers.onSelectView,
-      }));
-    }
-    for (const [name, count] of collectionEntries) {
-      tagChildren.push(buildNavItem({
-        viewKey: `col:${name}`,
-        iconName: 'tag',
-        label: name,
-        countVal: count,
-        activeView,
-        onSelect: handlers.onSelectView,
-      }));
-    }
-  }
+  const foldersBlock =
+    stats.folders.length > 0
+      ? buildCollapsibleSection({
+          id: 'folders',
+          title: 'Folders',
+          isCollapsed: collapsedSections.has('folders'),
+          onToggle: handlers.onToggleSection,
+          children: stats.folders.map(([name, cnt]) =>
+            buildNavItem({
+              viewKey: `folder:${name}`,
+              iconName: 'folder',
+              label: name,
+              countVal: cnt,
+              activeView: activeNav,
+              onSelect: handlers.onSelectView,
+            })
+          ),
+        })
+      : null;
 
-  const foldersSec = buildCollapsibleSection({
-    id: 'folders',
-    title: 'Folders & Collections',
-    isCollapsed: collapsed.folders,
-    onToggle: handlers.onToggleSection,
-    children: tagChildren,
-  });
+  const collectionsBlock =
+    stats.collections.length > 0
+      ? buildCollapsibleSection({
+          id: 'collections',
+          title: 'Collections',
+          isCollapsed: collapsedSections.has('collections'),
+          onToggle: handlers.onToggleSection,
+          children: stats.collections.map(([name, cnt]) =>
+            buildNavItem({
+              viewKey: `col:${name}`,
+              iconName: 'tag',
+              label: name,
+              countVal: cnt,
+              activeView: activeNav,
+              onSelect: handlers.onSelectView,
+            })
+          ),
+        })
+      : null;
 
-  const scrollRegion = el(
+  const utilsBlock = el(
     'div',
-    { className: 'sidebar-scroll' },
+    { className: 'nav-group nav-utilities' },
+    el('span', { className: 'nav-util-label', textContent: 'Tools & Vault' }),
     el(
-      'nav',
-      { className: 'sidebar-nav', ariaLabel: 'Primary vault categories' },
-      primaryGroup,
-      categoriesSec,
-      foldersSec,
+      'button',
+      { type: 'button', id: 'nav-gen-btn', className: 'utility-item', onClick: handlers.onOpenGenerator },
+      icon('dice', 'ico nav-ico'),
+      el('span', { textContent: 'Generator' })
     ),
+    el(
+      'button',
+      { type: 'button', id: 'nav-transfer-btn', className: 'utility-item', onClick: handlers.onOpenTransfer },
+      icon('transfer', 'ico nav-ico'),
+      el('span', { textContent: 'Import & Export' })
+    ),
+    el(
+      'button',
+      { type: 'button', id: 'nav-emergency-btn', className: 'utility-item', onClick: handlers.onOpenEmergency },
+      icon('lifebuoy', 'ico nav-ico'),
+      el('span', { textContent: 'Emergency Kit' })
+    ),
+    el(
+      'button',
+      { type: 'button', id: 'nav-settings-btn', className: 'utility-item', onClick: handlers.onOpenSettings },
+      icon('settings', 'ico nav-ico'),
+      el('span', { textContent: 'Settings' })
+    )
   );
 
-  const st = currentStatus || {};
-  const utilityDock = el(
+  const sidebarHeader = el(
     'div',
-    { className: 'sidebar-utility-dock' },
+    { className: 'sidebar-header' },
+    vaultBtn,
     el(
-      'div',
-      { className: 'utility-list' },
-      el(
-        'button',
-        { type: 'button', id: 'nav-gen-btn', className: 'utility-item', onClick: handlers.onOpenGenerator },
-        icon('dice', 'ico ico-sm nav-ico'),
-        el('span', { className: 'nav-label' }, 'Generator'),
-        el('kbd', { className: 'utility-kbd' }, 'p'),
-      ),
-      el(
-        'button',
-        { type: 'button', id: 'nav-transfer-btn', className: 'utility-item', onClick: handlers.onOpenTransfer },
-        icon('transfer', 'ico ico-sm nav-ico'),
-        el('span', { className: 'nav-label' }, 'Import & Export'),
-      ),
-      el(
-        'button',
-        { type: 'button', id: 'nav-emergency-btn', className: 'utility-item', onClick: handlers.onOpenEmergency },
-        icon('lifebuoy', 'ico ico-sm nav-ico'),
-        el('span', { className: 'nav-label' }, 'Emergency Kit'),
-      ),
-      el(
-        'button',
-        { type: 'button', id: 'nav-settings-btn', className: 'utility-item', onClick: handlers.onOpenSettings },
-        icon('settings', 'ico ico-sm nav-ico'),
-        el('span', { className: 'nav-label' }, 'Settings'),
-      ),
-    ),
+      'button',
+      {
+        type: 'button',
+        id: 'close-sidebar-btn',
+        className: 'btn-icon mobile-close-btn',
+        'aria-label': 'Close sidebar',
+        onClick: handlers.onCloseMobile,
+      },
+      icon('x', 'ico ico-sm')
+    )
+  );
+
+  const footer = el(
+    'div',
+    { className: 'sidebar-footer' },
+    el('span', { className: 'engine-chip', textContent: 'C11 · XChaCha20' }),
     el(
-      'div',
-      { className: 'sidebar-dock-meta' },
-      el(
-        'div',
-        { className: 'agent-summary' },
-        el('span', {
-          id: 'agent-dot',
-          className: 'agent-dot',
-          dataset: { state: st.unlocked ? 'unlocked' : 'locked' },
-        }),
-        el(
-          'span',
-          { id: 'agent-pill', className: 'agent-text' },
-          st.agentRunning
-            ? `Agent ON · ${Math.round((st.agentIdleTimeoutSec || 900) / 60)}m`
-            : (st.unlocked ? 'Unlocked' : 'Agent OFF'),
-        ),
-      ),
-      el(
-        'button',
-        {
-          type: 'button',
-          id: 'open-help-btn',
-          className: 'btn-sidebar-icon',
-          ariaLabel: 'Keyboard shortcuts',
-          title: 'Shortcuts (?)',
-          onClick: handlers.onOpenHelp,
-        },
-        '?',
-      ),
-    ),
+      'button',
+      {
+        type: 'button',
+        id: 'help-shortcuts-btn',
+        className: 'btn-text-xs',
+        onClick: handlers.onOpenHelp,
+        title: 'Keyboard shortcuts (?)',
+      },
+      'Shortcuts ?'
+    )
   );
 
   clear(container);
-  mount(container, header, scrollRegion, utilityDock);
-  return { folders: stats.folders, collections: stats.collections };
+  mount(
+    container,
+    sidebarHeader,
+    el('nav', { className: 'sidebar-nav', 'aria-label': 'Vault collections' }, primaryBlock, categoriesBlock, tagsBlock, foldersBlock, collectionsBlock, utilsBlock),
+    footer
+  );
+  container.scrollTop = savedScroll;
+
+  return {
+    folders: stats.folders,
+    collections: stats.collections,
+    tags: stats.tags,
+  };
 }

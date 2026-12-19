@@ -44,7 +44,7 @@ DBG_CFLAGS  := $(BASE_CFLAGS) -g -O0 -fsanitize=address,undefined -fno-omit-fram
 
 DBG_LDFLAGS := -fsanitize=address,undefined $(LDLIBS)
 
-LIB_SRCS    := src/crypto.c src/bw_crypto.c src/pgp_sym.c src/proton_crypto.c src/zip_mini.c src/sss.c src/db.c src/clipboard.c src/vault.c src/totp.c src/transfer.c src/transfer_json.c src/transfer_proton.c src/runtime.c src/sandbox.c src/session.c src/agent_client.c
+LIB_SRCS    := src/crypto.c src/bw_crypto.c src/pgp_sym.c src/proton_crypto.c src/zip_mini.c src/sss.c src/db.c src/db_ext.c src/clipboard.c src/vault.c src/model.c src/service.c src/registry.c src/totp.c src/transfer.c src/transfer_json.c src/transfer_proton.c src/transfer_1p.c src/runtime.c src/sandbox.c src/session.c src/agent_client.c
 LIB_OBJS    := $(patsubst src/%.c,build/lib/%.o,$(LIB_SRCS))
 LIB_DEPS    := $(LIB_OBJS:.o=.d)
 
@@ -85,6 +85,14 @@ TEST_SSS_SRC := tests/test_sss.c
 TEST_SSS_OBJ := build/test/test_sss.o
 TEST_SSS_DEP := build/test/test_sss.d
 
+TEST_FAULT_SRC := tests/test_fault_injection.c
+TEST_FAULT_OBJ := build/test/test_fault_injection.o
+TEST_FAULT_DEP := build/test/test_fault_injection.d
+FI_CFLAGS      := $(BASE_CFLAGS) -g -O1 -Iweb
+FI_LDFLAGS     := -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=sodium_malloc -Wl,--wrap=sodium_allocarray $(LDLIBS)
+FI_LIB_OBJS    := $(patsubst src/%.c,build/test_fi/lib/%.o,$(LIB_SRCS))
+FI_LIB_DEPS    := $(FI_LIB_OBJS:.o=.d)
+
 TUI_SRCS     := tui/term.c tui/tui_util.c tui/tui_main.c
 TUI_OBJS     := $(patsubst tui/%.c,build/tui/%.o,$(TUI_SRCS))
 TUI_DEPS     := $(TUI_OBJS:.o=.d)
@@ -117,6 +125,8 @@ TEST_BW_CRYPTO_TARGET     := build/test/test_bw_crypto
 TEST_PROTON_CRYPTO_TARGET := build/test/test_proton_crypto
 TEST_PGP_SYM_TARGET       := build/test/test_pgp_sym
 TEST_SSS_TARGET           := build/test/test_sss
+TEST_FAULT_TARGET         := build/test/test_fault_injection
+CRYPTO_ORACLE_TARGET      := build/test/crypto_oracle
 
 DESTDIR     ?=
 PREFIX      ?= $(HOME)/.local
@@ -128,10 +138,10 @@ FUZZ_CFLAGS     := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Iinc
 FUZZ_LIB_CFLAGS := -std=c11 -Wall -Wextra -Wpedantic -Wshadow -Wconversion -MMD -MP -Iinclude -Itui -g -O1 -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer
 FUZZ_LIB_OBJS   := $(patsubst src/%.c,build/fuzz/lib/%.o,$(LIB_SRCS)) build/fuzz/lib/term.o build/fuzz/lib/tui_util.o
 FUZZ_LIB_DEPS   := $(FUZZ_LIB_OBJS:.o=.d)
-FUZZ_TARGET_SRCS := fuzz/fuzz_totp.c fuzz/fuzz_tui.c fuzz/fuzz_bw_json.c fuzz/fuzz_csv.c fuzz/fuzz_lockfast_backup.c fuzz/fuzz_bw_enc.c fuzz/fuzz_proton.c fuzz/fuzz_pgp.c fuzz/fuzz_sss.c
+FUZZ_TARGET_SRCS := fuzz/fuzz_totp.c fuzz/fuzz_tui.c fuzz/fuzz_bw_json.c fuzz/fuzz_csv.c fuzz/fuzz_lockfast_backup.c fuzz/fuzz_bw_enc.c fuzz/fuzz_proton.c fuzz/fuzz_pgp.c fuzz/fuzz_sss.c fuzz/fuzz_bridge_json.c fuzz/fuzz_1pux.c fuzz/fuzz_ext_blobs.c
 FUZZ_TARGETS    := $(patsubst fuzz/%.c,build/fuzz/%,$(FUZZ_TARGET_SRCS))
 
-.PHONY: all lib debug test test-tui test-agent test-bw-crypto test-proton-crypto test-pgp-sym test-sss tui tui-debug agent agent-debug web web-ui fuzz fuzz-smoke install install-tui install-agent uninstall clean
+.PHONY: all lib debug test test-tui test-agent test-bw-crypto test-proton-crypto test-pgp-sym test-sss test-fault test-crypto-diff test-cli tui tui-debug agent agent-debug web web-schema web-ui web-ui-check web-check diagnostics sbom fuzz fuzz-smoke install install-tui install-agent uninstall clean
 
 all: $(TARGET)
 
@@ -170,7 +180,7 @@ build/debug/lib/%.o: src/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(DBG_CFLAGS) -c $< -o $@
 
-test: $(TEST_TARGET) $(TEST_TUI_TARGET) $(TEST_AGENT_TARGET) $(TEST_BW_CRYPTO_TARGET) $(TEST_PROTON_CRYPTO_TARGET) $(TEST_PGP_SYM_TARGET) $(TEST_SSS_TARGET) $(DBG_TARGET) $(DBG_AGENT_TARGET)
+test: $(TEST_TARGET) $(TEST_TUI_TARGET) $(TEST_AGENT_TARGET) $(TEST_BW_CRYPTO_TARGET) $(TEST_PROTON_CRYPTO_TARGET) $(TEST_PGP_SYM_TARGET) $(TEST_SSS_TARGET) $(TEST_FAULT_TARGET) $(DBG_TARGET) $(DBG_AGENT_TARGET)
 	./$(TEST_TARGET)
 	./$(TEST_TUI_TARGET)
 	./$(TEST_AGENT_TARGET)
@@ -178,6 +188,7 @@ test: $(TEST_TARGET) $(TEST_TUI_TARGET) $(TEST_AGENT_TARGET) $(TEST_BW_CRYPTO_TA
 	./$(TEST_PROTON_CRYPTO_TARGET)
 	./$(TEST_PGP_SYM_TARGET)
 	./$(TEST_SSS_TARGET)
+	./$(TEST_FAULT_TARGET)
 
 test-tui: $(TEST_TUI_TARGET)
 	./$(TEST_TUI_TARGET)
@@ -196,6 +207,23 @@ test-pgp-sym: $(TEST_PGP_SYM_TARGET)
 
 test-sss: $(TEST_SSS_TARGET)
 	./$(TEST_SSS_TARGET)
+
+test-fault: $(TEST_FAULT_TARGET)
+	./$(TEST_FAULT_TARGET)
+
+test-crypto-diff: $(CRYPTO_ORACLE_TARGET)
+	python3 tests/test_crypto_differential.py
+
+test-cli: $(TARGET) $(AGENT_TARGET) $(WEB_BRIDGE_TARGET)
+	python3 tests/test_cli_conformance.py
+
+$(CRYPTO_ORACLE_TARGET): build/test/crypto_oracle.o $(DBG_LIB_TARGET)
+	@mkdir -p $(dir $@)
+	$(CC) -o $@ build/test/crypto_oracle.o $(DBG_LIB_TARGET) $(DBG_LDFLAGS)
+
+build/test/crypto_oracle.o: tests/crypto_oracle.c
+	@mkdir -p $(dir $@)
+	$(CC) $(DBG_CFLAGS) -c $< -o $@
 
 $(TEST_TARGET): $(TEST_OBJ) $(DBG_LIB_TARGET)
 	@mkdir -p $(dir $@)
@@ -253,6 +281,18 @@ build/test/test_sss.o: $(TEST_SSS_SRC)
 	@mkdir -p $(dir $@)
 	$(CC) $(DBG_CFLAGS) -c $< -o $@
 
+build/test_fi/lib/%.o: src/%.c
+	@mkdir -p $(dir $@)
+	$(CC) $(FI_CFLAGS) -c $< -o $@
+
+build/test/test_fault_injection.o: $(TEST_FAULT_SRC)
+	@mkdir -p $(dir $@)
+	$(CC) $(FI_CFLAGS) -c $< -o $@
+
+$(TEST_FAULT_TARGET): $(TEST_FAULT_OBJ) $(FI_LIB_OBJS)
+	@mkdir -p $(dir $@)
+	$(CC) -o $@ $(TEST_FAULT_OBJ) $(FI_LIB_OBJS) $(FI_LDFLAGS)
+
 tui: $(TUI_TARGET)
 
 $(TUI_TARGET): $(TUI_OBJS) $(LIB_TARGET)
@@ -291,10 +331,38 @@ build/debug/agent/agent_main.o: $(AGENT_SRC)
 
 web: $(WEB_BRIDGE_TARGET)
 
+web-schema: $(WEB_BRIDGE_TARGET)
+	./scripts/sync_web_schema.py
+
 web-ui:
 	@test -n "$(BUN)" || { echo "bun is required to bundle web/public assets"; exit 1; }
 	$(BUN) build web/public/src/app.js --outfile=web/public/app.js --target=browser
 	$(BUN) build web/public/styles/main.css --outfile=web/public/styles.css
+
+web-ui-check:
+	@test -n "$(BUN)" || { echo "bun is required to verify web/public assets"; exit 1; }
+	@tmpdir=$$(mktemp -d); \
+	$(BUN) build web/public/src/app.js --outfile="$$tmpdir/app.js" --target=browser >/dev/null && \
+	$(BUN) build web/public/styles/main.css --outfile="$$tmpdir/styles.css" >/dev/null && \
+	cmp -s web/public/app.js "$$tmpdir/app.js" && \
+	cmp -s web/public/styles.css "$$tmpdir/styles.css"; \
+	rc=$$?; rm -rf "$$tmpdir"; \
+	if [ $$rc -ne 0 ]; then echo "ERROR: web/public bundles are stale; run 'make web-ui'"; exit $$rc; fi
+
+web-check: $(WEB_BRIDGE_TARGET)
+	@test -n "$(BUN)" || { echo "bun is required to verify TypeScript/JS files"; exit 1; }
+	./scripts/sync_web_schema.py --check
+	@if command -v tsc >/dev/null 2>&1; then \
+		tsc --noEmit --allowJs --checkJs --target es2022 --module esnext --moduleResolution bundler web/server.ts; \
+	fi
+	$(BUN) build --no-bundle --target=bun web/server.ts --outfile=/dev/null >/dev/null
+	@for f in web/public/src/*.js web/public/src/views/*.js tests/test_web_api.test.js; do $(BUN) build --no-bundle --target=browser "$$f" --outfile=/dev/null >/dev/null || exit 1; done
+
+sbom:
+	./scripts/generate_sbom.sh build/lockfast-sbom.cdx.json
+
+diagnostics:
+	./scripts/diagnostics.sh
 
 $(WEB_BRIDGE_TARGET): $(WEB_BRIDGE_OBJ) $(LIB_TARGET)
 	$(CC) -o $@ $(WEB_BRIDGE_OBJ) $(LIB_TARGET) $(REL_LDFLAGS)
@@ -306,7 +374,7 @@ build/web/lockfast_web_bridge.o: $(WEB_BRIDGE_SRC)
 fuzz: $(FUZZ_TARGETS)
 
 fuzz-smoke: $(FUZZ_TARGETS)
-	@mkdir -p build/fuzz/work/totp build/fuzz/work/tui build/fuzz/work/bw_json build/fuzz/work/csv build/fuzz/work/lockfast_backup build/fuzz/work/bw_enc build/fuzz/work/proton build/fuzz/work/pgp build/fuzz/work/sss
+	@mkdir -p build/fuzz/work/totp build/fuzz/work/tui build/fuzz/work/bw_json build/fuzz/work/csv build/fuzz/work/lockfast_backup build/fuzz/work/bw_enc build/fuzz/work/proton build/fuzz/work/pgp build/fuzz/work/sss build/fuzz/work/bridge_json build/fuzz/work/onep build/fuzz/work/ext_blobs
 	./build/fuzz/fuzz_totp build/fuzz/work/totp fuzz/corpus/totp -artifact_prefix=build/fuzz/work/totp/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_tui build/fuzz/work/tui fuzz/corpus/tui -artifact_prefix=build/fuzz/work/tui/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_bw_json build/fuzz/work/bw_json fuzz/corpus/bw_json -artifact_prefix=build/fuzz/work/bw_json/ -max_total_time=$(FUZZ_TIME) -max_len=16384
@@ -316,6 +384,9 @@ fuzz-smoke: $(FUZZ_TARGETS)
 	./build/fuzz/fuzz_proton build/fuzz/work/proton fuzz/corpus/proton -artifact_prefix=build/fuzz/work/proton/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_pgp build/fuzz/work/pgp fuzz/corpus/pgp -artifact_prefix=build/fuzz/work/pgp/ -max_total_time=$(FUZZ_TIME) -max_len=16384
 	./build/fuzz/fuzz_sss build/fuzz/work/sss fuzz/corpus/sss -artifact_prefix=build/fuzz/work/sss/ -max_total_time=$(FUZZ_TIME) -max_len=16384
+	./build/fuzz/fuzz_bridge_json build/fuzz/work/bridge_json fuzz/corpus/bridge_json -artifact_prefix=build/fuzz/work/bridge_json/ -max_total_time=$(FUZZ_TIME) -max_len=16384
+	./build/fuzz/fuzz_1pux build/fuzz/work/onep fuzz/corpus/onep -artifact_prefix=build/fuzz/work/onep/ -max_total_time=$(FUZZ_TIME) -max_len=65536
+	./build/fuzz/fuzz_ext_blobs build/fuzz/work/ext_blobs fuzz/corpus/ext_blobs -artifact_prefix=build/fuzz/work/ext_blobs/ -max_total_time=$(FUZZ_TIME) -max_len=32768
 
 build/fuzz/lib/%.o: src/%.c
 	@mkdir -p $(dir $@)
@@ -352,4 +423,4 @@ clean:
 	rm -f $(MAIN_OBJ) $(MAIN_DEP) $(TARGET) $(DBG_TARGET) $(TUI_TARGET) $(DBG_TUI_TARGET) $(AGENT_TARGET) $(DBG_AGENT_TARGET) $(WEB_BRIDGE_TARGET)
 	rm -rf build
 
--include $(MAIN_DEP) $(LIB_DEPS) $(DBG_MAIN_DEP) $(DBG_LIB_DEPS) $(TEST_DEP) $(TEST_TUI_DEP) $(TEST_AGENT_DEP) $(TEST_BW_CRYPTO_DEP) $(TEST_PROTON_CRYPTO_DEP) $(TEST_PGP_SYM_DEP) $(TEST_SSS_DEP) $(TUI_DEPS) $(DBG_TUI_DEPS) $(AGENT_DEP) $(DBG_AGENT_DEP) $(WEB_BRIDGE_DEP) $(FUZZ_LIB_DEPS)
+-include $(MAIN_DEP) $(LIB_DEPS) $(DBG_MAIN_DEP) $(DBG_LIB_DEPS) $(TEST_DEP) $(TEST_TUI_DEP) $(TEST_AGENT_DEP) $(TEST_BW_CRYPTO_DEP) $(TEST_PROTON_CRYPTO_DEP) $(TEST_PGP_SYM_DEP) $(TEST_SSS_DEP) $(TEST_FAULT_DEP) $(FI_LIB_DEPS) $(TUI_DEPS) $(DBG_TUI_DEPS) $(AGENT_DEP) $(DBG_AGENT_DEP) $(WEB_BRIDGE_DEP) $(FUZZ_LIB_DEPS)

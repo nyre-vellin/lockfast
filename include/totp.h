@@ -12,5 +12,12 @@ bool totp_generate(const char *totp_spec,
                    char *out_code,
                    size_t out_cap,
                    uint32_t *out_remaining_sec);
+bool totp_generate_ex(const char *totp_spec,
+                      int64_t unix_time,
+                      char *out_code,
+                      size_t out_cap,
+                      uint32_t *out_remaining_sec,
+                      uint32_t *out_period_sec,
+                      uint32_t *out_digits);
 
 #endif /* TOTP_H */

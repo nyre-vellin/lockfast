@@ -1,0 +1,2 @@
+Title,Url,Username,Password,OTPAuth,Type,Tags,Favorite,Archived,Folder,Notes
+"A","https://a.test","bob","sec123","JBSWY3DPEHPK3PXP","login","work,prod",true,false,"Dev","n1"

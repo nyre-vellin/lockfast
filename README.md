@@ -78,7 +78,7 @@ You can also import [packaging/rpm/lockfast.spec](packaging/rpm/lockfast.spec) d
 - **TOTP 2FA (RFC 6238):** Built-in RFC 4648 Base32 decoding into `sodium_malloc()` locked memory (wiped immediately after HMAC computation), self-contained C11 SHA-1 / HMAC-SHA1, and libsodium streaming HMAC-SHA256 / HMAC-SHA512. Supports raw Base32 secrets and `otpauth://totp/...` URIs (`secret`, `digits` `6`/`8`, `period` `15..120`, `algorithm` `SHA1`/`SHA256`/`SHA512`). Stored strictly inside `secret_blob` as an optional 3rd length-prefixed field, maintaining full backward compatibility with existing 2-field v3 entries.
 - **Passkeys (`VaultPasskey`) & Bitwarden / Vaultwarden JSON Transfer:**
   - `VaultPasskey` stores all 13 WebAuthn/FIDO2 passkey fields (`credentialId`, `keyType`, `keyAlgorithm`, `keyCurve`, `keyValue`, `rpId`, `userHandle`, `userName`, `counter`, `rpName`, `userDisplayName`, `discoverable`, `creationDate`) inside `secret_blob` as a backward-compatible 4th length-prefixed sub-blob while preserving 2-field and 3-field v3 entries unchanged.
-  - `.lockfast` encrypted backups export as `LOCKFASTBK3` (same 55-byte AAD-authenticated header, Argon2id + XChaCha20-Poly1305) preserving `folder`, `collection`, and passkeys, while imports transparently accept `LOCKFASTBK1`, `LOCKFASTBK2`, and `LOCKFASTBK3`. Exports open output paths with `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`) to prevent symlink following or overwriting existing files.
+  - Native encrypted backups now write `LOCKFASTBK4`. A consistent SQLite snapshot includes item UUIDs, creation times, base fields, passkeys, full extension fields and encrypted vault preferences. Restore uses the destination vault's key. Matching UUIDs must have identical contents or the entire import rolls back. Existing destination preferences take precedence. Account passwords, agent sessions and recovery keyslots stay with the destination vault. The reader also accepts BK1 through BK3. Older clients require an upgrade to read BK4.
   - Pure-C11 RFC 8259 Bitwarden/Vaultwarden Personal and Organization JSON import and export (`transfer_import_bitwarden_json`, `transfer_export_bitwarden_json`, `transfer_export_bitwarden_org_json`) preserving `folders[]` / `folderId` and Organization `collections[]` / `organizationId` / `collectionIds`, plus password-protected encrypted JSON support (`transfer_export_bitwarden_json_encrypted`, `transfer_export_bitwarden_org_json_encrypted`, implemented cleanly with pure-C11 Argon2id, PBKDF2-SHA256, AES-256-CBC, and HMAC-SHA256 in `src/bw_crypto.c` with zero OpenSSL dependency) enable lossless `fido2Credentials` passkey and `totp` disaster-recovery transfers without ever writing plaintext to disk or `tmpfs`.
 - **Offline Emergency Recovery (`lockfast emergency`):**
   - Pure-C11 constant-time M-of-N Shamir's Secret Sharing over `GF(2^8)` (`0x11B` polynomial, branchless Russian-peasant multiply and Fermat inversion in `src/sss.c` with zero lookup tables) splits 32-byte recovery keys into grouped Base32 shares with 4-byte BLAKE2b checksums (`LOCKFAST-S1-...`, or `1-of-1` `LOCKFAST-R1-...`).
@@ -142,6 +142,16 @@ Build and run the unit test suites (`test_vault`, `test_tui`, `test_agent`, `tes
 ```sh
 make test
 ```
+
+Validate the browser adapter and local HTTP workflows with synthetic vaults and a private test agent:
+
+```sh
+make all agent web web-ui
+bun test tests/test_web_api.test.js
+python3 tests/test_web_workflows.py
+```
+
+The Python integration test requires loopback socket access and uses a private temporary directory. It exercises write rollback, partial-field preservation, stale edits, WebSocket authentication, vault switching and lock behavior.
 
 Build the optional zero-dependency TUI (`lockfast-tui`, `lockfast-tui-debug`), key-caching agent (`lockfast-agent`, `lockfast-agent-debug`), and Web C11 bridge (`web/lockfast-web-bridge`):
 

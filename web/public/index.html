@@ -125,8 +125,11 @@
     </symbol>
   </svg>
 
-  <!-- Centralized Live Announcer for Screen Readers -->
+  <!-- Centralized Live Announcers for Screen Readers -->
+  <a class="skip-link" href="#workspace-main">Skip to vault workspace</a>
   <div id="live-announcer" class="visually-hidden" aria-live="polite"></div>
+  <div id="sr-live" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
+  <div id="sr-live-assertive" class="visually-hidden" aria-live="assertive" aria-atomic="true"></div>
 
   <div id="app-root" class="app-root">
     <!-- ========== GATE SCREENS (AUTH / CREATE / UNLOCK, rendered by lock-screen.js) ========== -->
@@ -188,14 +191,39 @@
                 <svg class="ico ico-xs" aria-hidden="true"><use href="#ico-chevron-down"/></svg>
               </button>
             </div>
-            <div id="add-type-menu" class="add-type-menu" popover="auto">
-              <button type="button" class="add-type-option" data-create-kind="login">
+            <div id="add-type-menu" class="add-type-menu popover-menu" popover="auto" role="menu" aria-label="Create item by template">
+              <button type="button" class="add-type-option" role="menuitem" data-create-kind="login">
                 <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-key"/></svg>
                 <span>New Login</span>
               </button>
-              <button type="button" class="add-type-option" data-create-kind="note">
+              <button type="button" class="add-type-option" role="menuitem" data-create-kind="note">
                 <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-note"/></svg>
                 <span>New Secure Note</span>
+              </button>
+              <button type="button" class="add-type-option" role="menuitem" data-create-kind="card">
+                <span>Credit Card</span>
+              </button>
+              <button type="button" class="add-type-option" role="menuitem" data-create-kind="identity">
+                <span>Identity</span>
+              </button>
+              <button type="button" class="add-type-option" role="menuitem" data-create-kind="passkey">
+                <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-passkey"/></svg>
+                <span>Passkey Record</span>
+              </button>
+              <button type="button" class="add-type-option" role="menuitem" data-create-kind="ssh">
+                <span>SSH Key</span>
+              </button>
+              <button type="button" class="add-type-option" role="menuitem" data-create-kind="api">
+                <span>API Credential</span>
+              </button>
+              <button type="button" class="add-type-option" role="menuitem" data-create-kind="license">
+                <span>Software License</span>
+              </button>
+              <button type="button" class="add-type-option" role="menuitem" data-create-kind="wifi">
+                <span>Wireless Router</span>
+              </button>
+              <button type="button" class="add-type-option" role="menuitem" data-create-kind="bank">
+                <span>Bank Account</span>
               </button>
             </div>
             <button type="button" id="lock-btn" class="btn-icon btn-topbar-lock" aria-label="Lock vault (L)" title="Lock vault (L)">
@@ -208,8 +236,9 @@
           <!-- Column 2: Item List Pane (visible for list views) -->
           <section id="list-pane" class="list-pane" aria-label="Vault items">
             <div id="list-header-slot" class="list-header-slot"></div>
+            <div id="bulk-action-slot" class="bulk-action-slot" hidden></div>
 
-            <div id="entries-list" class="entries-list" role="listbox" aria-label="Vault entries"></div>
+            <div id="entries-list" class="entries-list" role="listbox" aria-label="Vault entries" aria-multiselectable="true"></div>
           </section>
 
           <!-- Column 3: Inspector / In-Place Editor / Watchtower / 2FA View -->
@@ -229,10 +258,18 @@
             <!-- Live 2FA Authenticator View (rendered by src/views/totp-grid.js) -->
             <section id="totp-view" class="dashboard-view" hidden aria-labelledby="totp-view-heading"></section>
           </section>
+          <datalist id="folder-datalist"></datalist>
+          <datalist id="collection-datalist"></datalist>
         </main>
       </div>
     </div>
   </div>
+
+  <!-- Vault Switcher Popover (Sidebar Top Layer) -->
+  <div id="vault-switcher-popover" class="popover-menu vault-switcher-popover" popover="auto" role="menu" aria-label="Switch vault"></div>
+
+  <!-- Item Row Context Menu (Top Layer) -->
+  <div id="row-context-menu" class="popover-menu row-context-menu" popover="auto" role="menu" aria-label="Item actions"></div>
 
   <!-- Toast Stack Region (Popover Manual / Top Layer) -->
   <div id="toast-region" class="toast-region" popover="manual" role="region" aria-label="Notifications"></div>
@@ -241,109 +278,6 @@
 
   <!-- Quick Access Overlay (Ctrl+K, rendered dynamically by src/views/command-palette.js) -->
   <dialog id="palette-dialog" class="modal modal-palette" closedby="any" aria-labelledby="palette-title"></dialog>
-
-  <!-- Add / Edit Item Dialog -->
-  <dialog id="entry-dialog" class="modal" closedby="closerequest" aria-labelledby="entry-dialog-title">
-    <form id="entry-form" method="dialog" class="modal-body">
-      <div class="modal-header">
-        <h1 id="entry-dialog-title">New Item</h1>
-        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="entry-dialog">Close</button>
-      </div>
-
-      <input type="hidden" id="entry-id-hidden" value="">
-
-      <div class="form-grid">
-        <div class="field span-2">
-          <label for="entry-title">Title <span aria-hidden="true">*</span></label>
-          <input id="entry-title" type="text" maxlength="127" required placeholder="e.g. GitHub Personal" autofocus>
-        </div>
-
-        <div class="field">
-          <label for="entry-username">Username / Email</label>
-          <input id="entry-username" type="text" maxlength="127" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-        </div>
-
-        <div class="field">
-          <label for="entry-url">Website URL</label>
-          <input id="entry-url" type="text" maxlength="255" placeholder="https://example.com" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-        </div>
-
-        <div class="field">
-          <label for="entry-folder">Folder</label>
-          <input id="entry-folder" type="text" maxlength="127" list="folder-datalist" placeholder="e.g. Work, Finance" autocomplete="off">
-          <datalist id="folder-datalist"></datalist>
-        </div>
-
-        <div class="field">
-          <label for="entry-collection">Collection</label>
-          <input id="entry-collection" type="text" maxlength="255" list="collection-datalist" placeholder="e.g. DevOps" autocomplete="off">
-          <datalist id="collection-datalist"></datalist>
-        </div>
-
-        <fieldset id="entry-pw-mode-row" class="field span-2 radio-fieldset" hidden>
-          <legend>Password Action</legend>
-          <div class="radio-row">
-            <label><input type="radio" name="pw-mode" value="keep" checked> <span>Keep existing</span></label>
-            <label><input type="radio" name="pw-mode" value="set"> <span>Replace / Set new</span></label>
-            <label><input type="radio" name="pw-mode" value="clear"> <span>Clear password</span></label>
-          </div>
-        </fieldset>
-
-        <div class="field span-2">
-          <label for="entry-password">Password</label>
-          <div class="input-with-actions">
-            <input id="entry-password" type="password" maxlength="255" autocomplete="new-password">
-            <button type="button" id="entry-pw-toggle-btn" class="btn btn-subtle btn-sm" aria-pressed="false">Show</button>
-            <button type="button" id="entry-gen-toggle-btn" class="btn btn-secondary btn-sm">
-              <svg class="ico ico-sm" aria-hidden="true"><use href="#ico-dice"/></svg>
-              <span>Generate</span>
-            </button>
-          </div>
-          <div class="strength-meter" aria-hidden="true">
-            <div id="entry-strength-bar" class="strength-bar"></div>
-          </div>
-          <div id="entry-inline-gen" class="inline-gen-box" hidden>
-            <div class="inline-gen-controls">
-              <label for="inline-gen-len">Length: <strong id="inline-gen-len-val">24</strong></label>
-              <input id="inline-gen-len" type="range" min="8" max="64" value="24">
-              <button type="button" id="inline-gen-passphrase-btn" class="btn btn-subtle btn-sm">Passphrase</button>
-              <button type="button" id="inline-gen-refresh-btn" class="btn btn-primary btn-sm">Apply</button>
-            </div>
-          </div>
-        </div>
-
-        <fieldset id="entry-totp-mode-row" class="field span-2 radio-fieldset" hidden>
-          <legend>One-Time Password (TOTP) Action</legend>
-          <div class="radio-row">
-            <label><input type="radio" name="totp-mode" value="keep" checked> <span>Keep existing</span></label>
-            <label><input type="radio" name="totp-mode" value="set"> <span>Replace / Set new</span></label>
-            <label><input type="radio" name="totp-mode" value="clear"> <span>Clear TOTP</span></label>
-          </div>
-        </fieldset>
-
-        <div class="field span-2">
-          <label for="entry-totp">TOTP Secret or otpauth:// URI</label>
-          <input id="entry-totp" type="text" maxlength="255" placeholder="JBSWY3DPEHPK3PXP or otpauth://totp/..." autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
-        </div>
-
-        <div class="field span-2">
-          <label for="entry-notes">Notes <small id="notes-byte-count" class="muted">(0 / 511 bytes, single-line)</small></label>
-          <input id="entry-notes" type="text" maxlength="511" placeholder="Optional single-line notes (newlines/tabs disallowed by vault format)" autocomplete="off">
-        </div>
-
-        <p id="entry-passkey-preserve-note" class="info-pill span-2" hidden>
-          FIDO2 Passkey attached to this entry will be preserved untouched on save.
-        </p>
-      </div>
-
-      <p id="entry-form-error" class="form-error" hidden></p>
-
-      <div class="modal-footer">
-        <button type="button" class="btn btn-ghost" data-close-dialog="entry-dialog">Cancel</button>
-        <button type="submit" id="entry-save-btn" class="btn btn-primary">Save Item</button>
-      </div>
-    </form>
-  </dialog>
 
   <!-- Large Type Password Dialog (1Password iconic feature) -->
   <dialog id="large-type-dialog" class="modal modal-lg" closedby="any" aria-labelledby="large-type-title">
@@ -372,7 +306,8 @@
         <h1 id="delete-dialog-title">Delete Item</h1>
         <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="delete-dialog">Close</button>
       </div>
-      <p>Permanently remove <strong id="delete-entry-name">this item</strong> from your encrypted vault? This action cannot be undone.</p>
+      <p id="delete-dialog-copy">Permanently remove <strong id="delete-entry-name">this item</strong> from your encrypted vault? This action cannot be undone.</p>
+      <p id="delete-error" class="form-error" role="alert" hidden></p>
       <div class="modal-footer">
         <button type="button" class="btn btn-ghost" data-close-dialog="delete-dialog" autofocus>Cancel</button>
         <button type="button" id="confirm-delete-btn" class="btn btn-danger">Delete Item</button>
@@ -450,6 +385,8 @@
         <ul id="gen-history-list" class="gen-history-list"></ul>
       </details>
 
+      <p id="gen-error" class="form-error" role="alert" hidden></p>
+
       <div class="modal-footer">
         <button type="button" id="gen-regenerate-btn" class="btn btn-secondary">Regenerate</button>
         <button type="button" id="gen-copy-btn" class="btn btn-primary">Copy to Clipboard (30s)</button>
@@ -474,7 +411,9 @@
         <div class="field">
           <label for="export-format">Export Format</label>
           <select id="export-format">
-            <option value="lockfast">Lockfast Encrypted Backup (.lockfast · LOCKFASTBK3)</option>
+            <option value="lockfast">Lockfast Encrypted Backup (.lockfast · LOCKFASTBK4)</option>
+            <option value="1pux">1Password Export (.1pux · Structured ZIP)</option>
+            <option value="1p-csv">1Password CSV (.csv)</option>
             <option value="bitwarden-enc-json">Bitwarden / Vaultwarden Encrypted JSON</option>
             <option value="bitwarden-org-enc-json">Bitwarden Organization Encrypted JSON</option>
             <option value="proton-pgp-zip">Proton Pass Encrypted PGP ZIP (.zip)</option>
@@ -492,7 +431,11 @@
         <p id="export-plaintext-warn" class="warn-box" hidden>
           Plaintext exports contain unencrypted passwords, TOTP secrets, and passkey keys. Prefer encrypted formats whenever possible.
         </p>
-        <p id="export-error" class="form-error" hidden></p>
+        <label id="export-consent-wrap" class="check-row" hidden>
+          <input type="checkbox" id="export-plaintext-consent">
+          <span>I understand the exported file will contain unencrypted secrets in plaintext</span>
+        </label>
+        <p id="export-error" class="form-error" role="alert" hidden></p>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close-dialog="transfer-dialog">Cancel</button>
           <button type="submit" id="export-submit-btn" class="btn btn-primary">Download Export</button>
@@ -501,14 +444,16 @@
 
       <form id="import-form" class="stack" hidden>
         <div class="field">
-          <label for="import-file">Select Vault File (.lockfast, .csv, .json, .zip, .pgp)</label>
-          <input id="import-file" type="file" accept=".lockfast,.csv,.json,.zip,.pgp,.asc" required>
+          <label for="import-file">Select Vault File (.lockfast, .1pux, .csv, .json, .zip, .pgp)</label>
+          <input id="import-file" type="file" accept=".lockfast,.1pux,.csv,.json,.zip,.pgp,.asc" required>
         </div>
         <div class="field">
           <label for="import-format">Format Detection</label>
           <select id="import-format">
             <option value="auto">Auto-detect (Recommended)</option>
             <option value="lockfast">Lockfast Backup (.lockfast)</option>
+            <option value="1pux">1Password Exchange (.1pux)</option>
+            <option value="1p-csv">1Password CSV (.csv)</option>
             <option value="csv">CSV (Bitwarden, Firefox, KeePassXC, Generic)</option>
             <option value="bitwarden-json">Bitwarden Plaintext JSON</option>
             <option value="bitwarden-enc-json">Bitwarden Encrypted JSON</option>
@@ -523,7 +468,7 @@
           <input id="import-password" type="password" maxlength="255" autocomplete="off" placeholder="Required for .lockfast, .pgp, or encrypted JSON/ZIP">
         </div>
         <p id="import-result" class="success-box" hidden></p>
-        <p id="import-error" class="form-error" hidden></p>
+        <p id="import-error" class="form-error" role="alert" hidden></p>
         <div class="modal-footer">
           <button type="button" class="btn btn-ghost" data-close-dialog="transfer-dialog">Cancel</button>
           <button type="submit" id="import-submit-btn" class="btn btn-primary">Import Entries</button>
@@ -612,7 +557,53 @@
           </div>
         </form>
       </details>
+      <p id="emergency-error" class="form-error" role="alert" hidden></p>
     </div>
+  </dialog>
+
+  <!-- Offline 2FA Setup QR Dialog -->
+  <dialog id="qr-dialog" class="modal modal-sm" closedby="any" aria-labelledby="qr-dialog-title">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h1 id="qr-dialog-title">2FA Authenticator QR Code</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="qr-dialog">Close</button>
+      </div>
+      <p id="qr-dialog-sub" class="muted">Scan with your hardware or mobile authenticator app (rendered locally with zero external requests).</p>
+      <div id="qr-code-stage" class="qr-code-stage"></div>
+      <div class="modal-footer">
+        <button type="button" id="qr-copy-uri-btn" class="btn btn-secondary">Copy otpauth:// URI</button>
+        <button type="button" class="btn btn-primary" data-close-dialog="qr-dialog" autofocus>Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Create New Vault Dialog -->
+  <dialog id="vault-create-dialog" class="modal modal-sm" closedby="any" aria-labelledby="vault-create-title">
+    <form id="vault-create-form" class="modal-body">
+      <div class="modal-header">
+        <h1 id="vault-create-title">Create New Vault</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="vault-create-dialog">Close</button>
+      </div>
+      <div class="stack">
+        <div class="field">
+          <label for="vault-create-name">Vault Name</label>
+          <input id="vault-create-name" type="text" maxlength="57" required placeholder="e.g. work, shared, personal" pattern="[A-Za-z0-9][A-Za-z0-9._-]*" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="vault-create-pw">Master Password (min 8 chars)</label>
+          <input id="vault-create-pw" type="password" minlength="8" maxlength="255" required autocomplete="new-password">
+        </div>
+        <div class="field">
+          <label for="vault-create-confirm">Confirm Master Password</label>
+          <input id="vault-create-confirm" type="password" minlength="8" maxlength="255" required autocomplete="new-password">
+        </div>
+        <p id="vault-create-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-dialog="vault-create-dialog">Cancel</button>
+        <button type="submit" id="vault-create-submit" class="btn btn-primary">Create &amp; Switch Vault</button>
+      </div>
+    </form>
   </dialog>
 
   <!-- Settings & Master Password Dialog -->
@@ -622,6 +613,7 @@
         <h1 id="settings-dialog-title">Vault Settings &amp; Security</h1>
         <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="settings-dialog">Close</button>
       </div>
+      <p id="settings-error" class="form-error" role="alert" hidden></p>
 
       <section class="subcard stack" aria-labelledby="set-theme-h">
         <h2 id="set-theme-h">Appearance &amp; Auto-Lock</h2>
@@ -630,10 +622,20 @@
             <strong>Theme</strong>
             <p class="muted">Follows your OS setting or pins Light / Dark mode.</p>
           </div>
-          <div class="seg-tabs" role="radiogroup" aria-label="Color theme">
+          <div class="seg-tabs" role="group" aria-label="Color theme">
             <button type="button" class="theme-opt" data-theme-val="system" aria-pressed="true">System</button>
             <button type="button" class="theme-opt" data-theme-val="light" aria-pressed="false">Light</button>
             <button type="button" class="theme-opt" data-theme-val="dark" aria-pressed="false">Dark</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div>
+            <strong>List Density</strong>
+            <p class="muted">Cozy 1Password spacing or dense overview for large vaults.</p>
+          </div>
+          <div class="seg-tabs" role="group" aria-label="List density">
+            <button type="button" class="density-opt" data-density-val="cozy" aria-pressed="true">Cozy</button>
+            <button type="button" class="density-opt" data-density-val="compact" aria-pressed="false">Compact</button>
           </div>
         </div>
         <div class="setting-row">
