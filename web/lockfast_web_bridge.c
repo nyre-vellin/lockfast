@@ -458,6 +458,16 @@ static bool probe_sqlite_header(const char *path, int64_t *out_size, const char 
     return true;
 }
 
+/* Passive enumeration must never evict a session retained by another result row. */
+static BridgeVaultSlot *ctx_acquire_without_eviction(BridgeCtx *ctx, const char *uuid, const char *path) {
+    BridgeVaultSlot *existing = ctx_find_slot(ctx, uuid, path);
+    if (existing) return existing;
+    for (size_t i = 0; i < ctx->slot_capacity; i++) {
+        if (!ctx->slots[i].s.unlocked) return ctx_acquire_slot(ctx, uuid, path);
+    }
+    return NULL;
+}
+
 static bool slot_open_db(BridgeVaultSlot *slot, bool *out_initialized) {
     if (!slot || slot->vault_path[0] == '\0') return false;
     struct stat st;
@@ -695,9 +705,12 @@ static void ctx_probe_vault_file(const BridgeCtx *ctx,
 }
 
 static void derive_fallback_display_name(const char *path, char *out, size_t cap) {
+    if (!out || cap == 0U) return;
     const char *base = path_basename_c(path);
-    snprintf(out, cap, "%s", base);
-    size_t bl = strlen(out);
+    size_t bl = strlen(base);
+    if (bl >= cap) bl = cap - 1U;
+    if (bl > 0U) memcpy(out, base, bl);
+    out[bl] = '\0';
     if (bl > 3U && strcmp(out + bl - 3U, ".db") == 0) {
         out[bl - 3U] = '\0';
     }
@@ -1183,7 +1196,7 @@ static void emit_vault_descriptor_json(BridgeCtx *ctx,
                 db_close(tdb);
             }
             if (peek_hit) {
-                slot = ctx_acquire_slot(ctx, rv->uuid, rv->path);
+                slot = ctx_acquire_without_eviction(ctx, rv->uuid, rv->path);
                 allocated_temp = true;
             }
         }
@@ -1251,8 +1264,8 @@ static bool cmd_handle_status(BridgeCtx *ctx, bool keep_open, uint64_t t0) {
     ctx_sync_active_paths(ctx);
 
     BridgeVaultSlot *slot = NULL;
-    if (ctx->vault_path[0] != '\0') {
-        slot = ctx_acquire_slot(ctx, ctx->active_vault_uuid, ctx->vault_path);
+    if (ctx->reg_status == REGISTRY_STATUS_OK && ctx->vault_path[0] != '\0') {
+        slot = ctx_acquire_without_eviction(ctx, ctx->active_vault_uuid, ctx->vault_path);
     }
 
     bool initialized = false;
@@ -1304,6 +1317,11 @@ static bool cmd_handle_status(BridgeCtx *ctx, bool keep_open, uint64_t t0) {
         }
     }
 
+    if (!slot) {
+        ctx_probe_vault_file(ctx, ctx->vault_path, NULL, false, &probe);
+        initialized = probe.initialized;
+        ext_schema_ver = probe.ext_schema_ver;
+    }
     size_t unlocked_slots = keep_open ? ctx_count_unlocked_slots(ctx) : 0U;
     bool slot_agent_allowed = slot ? slot->agent_allowed : true;
 
@@ -1333,6 +1351,10 @@ static bool cmd_handle_status(BridgeCtx *ctx, bool keep_open, uint64_t t0) {
            ctx->reg.vault_count,
            ctx->reg.journal_count);
     print_json_str(registry_status_str(ctx->reg_status));
+    char registry_revision[65];
+    sodium_bin2hex(registry_revision, sizeof(registry_revision), ctx->reg.fingerprint, 32);
+    fputs(",\"registryRevision\":", stdout);
+    print_json_str(registry_revision);
     fputs(",\"registryError\":", stdout);
     print_json_str(ctx->reg_err);
     fputs(",\"vaultState\":", stdout);
@@ -1551,7 +1573,7 @@ static bool ctx_collect_scope_slots(BridgeCtx *ctx,
                 db_close(tdb);
             }
             if (peek_hit) {
-                sl = ctx_acquire_slot(ctx, rv->uuid, rv->path);
+                sl = ctx_acquire_without_eviction(ctx, rv->uuid, rv->path);
                 const char *derr = NULL;
                 unlocked = (sl && slot_verify_or_unlock_via_agent(ctx, sl, touch_activity, &derr));
             }
@@ -2011,6 +2033,31 @@ static int dispatch_command_ex(BridgeCtx *ctx,
                                const uint8_t *blob_buf,
                                size_t blob_len) {
     uint64_t t0 = monotonic_us();
+    /* Another client may have changed enrollment or scope since this worker started. */
+    if (ctx->reg_status == REGISTRY_STATUS_OK && strcmp(cmd, "schema") != 0 &&
+        strcmp(cmd, "lock") != 0 && strcmp(cmd, "quit") != 0 && strcmp(cmd, "registry-reset") != 0) {
+        RegistryState *latest = calloc(1, sizeof(*latest));
+        if (!latest) return json_err_us("Out of memory checking registry", elapsed_us_since(t0));
+        RegistryStatus read_status = registry_load(ctx->reg_path, latest, ctx->reg_err, sizeof(ctx->reg_err));
+        bool changed = read_status != REGISTRY_STATUS_OK ||
+                       sodium_memcmp(latest->fingerprint, ctx->reg.fingerprint, 32) != 0;
+        if (read_status == REGISTRY_STATUS_OK || strcmp(cmd, "status") == 0) {
+            if (changed) ctx_lock_all(ctx, true);
+            registry_free(&ctx->reg);
+            ctx->reg = *latest;
+            memset(latest, 0, sizeof(*latest));
+            ctx->reg_status = read_status;
+            ctx_sync_active_paths(ctx);
+        }
+        registry_free(latest);
+        free(latest);
+        if (changed && strcmp(cmd, "status") != 0) {
+            fputs("{\"ok\":false,\"contextChanged\":true,\"error\":\"Registry changed; refresh vault state\"}\n", stdout);
+            fflush(stdout);
+            return 1;
+        }
+    }
+
     char target_vault_uuid[REGISTRY_UUID_CAP] = {0};
     if (!bridge_extract_vault_flag(&argc, argv, target_vault_uuid, sizeof(target_vault_uuid))) {
         return json_err_us("Invalid --vault selector", elapsed_us_since(t0));
@@ -3434,7 +3481,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         ServiceItemDetail detail;
         ServiceStatus st = SVC_OK;
         char err_buf[256] = {0};
-        if (!service_get_item(&ctx->s, id, &detail, &st, err_buf, sizeof(err_buf))) {
+        if (!service_get_item(&slot->s, id, &detail, &st, err_buf, sizeof(err_buf))) {
             rc = json_err_us(err_buf[0] != '\0' ? err_buf : "Entry not found or decryption failed",
                              elapsed_us_since(t0));
             goto done;
@@ -3549,6 +3596,8 @@ static int dispatch_command_ex(BridgeCtx *ctx,
 
         printf("{\"ok\":true,\"entry\":{\"id\":%" PRId64 ",\"uuid\":", e->id);
         print_json_str(detail.uuid_hex);
+        fputs(",\"vaultUuid\":", stdout);
+        print_json_str(slot->vault_uuid);
         fputs(",\"title\":", stdout);
         print_json_str(e->title);
         fputs(",\"username\":", stdout);
@@ -3604,7 +3653,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             goto done;
         }
         memset(e, 0, sizeof(*e));
-        if (!session_get_entry(&ctx->s, id, e)) {
+        if (!session_get_entry(&slot->s, id, e)) {
             lockfast_secret_free(e);
             rc = json_err_us("Entry not found", elapsed_us_since(t0));
             goto done;
@@ -3612,7 +3661,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         char *ext_sec = NULL;
         bool has_ext = false;
         if ((strcmp(field, "notes") == 0 || strncmp(field, "sec:", 4) == 0 || strncmp(field, "hist:", 5) == 0) &&
-            !session_ext_get_entry(&ctx->s, id, NULL, &ext_sec, &has_ext)) {
+            !session_ext_get_entry(&slot->s, id, NULL, &ext_sec, &has_ext)) {
             crypto_wipe(e, sizeof(*e));
             lockfast_secret_free(e);
             rc = json_err_us("Failed reading extended entry fields", elapsed_us_since(t0));
@@ -3759,13 +3808,15 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         char rev_out[DB_REVISION_CAP] = {0};
         ServiceStatus st = SVC_OK;
         char err_buf[256] = {0};
-        if (!service_save_item(&ctx->s, 0, NULL, &in, &new_id, rev_out, sizeof(rev_out),
+        if (!service_save_item(&slot->s, 0, NULL, &in, &new_id, rev_out, sizeof(rev_out),
                                &st, err_buf, sizeof(err_buf))) {
             rc = json_err_us(err_buf[0] != '\0' ? err_buf : "Failed saving item", elapsed_us_since(t0));
             goto done;
         }
-        ctx_checkpoint_passive(ctx);
-        printf("{\"ok\":true,\"id\":%" PRId64 ",\"revision\":", new_id);
+        slot_checkpoint_passive(slot);
+        printf("{\"ok\":true,\"id\":%" PRId64 ",\"vaultUuid\":", new_id);
+        print_json_str(slot->vault_uuid);
+        fputs(",\"revision\":", stdout);
         print_json_str(rev_out);
         printf(",\"elapsedUs\":%" PRIu64 "}\n", elapsed_us_since(t0));
         fflush(stdout);
@@ -3838,13 +3889,15 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         char rev_out[DB_REVISION_CAP] = {0};
         ServiceStatus st = SVC_OK;
         char err_buf[256] = {0};
-        if (!service_save_item(&ctx->s, id, argv[1], &in, NULL, rev_out, sizeof(rev_out),
+        if (!service_save_item(&slot->s, id, argv[1], &in, NULL, rev_out, sizeof(rev_out),
                                &st, err_buf, sizeof(err_buf))) {
             rc = json_err_us(err_buf[0] != '\0' ? err_buf : "Failed updating item", elapsed_us_since(t0));
             goto done;
         }
-        ctx_checkpoint_passive(ctx);
-        fputs("{\"ok\":true,\"revision\":", stdout);
+        slot_checkpoint_passive(slot);
+        fputs("{\"ok\":true,\"vaultUuid\":", stdout);
+        print_json_str(slot->vault_uuid);
+        fputs(",\"revision\":", stdout);
         print_json_str(rev_out);
         printf(",\"elapsedUs\":%" PRIu64 "}\n", elapsed_us_since(t0));
         fflush(stdout);
@@ -3919,7 +3972,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         char rev_out[DB_REVISION_CAP] = {0};
         ServiceStatus st = SVC_OK;
         char err_buf[256] = {0};
-        bool ok = service_save_item(&ctx->s, id, NULL, &in, NULL, rev_out, sizeof(rev_out),
+        bool ok = service_save_item(&slot->s, id, NULL, &in, NULL, rev_out, sizeof(rev_out),
                                     &st, err_buf, sizeof(err_buf));
         bj_buf_free(&mb);
         if (!ok) {
@@ -3927,7 +3980,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
                              elapsed_us_since(t0));
             goto done;
         }
-        ctx_checkpoint_passive(ctx);
+        slot_checkpoint_passive(slot);
         fputs("{\"ok\":true,\"revision\":", stdout);
         print_json_str(rev_out);
         printf(",\"elapsedUs\":%" PRIu64 "}\n", elapsed_us_since(t0));
@@ -3943,17 +3996,17 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         char bk_path[1200] = {0};
         uint32_t rnd = randombytes_random();
         int bn = snprintf(bk_path, sizeof(bk_path), "%s.pre-v4-%" PRId64 "-%08" PRIx32 ".bk4",
-                          ctx->vault_path, wall_now_ms() / INT64_C(1000), rnd);
+                          slot->vault_path, wall_now_ms() / INT64_C(1000), rnd);
         const char *use_bk = (bn > 0 && (size_t)bn < sizeof(bk_path)) ? bk_path : NULL;
         size_t backfilled = 0U;
         ServiceStatus st = SVC_OK;
         char err_buf[256] = {0};
-        if (!service_migrate_v4(&ctx->s, lines[0], use_bk, &backfilled, &st, err_buf, sizeof(err_buf))) {
+        if (!service_migrate_v4(&slot->s, lines[0], use_bk, &backfilled, &st, err_buf, sizeof(err_buf))) {
             rc = json_err_us(err_buf[0] != '\0' ? err_buf : "Vault v4 migration failed",
                              elapsed_us_since(t0));
             goto done;
         }
-        ctx_checkpoint_passive(ctx);
+        slot_checkpoint_passive(slot);
         printf("{\"ok\":true,\"extSchemaVersion\":4,\"backfilled\":%zu,\"backupPath\":", backfilled);
         print_json_str(use_bk ? use_bk : "");
         printf(",\"elapsedUs\":%" PRIu64 "}\n", elapsed_us_since(t0));
@@ -3970,7 +4023,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         VaultEntry *e = sodium_malloc(sizeof(*e));
         if (!e) { rc = json_err_us("Out of locked memory", elapsed_us_since(t0)); goto done; }
         memset(e, 0, sizeof(*e));
-        if (!session_get_entry(&ctx->s, id, e)) {
+        if (!session_get_entry(&slot->s, id, e)) {
             lockfast_secret_free(e);
             rc = json_err_us("Entry not found", elapsed_us_since(t0));
             goto done;
@@ -3986,7 +4039,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
 
         char *orig_meta = NULL, *orig_sec = NULL;
         bool has_orig = false;
-        if (!session_ext_get_entry(&ctx->s, id, &orig_meta, &orig_sec, &has_orig)) {
+        if (!session_ext_get_entry(&slot->s, id, &orig_meta, &orig_sec, &has_orig)) {
             crypto_wipe(e, sizeof(*e));
             lockfast_secret_free(e);
             rc = json_err_us("Failed reading extended fields", elapsed_us_since(t0));
@@ -4004,7 +4057,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         /* Use the source fields as new content without carrying over its password history. */
         char *dup_sec = has_orig ? bjson_merge_objects(orig_sec, "{\"pwHistory\":[]}") : NULL;
         e->id = 0;
-        bool saved = session_save_item(&ctx->s, e, dup_meta, has_orig ? dup_sec : "{}", &new_id);
+        bool saved = session_save_item(&slot->s, e, dup_meta, has_orig ? dup_sec : "{}", &new_id);
         crypto_wipe(e, sizeof(*e));
         lockfast_secret_free(e);
         if (orig_meta) { crypto_wipe(orig_meta, strlen(orig_meta)); lockfast_secret_free(orig_meta); }
@@ -4012,14 +4065,15 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         if (dup_meta) { crypto_wipe(dup_meta, strlen(dup_meta)); free(dup_meta); }
         if (dup_sec) { crypto_wipe(dup_sec, strlen(dup_sec)); free(dup_sec); }
 
-        if (!saved || sqlite3_exec(ctx->s.db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
+        if (!saved || sqlite3_exec(slot->s.db, "COMMIT", NULL, NULL, NULL) != SQLITE_OK) {
             rc = json_err_us("Failed committing complete item", elapsed_us_since(t0));
             goto done;
         }
         item_transaction = false;
-        ctx_checkpoint_passive(ctx);
-        printf("{\"ok\":true,\"id\":%" PRId64 ",\"elapsedUs\":%" PRIu64 "}\n",
-               new_id, elapsed_us_since(t0));
+        slot_checkpoint_passive(slot);
+        printf("{\"ok\":true,\"id\":%" PRId64 ",\"vaultUuid\":", new_id);
+        print_json_str(slot->vault_uuid);
+        printf(",\"elapsedUs\":%" PRIu64 "}\n", elapsed_us_since(t0));
         fflush(stdout);
         goto done;
     }
@@ -4032,9 +4086,9 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         }
         const char *action = argv[0];
         const char *folder_arg = (line_count >= 2) ? lines[1] : "";
-        bool nested = (sqlite3_get_autocommit(ctx->s.db) == 0);
+        bool nested = (sqlite3_get_autocommit(slot->s.db) == 0);
         char *err_sql = NULL;
-        if (sqlite3_exec(ctx->s.db, nested ? "SAVEPOINT lf_bulk;" : "BEGIN IMMEDIATE;", NULL, NULL, &err_sql) != SQLITE_OK) {
+        if (sqlite3_exec(slot->s.db, nested ? "SAVEPOINT lf_bulk;" : "BEGIN IMMEDIATE;", NULL, NULL, &err_sql) != SQLITE_OK) {
             sqlite3_free(err_sql);
             rc = json_err_us("Failed starting bulk transaction", elapsed_us_since(t0));
             goto done;
@@ -4064,18 +4118,18 @@ static int dispatch_command_ex(BridgeCtx *ctx,
 
             if (strcmp(action, "delete") == 0) {
                 bool del = false;
-                bulk_ok = db_delete_entry(ctx->s.db, eid, &del) && del;
+                bulk_ok = db_delete_entry(slot->s.db, eid, &del) && del;
                 if (bulk_ok) affected++;
                 continue;
             }
             if (strcmp(action, "move") == 0) {
                 memset(e, 0, sizeof(*e));
-                bulk_ok = db_get_entry(ctx->s.db, ctx->s.dek, eid, e);
+                bulk_ok = db_get_entry(slot->s.db, slot->s.dek, eid, e);
                 if (bulk_ok) {
                     snprintf(e->folder, sizeof(e->folder), "%s", folder_arg);
                     bool upd = false;
                     bulk_ok = strlen(folder_arg) < sizeof(e->folder) && vault_entry_is_valid(e) &&
-                              db_update_entry(ctx->s.db, ctx->s.dek, e, &upd) && upd;
+                              db_update_entry(slot->s.db, slot->s.dek, e, &upd) && upd;
                     if (bulk_ok) affected++;
                     crypto_wipe(e, sizeof(*e));
                 }
@@ -4084,7 +4138,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
 
             char *om = NULL, *os = NULL;
             bool hp = false;
-            if (!db_ext_get_entry(ctx->s.db, ctx->s.dek, eid, &om, &os, &hp)) {
+            if (!db_ext_get_entry(slot->s.db, slot->s.dek, eid, &om, &os, &hp)) {
                 bulk_ok = false;
                 break;
             }
@@ -4103,7 +4157,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
                 break;
             }
             char *nm = bridge_rebuild_ext_meta_json(&bm, hp ? om : NULL, NULL, NULL);
-            bulk_ok = nm && db_ext_set_entry(ctx->s.db, ctx->s.dek, eid, nm, (hp && os) ? os : "{}");
+            bulk_ok = nm && db_ext_set_entry(slot->s.db, slot->s.dek, eid, nm, (hp && os) ? os : "{}");
             if (bulk_ok) affected++;
             if (om) { crypto_wipe(om, strlen(om)); lockfast_secret_free(om); }
             if (os) { crypto_wipe(os, strlen(os)); lockfast_secret_free(os); }
@@ -4112,20 +4166,20 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         lockfast_secret_free(e);
 
         if (bulk_ok) {
-            if (sqlite3_exec(ctx->s.db, nested ? "RELEASE SAVEPOINT lf_bulk;" : "COMMIT;", NULL, NULL, &err_sql) != SQLITE_OK) {
+            if (sqlite3_exec(slot->s.db, nested ? "RELEASE SAVEPOINT lf_bulk;" : "COMMIT;", NULL, NULL, &err_sql) != SQLITE_OK) {
                 sqlite3_free(err_sql);
                 bulk_ok = false;
             }
         }
         if (!bulk_ok) {
-            (void)sqlite3_exec(ctx->s.db,
+            (void)sqlite3_exec(slot->s.db,
                                nested ? "ROLLBACK TO SAVEPOINT lf_bulk; RELEASE SAVEPOINT lf_bulk;" : "ROLLBACK;",
                                NULL, NULL, &err_sql);
             sqlite3_free(err_sql);
             rc = json_err_us("Bulk operation failed", elapsed_us_since(t0));
             goto done;
         }
-        ctx_checkpoint_passive(ctx);
+        slot_checkpoint_passive(slot);
         printf("{\"ok\":true,\"affected\":%zu,\"elapsedUs\":%" PRIu64 "}\n",
                affected, elapsed_us_since(t0));
         fflush(stdout);
@@ -4135,13 +4189,13 @@ static int dispatch_command_ex(BridgeCtx *ctx,
     if (strcmp(cmd, "empty-trash") == 0) {
         DbExtMetaItem *ext_items = NULL;
         size_t ext_count = 0U;
-        if (!session_ext_list_meta(&ctx->s, &ext_items, &ext_count)) {
+        if (!session_ext_list_meta(&slot->s, &ext_items, &ext_count)) {
             rc = json_err_us("Failed to inspect trashed entries", elapsed_us_since(t0));
             goto done;
         }
-        bool nested = (sqlite3_get_autocommit(ctx->s.db) == 0);
+        bool nested = (sqlite3_get_autocommit(slot->s.db) == 0);
         char *err_sql = NULL;
-        if (sqlite3_exec(ctx->s.db, nested ? "SAVEPOINT lf_empty;" : "BEGIN IMMEDIATE;", NULL, NULL, &err_sql) != SQLITE_OK) {
+        if (sqlite3_exec(slot->s.db, nested ? "SAVEPOINT lf_empty;" : "BEGIN IMMEDIATE;", NULL, NULL, &err_sql) != SQLITE_OK) {
             sqlite3_free(err_sql);
             db_ext_meta_list_free(ext_items, ext_count);
             rc = json_err_us("Failed starting transaction", elapsed_us_since(t0));
@@ -4154,7 +4208,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             bridge_parse_ext_meta(ext_items[i].ext_meta_json, &bm);
             if (bm.trashed_at > 0) {
                 bool del = false;
-                if (!db_delete_entry(ctx->s.db, ext_items[i].entry_id, &del)) {
+                if (!db_delete_entry(slot->s.db, ext_items[i].entry_id, &del)) {
                     ok = false;
                     break;
                 }
@@ -4162,19 +4216,19 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             }
         }
         db_ext_meta_list_free(ext_items, ext_count);
-        if (ok && sqlite3_exec(ctx->s.db, nested ? "RELEASE SAVEPOINT lf_empty;" : "COMMIT;", NULL, NULL, &err_sql) != SQLITE_OK) {
+        if (ok && sqlite3_exec(slot->s.db, nested ? "RELEASE SAVEPOINT lf_empty;" : "COMMIT;", NULL, NULL, &err_sql) != SQLITE_OK) {
             sqlite3_free(err_sql);
             ok = false;
         }
         if (!ok) {
-            (void)sqlite3_exec(ctx->s.db,
+            (void)sqlite3_exec(slot->s.db,
                                nested ? "ROLLBACK TO SAVEPOINT lf_empty; RELEASE SAVEPOINT lf_empty;" : "ROLLBACK;",
                                NULL, NULL, &err_sql);
             sqlite3_free(err_sql);
             rc = json_err_us("Failed to empty trash", elapsed_us_since(t0));
             goto done;
         }
-        ctx_checkpoint_passive(ctx);
+        slot_checkpoint_passive(slot);
         printf("{\"ok\":true,\"deleted\":%zu,\"elapsedUs\":%" PRIu64 "}\n",
                deleted_cnt, elapsed_us_since(t0));
         fflush(stdout);
@@ -4184,7 +4238,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
     if (strcmp(cmd, "prefs-get") == 0) {
         char *prefs = NULL;
         bool present = false;
-        if (!session_ext_get_prefs(&ctx->s, &prefs, &present)) {
+        if (!session_ext_get_prefs(&slot->s, &prefs, &present)) {
             rc = json_err_us("Failed to read vault preferences", elapsed_us_since(t0));
             goto done;
         }
@@ -4208,20 +4262,20 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             rc = json_err_us("Preferences JSON object required", elapsed_us_since(t0));
             goto done;
         }
-        if (!session_ext_set_prefs(&ctx->s, lines[0])) {
+        if (!session_ext_set_prefs(&slot->s, lines[0])) {
             rc = json_err_us("Failed to save vault preferences", elapsed_us_since(t0));
             goto done;
         }
-        ctx_sync_prefs_timeout(ctx, lines[0]);
-        if (!bridge_can_use_agent(ctx)) {
-            if (ctx->agent_cached) {
-                (void)session_lock_in_agent(&ctx->s, ctx->vault_path, ctx->sock_path);
-                ctx->agent_cached = false;
+        slot_sync_prefs_timeout(ctx, slot, lines[0]);
+        if (!slot_can_use_agent(ctx, slot)) {
+            if (slot->agent_cached) {
+                (void)session_lock_in_agent(&slot->s, slot->vault_path, ctx->sock_path);
+                slot->agent_cached = false;
             }
-        } else if (!ctx->agent_cached && serve_mode) {
-            ctx->agent_cached = session_cache_in_agent(&ctx->s, ctx->vault_path, ctx->sock_path);
+        } else if (!slot->agent_cached && serve_mode) {
+            slot->agent_cached = session_cache_in_agent(&slot->s, slot->vault_path, ctx->sock_path);
         }
-        ctx_checkpoint_passive(ctx);
+        slot_checkpoint_passive(slot);
         printf("{\"ok\":true,\"elapsedUs\":%" PRIu64 "}\n", elapsed_us_since(t0));
         fflush(stdout);
         goto done;
@@ -4234,12 +4288,12 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             goto done;
         }
         bool deleted = false;
-        bool ok = session_delete_entry(&ctx->s, id, &deleted);
+        bool ok = session_delete_entry(&slot->s, id, &deleted);
         if (!ok || !deleted) {
             rc = json_err_us("Failed to delete entry", elapsed_us_since(t0));
             goto done;
         }
-        ctx_checkpoint_passive(ctx);
+        slot_checkpoint_passive(slot);
         printf("{\"ok\":true,\"elapsedUs\":%" PRIu64 "}\n", elapsed_us_since(t0));
         fflush(stdout);
         goto done;
@@ -4251,14 +4305,14 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             rc = json_err_us("New master password must be 8..255 characters", elapsed_us_since(t0));
             goto done;
         }
-        bool ok = session_change_master_password(&ctx->s, lines[0], lines[1]);
+        bool ok = session_change_master_password(&slot->s, lines[0], lines[1]);
         if (ok) {
-            ctx_checkpoint_passive(ctx);
-            if (bridge_can_use_agent(ctx)) {
-                ctx->agent_cached = session_cache_in_agent(&ctx->s, ctx->vault_path, ctx->sock_path);
+            slot_checkpoint_passive(slot);
+            if (slot_can_use_agent(ctx, slot)) {
+                slot->agent_cached = session_cache_in_agent(&slot->s, slot->vault_path, ctx->sock_path);
             } else {
-                (void)session_lock_in_agent(&ctx->s, ctx->vault_path, ctx->sock_path);
-                ctx->agent_cached = false;
+                (void)session_lock_in_agent(&slot->s, slot->vault_path, ctx->sock_path);
+                slot->agent_cached = false;
             }
         }
         if (!ok) {
@@ -4271,9 +4325,9 @@ static int dispatch_command_ex(BridgeCtx *ctx,
     }
 
     if (strcmp(cmd, "keyslots") == 0) {
-        KeyslotInfo *slots = NULL;
+        KeyslotInfo *kslots = NULL;
         size_t count = 0;
-        bool ok = session_list_keyslots(&ctx->s, &slots, &count);
+        bool ok = session_list_keyslots(&slot->s, &kslots, &count);
         if (!ok) {
             rc = json_err_us("Failed to list emergency keyslots", elapsed_us_since(t0));
             goto done;
@@ -4281,14 +4335,14 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         fputs("{\"ok\":true,\"keyslots\":[", stdout);
         for (size_t i = 0; i < count; i++) {
             if (i > 0) putchar(',');
-            printf("{\"id\":%" PRId64 ",\"label\":", slots[i].slot_id);
-            print_json_str(slots[i].label);
+            printf("{\"id\":%" PRId64 ",\"label\":", kslots[i].slot_id);
+            print_json_str(kslots[i].label);
             printf(",\"type\":%u,\"threshold\":%u,\"shares\":%u,\"createdAt\":%" PRId64 "}",
-                   slots[i].slot_type, slots[i].threshold, slots[i].total_shares, slots[i].created_at);
+                   kslots[i].slot_type, kslots[i].threshold, kslots[i].total_shares, kslots[i].created_at);
         }
         printf("],\"elapsedUs\":%" PRIu64 "}\n", elapsed_us_since(t0));
         fflush(stdout);
-        free(slots);
+        free(kslots);
         goto done;
     }
 
@@ -4341,7 +4395,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         int64_t slot_id = 0;
         if (thresh == 1 && total == 1) {
             if (!sss_recovery_key_encode(rec_key, str_buf, SSS_SHARE_STR_MAX) ||
-                !session_add_keyslot(&ctx->s, rec_key, KEYSLOT_TYPE_RECOVERY, 1U, 1U, label, &slot_id)) {
+                !session_add_keyslot(&slot->s, rec_key, KEYSLOT_TYPE_RECOVERY, 1U, 1U, label, &slot_id)) {
                 crypto_wipe(rec_key, SSS_SECRET_LEN);
                 crypto_wipe(str_buf, SSS_SHARE_STR_MAX);
                 lockfast_secret_free(rec_key);
@@ -4350,7 +4404,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
                 rc = json_err_us("Failed to add recovery keyslot (max 16 slots)", elapsed_us_since(t0));
                 goto done;
             }
-            ctx_checkpoint_passive(ctx);
+            slot_checkpoint_passive(slot);
             printf("{\"ok\":true,\"slotId\":%" PRId64 ",\"label\":", slot_id);
             print_json_str(label);
             fputs(",\"type\":1,\"threshold\":1,\"shares\":1,\"secrets\":[", stdout);
@@ -4359,7 +4413,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             fflush(stdout);
         } else {
             if (!sss_split(rec_key, (uint8_t)thresh, (uint8_t)total, shares) ||
-                !session_add_keyslot(&ctx->s, rec_key, KEYSLOT_TYPE_SHAMIR,
+                !session_add_keyslot(&slot->s, rec_key, KEYSLOT_TYPE_SHAMIR,
                                      (uint32_t)thresh, (uint32_t)total, label, &slot_id)) {
                 crypto_wipe(rec_key, SSS_SECRET_LEN);
                 crypto_wipe(shares, SSS_MAX_SHARES * sizeof(SssShare));
@@ -4369,7 +4423,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
                 rc = json_err_us("Failed to add Shamir keyslot (max 16 slots)", elapsed_us_since(t0));
                 goto done;
             }
-            ctx_checkpoint_passive(ctx);
+            slot_checkpoint_passive(slot);
             printf("{\"ok\":true,\"slotId\":%" PRId64 ",\"label\":", slot_id);
             print_json_str(label);
             printf(",\"type\":2,\"threshold\":%d,\"shares\":%d,\"secrets\":[", thresh, total);
@@ -4401,11 +4455,11 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             rc = json_err_us("Invalid keyslot ID", elapsed_us_since(t0));
             goto done;
         }
-        if (!session_revoke_keyslot(&ctx->s, slot_id)) {
+        if (!session_revoke_keyslot(&slot->s, slot_id)) {
             rc = json_err_us("Emergency keyslot not found", elapsed_us_since(t0));
             goto done;
         }
-        ctx_checkpoint_passive(ctx);
+        slot_checkpoint_passive(slot);
         printf("{\"ok\":true,\"elapsedUs\":%" PRIu64 "}\n", elapsed_us_since(t0));
         fflush(stdout);
         goto done;
@@ -4416,16 +4470,16 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             rc = json_err_us("Current master password required", elapsed_us_since(t0));
             goto done;
         }
-        bool ok = session_rotate_dek(&ctx->s, lines[0], ctx->vault_path, ctx->sock_path);
+        bool ok = session_rotate_dek(&slot->s, lines[0], slot->vault_path, ctx->sock_path);
         if (!ok) {
             rc = json_err_us("DEK rotation failed (incorrect current master password)", elapsed_us_since(t0));
             goto done;
         }
-        ctx_checkpoint_passive(ctx);
-        if (bridge_can_use_agent(ctx)) {
-            ctx->agent_cached = session_cache_in_agent(&ctx->s, ctx->vault_path, ctx->sock_path);
+        slot_checkpoint_passive(slot);
+        if (slot_can_use_agent(ctx, slot)) {
+            slot->agent_cached = session_cache_in_agent(&slot->s, slot->vault_path, ctx->sock_path);
         } else {
-            ctx->agent_cached = false;
+            slot->agent_cached = false;
         }
         printf("{\"ok\":true,\"elapsedUs\":%" PRIu64 "}\n", elapsed_us_since(t0));
         fflush(stdout);
@@ -4498,51 +4552,51 @@ static int dispatch_command_ex(BridgeCtx *ctx,
 
         if (is_buf_mode) {
             if (strcmp(fmt, "csv") == 0) {
-                ok = transfer_import_csv_buf(ctx->s.db, ctx->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
+                ok = transfer_import_csv_buf(slot->s.db, slot->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "1p-csv") == 0) {
-                ok = transfer_import_1p_csv_buf(ctx->s.db, ctx->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
+                ok = transfer_import_1p_csv_buf(slot->s.db, slot->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "1pux") == 0) {
-                ok = transfer_import_1pux_buf(ctx->s.db, ctx->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
+                ok = transfer_import_1pux_buf(slot->s.db, slot->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "bitwarden-json") == 0) {
-                ok = transfer_import_bitwarden_json_buf(ctx->s.db, ctx->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
+                ok = transfer_import_bitwarden_json_buf(slot->s.db, slot->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "bitwarden-enc-json") == 0) {
-                ok = transfer_import_bitwarden_json_encrypted_buf(ctx->s.db, ctx->s.dek, blob_buf, blob_len, pw, &stats, err_buf, sizeof(err_buf));
+                ok = transfer_import_bitwarden_json_encrypted_buf(slot->s.db, slot->s.dek, blob_buf, blob_len, pw, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "proton-json") == 0) {
-                ok = transfer_import_proton_json_buf(ctx->s.db, ctx->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
+                ok = transfer_import_proton_json_buf(slot->s.db, slot->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "proton-zip") == 0) {
-                ok = transfer_import_proton_zip_buf(ctx->s.db, ctx->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
+                ok = transfer_import_proton_zip_buf(slot->s.db, slot->s.dek, blob_buf, blob_len, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "proton-pgp") == 0) {
-                ok = transfer_import_proton_pgp_buf(ctx->s.db, ctx->s.dek, blob_buf, blob_len, pw, &stats, err_buf, sizeof(err_buf));
+                ok = transfer_import_proton_pgp_buf(slot->s.db, slot->s.dek, blob_buf, blob_len, pw, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "proton-pgp-zip") == 0) {
-                ok = transfer_import_proton_pgp_zip_buf(ctx->s.db, ctx->s.dek, blob_buf, blob_len, pw, &stats, err_buf, sizeof(err_buf));
+                ok = transfer_import_proton_pgp_zip_buf(slot->s.db, slot->s.dek, blob_buf, blob_len, pw, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "lockfast") == 0) {
-                ok = transfer_import_lockfast_buf(ctx->s.db, ctx->s.dek, blob_buf, blob_len, pw, &stats, err_buf, sizeof(err_buf));
+                ok = transfer_import_lockfast_buf(slot->s.db, slot->s.dek, blob_buf, blob_len, pw, &stats, err_buf, sizeof(err_buf));
             } else {
                 rc = json_err_us("Unsupported import format", elapsed_us_since(t0));
                 goto done;
             }
-            if (ok) session_touch(&ctx->s);
+            if (ok) session_touch(&slot->s);
         } else {
             if (strcmp(fmt, "csv") == 0) {
-                ok = session_import_csv(&ctx->s, in_name, &stats, err_buf, sizeof(err_buf));
+                ok = session_import_csv(&slot->s, in_name, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "1p-csv") == 0) {
-                ok = session_import_1p_csv(&ctx->s, in_name, &stats, err_buf, sizeof(err_buf));
+                ok = session_import_1p_csv(&slot->s, in_name, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "1pux") == 0) {
-                ok = session_import_1pux(&ctx->s, in_name, &stats, err_buf, sizeof(err_buf));
+                ok = session_import_1pux(&slot->s, in_name, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "bitwarden-json") == 0) {
-                ok = session_import_bitwarden_json(&ctx->s, in_name, &stats, err_buf, sizeof(err_buf));
+                ok = session_import_bitwarden_json(&slot->s, in_name, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "bitwarden-enc-json") == 0) {
-                ok = session_import_bitwarden_json_encrypted(&ctx->s, in_name, pw, &stats, err_buf, sizeof(err_buf));
+                ok = session_import_bitwarden_json_encrypted(&slot->s, in_name, pw, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "proton-json") == 0) {
-                ok = session_import_proton_json(&ctx->s, in_name, &stats, err_buf, sizeof(err_buf));
+                ok = session_import_proton_json(&slot->s, in_name, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "proton-zip") == 0) {
-                ok = session_import_proton_zip(&ctx->s, in_name, &stats, err_buf, sizeof(err_buf));
+                ok = session_import_proton_zip(&slot->s, in_name, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "proton-pgp") == 0) {
-                ok = session_import_proton_pgp(&ctx->s, in_name, pw, &stats, err_buf, sizeof(err_buf));
+                ok = session_import_proton_pgp(&slot->s, in_name, pw, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "proton-pgp-zip") == 0) {
-                ok = session_import_proton_pgp_zip(&ctx->s, in_name, pw, &stats, err_buf, sizeof(err_buf));
+                ok = session_import_proton_pgp_zip(&slot->s, in_name, pw, &stats, err_buf, sizeof(err_buf));
             } else if (strcmp(fmt, "lockfast") == 0) {
-                ok = session_import_lockfast(&ctx->s, in_name, pw, &stats, err_buf, sizeof(err_buf));
+                ok = session_import_lockfast(&slot->s, in_name, pw, &stats, err_buf, sizeof(err_buf));
             } else {
                 rc = json_err_us("Unsupported import format", elapsed_us_since(t0));
                 goto done;
@@ -4553,7 +4607,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             rc = json_err_us(err_buf[0] ? err_buf : "Import failed", elapsed_us_since(t0));
             goto done;
         }
-        ctx_checkpoint_passive(ctx);
+        slot_checkpoint_passive(slot);
         printf("{\"ok\":true,\"imported\":%zu,\"skipped\":%zu,\"format\":",
                stats.imported, stats.skipped);
         print_json_str(fmt);
@@ -4586,27 +4640,27 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         }
 
         if (strcmp(fmt, "lockfast") == 0) {
-            ok = transfer_export_lockfast_buf(ctx->s.db, ctx->s.dek, pw, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_lockfast_buf(slot->s.db, slot->s.dek, pw, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "1pux") == 0) {
-            ok = transfer_export_1pux_buf(ctx->s.db, ctx->s.dek, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_1pux_buf(slot->s.db, slot->s.dek, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "1p-csv") == 0) {
-            ok = transfer_export_1p_csv_buf(ctx->s.db, ctx->s.dek, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_1p_csv_buf(slot->s.db, slot->s.dek, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "bitwarden-json") == 0) {
-            ok = transfer_export_bitwarden_json_buf(ctx->s.db, ctx->s.dek, false, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_bitwarden_json_buf(slot->s.db, slot->s.dek, false, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "bitwarden-org-json") == 0) {
-            ok = transfer_export_bitwarden_json_buf(ctx->s.db, ctx->s.dek, true, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_bitwarden_json_buf(slot->s.db, slot->s.dek, true, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "bitwarden-enc-json") == 0) {
-            ok = transfer_export_bitwarden_json_encrypted_buf(ctx->s.db, ctx->s.dek, pw, false, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_bitwarden_json_encrypted_buf(slot->s.db, slot->s.dek, pw, false, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "bitwarden-org-enc-json") == 0) {
-            ok = transfer_export_bitwarden_json_encrypted_buf(ctx->s.db, ctx->s.dek, pw, true, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_bitwarden_json_encrypted_buf(slot->s.db, slot->s.dek, pw, true, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "proton-json") == 0) {
-            ok = transfer_export_proton_json_buf(ctx->s.db, ctx->s.dek, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_proton_json_buf(slot->s.db, slot->s.dek, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "proton-zip") == 0) {
-            ok = transfer_export_proton_zip_buf(ctx->s.db, ctx->s.dek, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_proton_zip_buf(slot->s.db, slot->s.dek, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "proton-pgp") == 0) {
-            ok = transfer_export_proton_pgp_buf(ctx->s.db, ctx->s.dek, pw, false, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_proton_pgp_buf(slot->s.db, slot->s.dek, pw, false, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "proton-pgp-zip") == 0) {
-            ok = transfer_export_proton_pgp_buf(ctx->s.db, ctx->s.dek, pw, true, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
+            ok = transfer_export_proton_pgp_buf(slot->s.db, slot->s.dek, pw, true, &out_buf, &out_len, &exported, err_buf, sizeof(err_buf));
         } else {
             rc = json_err_us("Unsupported export format", elapsed_us_since(t0));
             goto done;
@@ -4621,7 +4675,7 @@ static int dispatch_command_ex(BridgeCtx *ctx,
             goto done;
         }
 
-        session_touch(&ctx->s);
+        session_touch(&slot->s);
         printf("{\"ok\":true,\"exported\":%zu,\"format\":", exported);
         print_json_str(fmt);
         fputs(",\"dataB64\":\"", stdout);
@@ -4661,27 +4715,27 @@ static int dispatch_command_ex(BridgeCtx *ctx,
         }
 
         if (strcmp(fmt, "lockfast") == 0) {
-            ok = session_export_lockfast(&ctx->s, out_path, pw, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_lockfast(&slot->s, out_path, pw, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "1pux") == 0) {
-            ok = session_export_1pux(&ctx->s, out_path, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_1pux(&slot->s, out_path, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "1p-csv") == 0) {
-            ok = session_export_1p_csv(&ctx->s, out_path, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_1p_csv(&slot->s, out_path, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "bitwarden-json") == 0) {
-            ok = session_export_bitwarden_json(&ctx->s, out_path, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_bitwarden_json(&slot->s, out_path, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "bitwarden-org-json") == 0) {
-            ok = session_export_bitwarden_org_json(&ctx->s, out_path, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_bitwarden_org_json(&slot->s, out_path, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "bitwarden-enc-json") == 0) {
-            ok = session_export_bitwarden_json_encrypted(&ctx->s, out_path, pw, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_bitwarden_json_encrypted(&slot->s, out_path, pw, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "bitwarden-org-enc-json") == 0) {
-            ok = session_export_bitwarden_org_json_encrypted(&ctx->s, out_path, pw, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_bitwarden_org_json_encrypted(&slot->s, out_path, pw, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "proton-json") == 0) {
-            ok = session_export_proton_json(&ctx->s, out_path, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_proton_json(&slot->s, out_path, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "proton-zip") == 0) {
-            ok = session_export_proton_zip(&ctx->s, out_path, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_proton_zip(&slot->s, out_path, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "proton-pgp") == 0) {
-            ok = session_export_proton_pgp(&ctx->s, out_path, pw, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_proton_pgp(&slot->s, out_path, pw, &exported, err_buf, sizeof(err_buf));
         } else if (strcmp(fmt, "proton-pgp-zip") == 0) {
-            ok = session_export_proton_pgp_zip(&ctx->s, out_path, pw, &exported, err_buf, sizeof(err_buf));
+            ok = session_export_proton_pgp_zip(&slot->s, out_path, pw, &exported, err_buf, sizeof(err_buf));
         } else {
             rc = json_err_us("Unsupported export format", elapsed_us_since(t0));
             goto done;
@@ -4701,11 +4755,11 @@ static int dispatch_command_ex(BridgeCtx *ctx,
     rc = json_err_us("Unknown command", elapsed_us_since(t0));
 
 done:
-    session_set_passive_read(&ctx->s, false);
-    if ((inspect_snapshot || item_transaction) && ctx->s.db)
-        (void)sqlite3_exec(ctx->s.db, "ROLLBACK", NULL, NULL, NULL);
+    session_set_passive_read(&slot->s, false);
+    if ((inspect_snapshot || item_transaction) && slot->s.db)
+        (void)sqlite3_exec(slot->s.db, "ROLLBACK", NULL, NULL, NULL);
     if (!serve_mode) {
-        ctx_lock(ctx);
+        slot_lock(slot);
     }
     return rc;
 }
@@ -4891,7 +4945,7 @@ static int run_serve_loop(BridgeCtx *ctx) {
         }
 
         if (strcmp(cmd, "quit") == 0) {
-            ctx_lock(ctx);
+            ctx_lock_all(ctx, false);
             free_dyn_lines(line_ptrs, (size_t)read_lines);
             fputs("{\"ok\":true}\n", stdout);
             fflush(stdout);
@@ -4901,8 +4955,18 @@ static int run_serve_loop(BridgeCtx *ctx) {
         uint8_t *blob_buf = NULL;
         size_t blob_len = 0U;
         if (strcmp(cmd, "import-buf") == 0) {
+            const char *b64_arg = NULL;
+            int pos = 0;
+            for (int a = 0; a < argc; a++) {
+                if (strncmp(argv_ptrs[a], "--vault=", 8) == 0) continue;
+                if (pos == 2) {
+                    b64_arg = argv_ptrs[a];
+                    break;
+                }
+                pos++;
+            }
             size_t b64_len = 0U;
-            if (argc < 3 || !parse_b64_stream_len(argv_ptrs[2], &b64_len)) {
+            if (!b64_arg || !parse_b64_stream_len(b64_arg, &b64_len)) {
                 free_dyn_lines(line_ptrs, (size_t)read_lines);
                 crypto_wipe(arg_buf, (size_t)argc * SERVE_ARG_CAP);
                 crypto_wipe(header, 256U);
@@ -4932,7 +4996,7 @@ static int run_serve_loop(BridgeCtx *ctx) {
         crypto_wipe(header, 256U);
     }
 
-    ctx_lock(ctx);
+    ctx_lock_all(ctx, false);
     free_dyn_lines(line_ptrs, SERVE_MAX_LINES);
     crypto_wipe(arg_buf, (size_t)SERVE_MAX_ARGS * SERVE_ARG_CAP);
     crypto_wipe(header, 256U);
@@ -4957,7 +5021,7 @@ int main(int argc, char **argv) {
 
     if (strcmp(argv[1], "--serve") == 0) {
         int rc = run_serve_loop(&ctx);
-        ctx_lock(&ctx);
+        ctx_destroy(&ctx);
         clipboard_reap_cleaner(false);
         return rc;
     }
@@ -4973,12 +5037,18 @@ int main(int argc, char **argv) {
 
     int expected_lines = 0;
     if (strcmp(cmd, "unlock") == 0 || strcmp(cmd, "create") == 0 ||
+        strcmp(cmd, "vaults-unlock") == 0 || strcmp(cmd, "collections-save") == 0 ||
+        strcmp(cmd, "items-transfer") == 0 || strcmp(cmd, "vaults-enroll") == 0 ||
         strcmp(cmd, "emergency-rotate-dek") == 0 || strcmp(cmd, "emergency-setup") == 0 ||
-        strcmp(cmd, "vaults-create") == 0 || strcmp(cmd, "totp-preview") == 0 ||
+        strcmp(cmd, "totp-preview") == 0 ||
         strcmp(cmd, "prefs-set") == 0 || strcmp(cmd, "migrate-v4") == 0) {
         expected_lines = 1;
-    } else if (strcmp(cmd, "change-master") == 0 || strcmp(cmd, "bulk") == 0) {
+    } else if (strcmp(cmd, "change-master") == 0 || strcmp(cmd, "bulk") == 0 ||
+               strcmp(cmd, "bulk-multi") == 0 || strcmp(cmd, "namespaces-create") == 0 ||
+               strcmp(cmd, "namespaces-rename") == 0) {
         expected_lines = 2;
+    } else if (strcmp(cmd, "vaults-create") == 0 || strcmp(cmd, "vaults-rename") == 0) {
+        expected_lines = 3;
     } else if (strcmp(cmd, "add") == 0 || strcmp(cmd, "set-meta") == 0) {
         expected_lines = 11;
     } else if (strcmp(cmd, "update") == 0) {
@@ -4995,7 +5065,7 @@ int main(int argc, char **argv) {
     }
 
     int rc = dispatch_command(&ctx, false, cmd, cmd_argc, cmd_argv, line_count, line_ptrs);
-    ctx_lock(&ctx);
+    ctx_destroy(&ctx);
     free_dyn_lines(line_ptrs, (size_t)line_count);
     clipboard_reap_cleaner(false);
     return rc;

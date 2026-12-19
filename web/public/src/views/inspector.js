@@ -118,6 +118,7 @@ export function renderInspectorView({
   entry,
   auditInfo = null,
   activeTab = 'details',
+  availableEntries = [],
   handlers,
 }) {
   const isFavorite = Boolean(entry.favorite);
@@ -238,6 +239,19 @@ export function renderInspectorView({
         )
       : null,
     el('hr', { className: 'menu-sep' }),
+    !isTrashed && handlers.onTransferItem
+      ? el(
+          'button',
+          {
+            type: 'button',
+            className: 'menu-item',
+            role: 'menuitem',
+            onClick: closeMenuAndRun(() => handlers.onTransferItem(entry)),
+          },
+          icon('transfer', 'ico ico-sm'),
+          el('span', { textContent: 'Copy / Move to Vault…' })
+        )
+      : null,
     !isTrashed
       ? el(
           'button',
@@ -351,6 +365,9 @@ export function renderInspectorView({
     'div',
     { className: 'insp-meta-pills' },
     el('span', { className: 'meta-pill meta-type' }, icon(catMeta.icon, 'ico ico-xs'), el('span', { textContent: catMeta.label })),
+    entry.vaultName
+      ? el('span', { className: 'meta-pill meta-vault' }, icon('vault', 'ico ico-xs'), el('span', { textContent: entry.vaultName }))
+      : null,
     entry.folder
       ? el(
           'button',
@@ -671,6 +688,9 @@ export function renderInspectorView({
         }
 
         const fieldUrl = fld.type === 'url' ? safeHttpUrl(fld.value) : null;
+        const refMatch = fld.type === 'reference' && fld.value
+          ? availableEntries.find((it) => it?.uuid === String(fld.value).trim())
+          : null;
         return buildFieldRow({
           label: fld.label || 'Field',
           valueEl: fieldUrl
@@ -681,12 +701,24 @@ export function renderInspectorView({
                 className: 'field-url-link',
                 textContent: fld.value,
               })
-            : el('span', {
-                className: `mono-text selectable${fld.type === 'address' || String(fld.value || '').includes('\n') ? ' pre-wrap-text' : ''}`,
-                textContent: fld.value,
-              }),
+            : refMatch
+              ? el(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'fld-ref-link',
+                    title: `Open ${refMatch.title}`,
+                    onClick: () => handlers.onOpenReference?.(refMatch),
+                  },
+                  icon(getCategoryMeta(inferEntryType(refMatch)).icon, 'ico ico-xs'),
+                  el('span', { textContent: refMatch.title || refMatch.uuid })
+                )
+              : el('span', {
+                  className: `mono-text selectable${fld.type === 'address' || String(fld.value || '').includes('\n') ? ' pre-wrap-text' : ''}`,
+                  textContent: fld.value,
+                }),
           actions: [copyFldBtn],
-          clickableCopy: fieldUrl ? null : (b) => handlers.onCopyField(key, copyFldBtn || b),
+          clickableCopy: fieldUrl || refMatch ? null : (b) => handlers.onCopyField(key, copyFldBtn || b),
         });
       });
 

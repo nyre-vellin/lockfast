@@ -1,8 +1,8 @@
-# Lockfast Engineering Progress Report (P0–P3 Milestone)
+# Lockfast Engineering Progress Report (P0–P4 Milestone)
 
 **Date:** 2026-12-19
 **Repository:** `/home/atlas/self-hosted/lockfast` (`v3.0.0-4-g272ec47-dirty`)
-**Status:** **Phases P0, P1, P2, and P3 complete and verified; ready for Phase P4 (Multi-Vault & Collections)**
+**Status:** **P0–P4 implemented and verified. P5–P12 remain.**
 
 ---
 
@@ -117,3 +117,7 @@ With **P1–P3** merged and verified in the workspace, **P4** (`MASTER_PLAN.md` 
 2. **Independent Unlock & Context Routing:** Route Web/IPC/service commands by explicit `vaultUuid`, preserve independent unlock state per vault (never auto-unlocking peers), and support concurrent unlocked capacity beyond fixed four-slot limits with bounded eviction UX.
 3. **Cross-Vault Operations & Crash Recovery:** Implement cross-vault item search, scoped bulk actions, and re-encrypting copy/move with an encrypted operation journal ensuring crash-resumable durability and duplicate reconciliation across separate SQLite files.
 4. **P4 Acceptance Gate:** Verify >=3 independently keyed synthetic vaults across >=2 local namespaces, >=2 overlapping collections, zero locked-vault metadata disclosure, restart view persistence, stale-revision/vault-ID rejection, and cross-file crash-step recovery.
+
+## P4 completion review — 2026-12-19
+
+The existing P4 branch work was reviewed and completed with move-recovery conflict protection, durable registry concurrency checks, worker fencing after external changes and safe bounded enumeration. CLI, TUI, HTTP and browser adapter paths use stable vault context and collections. All eight native suites passed, final targeted sanitizer regressions passed, and CLI/HTTP/browser adapter/build/schema checks passed. Detailed evidence and remaining boundaries are in PROGRESS.md. The preceding P0–P3 report and its proposed P4 next steps are retained as historical context.

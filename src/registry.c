@@ -1,5 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
-
+#define _XOPEN_SOURCE 700
 #include "registry.h"
 #include "json_mini.h"
 #include <ctype.h>
@@ -697,6 +696,10 @@ RegistryStatus registry_load(const char *path,
     buf[total] = '\0';
 
     bool parsed = reg_parse_json(buf, out, err_buf, err_cap);
+    if (parsed) {
+        crypto_generichash(out->fingerprint, sizeof(out->fingerprint), (const uint8_t *)buf, total, NULL, 0);
+        out->has_fingerprint = true;
+    }
     free(buf);
     return parsed ? REGISTRY_STATUS_OK : REGISTRY_STATUS_CORRUPT;
 }
@@ -792,7 +795,7 @@ static bool reg_serialize_json(const RegistryState *s, BjBuf *b) {
     return bj_buf_cstr(b, "]}\n");
 }
 
-bool registry_save(const char *path,
+static bool registry_write_locked(const char *path,
                    const RegistryState *state,
                    char *err_buf,
                    size_t err_cap) {
@@ -872,6 +875,55 @@ bool registry_save(const char *path,
     (void)fsync(dir_fd);
     close(dir_fd);
     return true;
+}
+
+/* A separate lock inode survives atomic registry replacement. Reject stale snapshots
+ * instead of allowing CLI and web processes to overwrite each other's enrollment/journal. */
+bool registry_save(const char *path, RegistryState *state, char *err_buf, size_t err_cap) {
+    if (!state) return false;
+    char dir[REGISTRY_PATH_MAX], base[REGISTRY_PATH_MAX];
+    if (!reg_split_path(path, dir, sizeof(dir), base, sizeof(base))) return false;
+    RegistryStatus status;
+    int dir_fd = reg_open_dir_secure(dir, true, &status, err_buf, err_cap);
+    if (dir_fd < 0) return false;
+    int lock_fd = openat(dir_fd, ".lockfast-registry.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    close(dir_fd);
+    struct stat lock_st;
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    bool locked = lock_fd >= 0 && fstat(lock_fd, &lock_st) == 0 && S_ISREG(lock_st.st_mode) &&
+                  lock_st.st_uid == geteuid() && (lock_st.st_mode & 0077U) == 0U && lock_st.st_nlink == 1;
+    if (locked) {
+        int rc;
+        do { rc = fcntl(lock_fd, F_SETLKW, &lock); } while (rc < 0 && errno == EINTR);
+        locked = rc == 0;
+    }
+    if (!locked) {
+        if (lock_fd >= 0) close(lock_fd);
+        reg_set_err(err_buf, err_cap, "Cannot lock registry safely");
+        return false;
+    }
+    RegistryState *current = calloc(1, sizeof(*current));
+    BjBuf serialized = {0};
+    bool ok = false;
+    if (current) {
+        status = registry_load(path, current, err_buf, err_cap);
+        bool matches = status == REGISTRY_STATUS_NOT_FOUND ? !state->has_fingerprint :
+                       status == REGISTRY_STATUS_OK && state->has_fingerprint &&
+                       sodium_memcmp(current->fingerprint, state->fingerprint, 32) == 0;
+        if (!matches) {
+            reg_set_err(err_buf, err_cap, "Registry changed or is unavailable; reload before retrying");
+        } else if (reg_serialize_json(state, &serialized) &&
+                   registry_write_locked(path, state, err_buf, err_cap)) {
+            crypto_generichash(state->fingerprint, 32, (const uint8_t *)serialized.data, serialized.len, NULL, 0);
+            state->has_fingerprint = true;
+            ok = true;
+        }
+        registry_free(current);
+        free(current);
+    }
+    bj_buf_free(&serialized);
+    close(lock_fd);
+    return ok;
 }
 
 bool registry_reset_corrupt(const char *path,
@@ -1104,7 +1156,29 @@ bool registry_enroll_vault(RegistryState *s,
     }
 
     char use_uuid[REGISTRY_UUID_CAP];
-    if (opt_uuid && opt_uuid[0] != '\0') {
+    uint8_t stored_uuid[16];
+    bool has_uuid = false;
+    struct stat vault_st;
+    if (lstat(canon, &vault_st) == 0) {
+        sqlite3 *probe = NULL;
+        if (!S_ISREG(vault_st.st_mode) || !db_open(canon, &probe)) {
+            reg_set_err(err_buf, err_cap, "Cannot enroll unsafe or invalid vault");
+            return false;
+        }
+        bool valid = db_ext_get_schema_version(probe, NULL, stored_uuid, &has_uuid);
+        db_close(probe);
+        if (!valid) return false;
+    } else if (errno != ENOENT) {
+        reg_set_err(err_buf, err_cap, "Cannot inspect vault path");
+        return false;
+    }
+    if (has_uuid) {
+        model_uuid_format(stored_uuid, use_uuid);
+        if (opt_uuid && opt_uuid[0] && strcmp(opt_uuid, use_uuid)) {
+            reg_set_err(err_buf, err_cap, "Enrolled UUID must match vault identity");
+            return false;
+        }
+    } else if (opt_uuid && opt_uuid[0] != '\0') {
         if (!reg_valid_uuid_str(opt_uuid)) {
             reg_set_err(err_buf, err_cap, "Invalid vault UUID");
             return false;
@@ -1187,7 +1261,7 @@ bool registry_remove_vault(RegistryState *s,
         for (size_t k = 0U; k < col->vault_count; k++) {
             if (strcmp(col->vault_uuids[k], uuid) != 0) {
                 if (w != k) {
-                    snprintf(col->vault_uuids[w], REGISTRY_UUID_CAP, "%s", col->vault_uuids[k]);
+                    memmove(col->vault_uuids[w], col->vault_uuids[k], REGISTRY_UUID_CAP);
                 }
                 w++;
             }
@@ -1481,12 +1555,8 @@ static bool insert_reencrypted_copy(LockfastSession *src,
     int64_t src_id = 0;
     ServiceStatus resolve_st = SVC_OK;
     if (!service_resolve_item_id(src, it->src_uuid, &src_id, &resolve_st, err_buf, err_cap)) {
-        if (it->src_entry_id > 0) {
-            src_id = it->src_entry_id;
-        } else {
-            if (out_status) *out_status = resolve_st;
-            return false;
-        }
+        if (out_status) *out_status = resolve_st;
+        return false;
     }
 
     ServiceItemDetail detail;
@@ -1558,52 +1628,98 @@ static bool insert_reencrypted_copy(LockfastSession *src,
     return ok;
 }
 
-static bool purge_source_entry(LockfastSession *src,
-                               const char *src_uuid,
-                               int64_t fallback_id,
-                               bool *out_deleted,
-                               char *err_buf,
-                               size_t err_cap) {
-    if (out_deleted) *out_deleted = false;
-    int64_t resolved = 0;
-    ServiceStatus rst = SVC_OK;
-    if (!service_resolve_item_id(src, src_uuid, &resolved, &rst, NULL, 0U)) {
-        if (rst == SVC_NOT_FOUND) {
-            return true; /* Already deleted before crash */
+static bool transfer_details_equal(const ServiceItemDetail *a, const ServiceItemDetail *b) {
+    const VaultEntry *x = &a->entry, *y = &b->entry;
+    if (strcmp(a->created_at, b->created_at) || strcmp(x->title, y->title) ||
+        strcmp(x->username, y->username) || strcmp(x->url, y->url) ||
+        strcmp(x->folder, y->folder) || strcmp(x->collection, y->collection) ||
+        strcmp(x->password, y->password) || strcmp(x->notes, y->notes) ||
+        strcmp(x->totp, y->totp) || x->passkey.present != y->passkey.present ||
+        strcmp(a->ext_meta_json ? a->ext_meta_json : "{}", b->ext_meta_json ? b->ext_meta_json : "{}") ||
+        strcmp(a->ext_sec_json ? a->ext_sec_json : "{}", b->ext_sec_json ? b->ext_sec_json : "{}")) return false;
+    if (x->passkey.present) {
+        for (size_t i = 0; i < VAULT_PASSKEY_FIELD_COUNT; i++) {
+            size_t offset, cap;
+            if (!vault_passkey_field_meta(i, &offset, &cap) ||
+                strcmp((const char *)&x->passkey + offset, (const char *)&y->passkey + offset)) return false;
         }
-        if (fallback_id <= 0) return false;
-        resolved = fallback_id;
     }
+    return true;
+}
 
-    uint8_t src_raw[16];
-    if (model_uuid_parse(src_uuid, src_raw)) {
-        sqlite3_stmt *lcheck = NULL;
-        if (sqlite3_prepare_v2(src->db,
-                               "SELECT name FROM sqlite_master WHERE type='table' AND name='entry_links';",
-                               -1, &lcheck, NULL) == SQLITE_OK) {
-            if (sqlite3_step(lcheck) == SQLITE_ROW) {
-                sqlite3_stmt *ldel = NULL;
-                if (sqlite3_prepare_v2(src->db,
-                                       "DELETE FROM entry_links WHERE src_uuid = ? OR dst_uuid = ?;",
-                                       -1, &ldel, NULL) == SQLITE_OK) {
-                    (void)sqlite3_bind_blob(ldel, 1, src_raw, 16, SQLITE_STATIC);
-                    (void)sqlite3_bind_blob(ldel, 2, src_raw, 16, SQLITE_STATIC);
-                    (void)sqlite3_step(ldel);
-                    sqlite3_finalize(ldel);
-                }
-            }
-            sqlite3_finalize(lcheck);
-        }
-        crypto_wipe(src_raw, sizeof(src_raw));
-    }
+static bool remove_source_links(sqlite3 *db, const char *uuid) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name='entry_links'",
+                         -1, &stmt, NULL) != SQLITE_OK) return false;
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    if (rc == SQLITE_DONE) return true;
+    if (rc != SQLITE_ROW) return false;
+    uint8_t raw[16];
+    if (!model_uuid_parse(uuid, raw)) return false;
+    bool ok = sqlite3_prepare_v2(db, "DELETE FROM entry_links WHERE src_uuid=? OR dst_uuid=?",
+                                 -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 1, raw, 16, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_blob(stmt, 2, raw, 16, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    return ok;
+}
 
-    bool del = false;
-    if (!db_delete_entry(src->db, resolved, &del)) {
-        reg_set_err(err_buf, err_cap, "Failed purging moved item from source vault");
+/* Hold both databases against writers until comparison and source commit finish.
+ * A persisted VERIFIED marker is only a recovery hint: always re-read destination. */
+static bool verify_transfer_item(LockfastSession *src, LockfastSession *dst,
+                                 const RegistryJournalItem *item, bool remove_source,
+                                 bool *deleted, ServiceStatus *status, char *err, size_t err_cap) {
+    *deleted = false;
+    if (status) *status = SVC_ERR;
+    if (sqlite3_exec(src->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) return false;
+    if (sqlite3_exec(dst->db, "BEGIN IMMEDIATE", NULL, NULL, NULL) != SQLITE_OK) {
+        (void)sqlite3_exec(src->db, "ROLLBACK", NULL, NULL, NULL);
         return false;
     }
-    if (out_deleted) *out_deleted = del;
-    return true;
+    ServiceItemDetail source = {0}, destination = {0};
+    int64_t src_id = 0, dst_id = 0;
+    ServiceStatus src_status = SVC_OK;
+    bool found = service_resolve_item_id(src, item->src_uuid, &src_id, &src_status, err, err_cap);
+    bool ok = service_resolve_item_id(dst, item->dst_uuid, &dst_id, status, err, err_cap) &&
+              service_get_item(dst, dst_id, &destination, status, err, err_cap);
+    if (ok && found) {
+        ok = service_get_item(src, src_id, &source, status, err, err_cap);
+        if (ok && !transfer_details_equal(&source, &destination)) {
+            if (status) *status = SVC_CONFLICT;
+            reg_set_err(err, err_cap, "Transfer contents changed; source preserved for reconciliation");
+            ok = false;
+        }
+        if (ok && remove_source)
+            ok = remove_source_links(src->db, item->src_uuid) && db_delete_entry(src->db, src_id, deleted);
+    } else if (!found && (src_status != SVC_NOT_FOUND || item->step < REGISTRY_XFER_STEP_VERIFIED)) {
+        if (status) *status = src_status;
+        ok = false;
+    }
+    service_detail_free(&source);
+    service_detail_free(&destination);
+    if (ok) ok = sqlite3_exec(src->db, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+    if (!ok) {
+        (void)sqlite3_exec(src->db, "ROLLBACK", NULL, NULL, NULL);
+        if (status && *status == SVC_OK) *status = SVC_ERR;
+    } else if (status) {
+        *status = SVC_OK;
+    }
+    (void)sqlite3_exec(dst->db, "ROLLBACK", NULL, NULL, NULL);
+    return ok;
+}
+
+static bool session_matches_enrollment(const RegistryState *reg, const char *uuid, LockfastSession *session) {
+    const RegistryVault *vault = registry_find_vault_by_uuid(reg, uuid);
+    const char *path = sqlite3_db_filename(session->db, "main");
+    char canonical[REGISTRY_PATH_MAX];
+    uint8_t stored_uuid[16], expected_uuid[16];
+    bool has_uuid = false;
+    return vault && path && registry_canonical_path(path, canonical, sizeof(canonical), NULL, 0) &&
+           strcmp(canonical, vault->path) == 0 &&
+           db_ext_get_schema_version(session->db, NULL, stored_uuid, &has_uuid) &&
+           (!has_uuid || (model_uuid_parse(uuid, expected_uuid) && sodium_memcmp(stored_uuid, expected_uuid, 16) == 0));
 }
 
 bool registry_execute_transfer(RegistryState *reg,
@@ -1639,6 +1755,13 @@ bool registry_execute_transfer(RegistryState *reg,
     if (!op) {
         if (out_status) *out_status = SVC_NOT_FOUND;
         reg_set_err(err_buf, err_cap, "Transfer journal operation not found");
+        return false;
+    }
+    if (!sqlite3_get_autocommit(src->db) || !sqlite3_get_autocommit(dst->db) ||
+        !session_matches_enrollment(reg, op->src_vault_uuid, src) ||
+        !session_matches_enrollment(reg, op->dst_vault_uuid, dst)) {
+        if (out_status) *out_status = SVC_CONFLICT;
+        reg_set_err(err_buf, err_cap, "Transfer vault identity mismatch or active transaction");
         return false;
     }
     if (out_res) out_res->total_items = op->item_count;
@@ -1694,13 +1817,8 @@ bool registry_execute_transfer(RegistryState *reg,
                 }
             }
 
-            /* Verify committed destination item decrypts cleanly under destination DEK */
-            ServiceItemDetail verify;
-            memset(&verify, 0, sizeof(verify));
-            if (!service_get_item(dst, it->dst_entry_id, &verify, out_status, err_buf, err_cap)) {
-                return false;
-            }
-            service_detail_free(&verify);
+            bool deleted = false;
+            if (!verify_transfer_item(src, dst, it, false, &deleted, out_status, err_buf, err_cap)) return false;
 
             it->step = REGISTRY_XFER_STEP_VERIFIED;
             if (!registry_save(reg_path, reg, err_buf, err_cap)) {
@@ -1716,14 +1834,10 @@ bool registry_execute_transfer(RegistryState *reg,
         }
 
         if (it->step == REGISTRY_XFER_STEP_VERIFIED) {
-            if (strcmp(op->kind, "move") == 0) {
-                bool deleted = false;
-                if (!purge_source_entry(src, it->src_uuid, it->src_entry_id, &deleted, err_buf, err_cap)) {
-                    if (out_status) *out_status = SVC_ERR;
-                    return false;
-                }
-                if (deleted && out_res) out_res->deleted_source_items++;
-            }
+            bool deleted = false;
+            if (!verify_transfer_item(src, dst, it, strcmp(op->kind, "move") == 0,
+                                      &deleted, out_status, err_buf, err_cap)) return false;
+            if (deleted && out_res) out_res->deleted_source_items++;
             it->step = REGISTRY_XFER_STEP_COMPLETED;
             if (!registry_save(reg_path, reg, err_buf, err_cap)) {
                 if (out_status) *out_status = SVC_ERR;

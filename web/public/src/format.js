@@ -212,3 +212,159 @@ export function normalizeUrlInput(raw) {
   }
   return trimmed;
 }
+
+function appendInlineMarkdown(parent, text) {
+  const src = String(text || '');
+  const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\[[^\]\n]+\]\([^)\s]+\))/g;
+  let lastIdx = 0;
+  for (const m of src.matchAll(tokenRe)) {
+    const idx = m.index ?? 0;
+    if (idx > lastIdx) {
+      parent.appendChild(document.createTextNode(src.slice(lastIdx, idx)));
+    }
+    const tok = m[0];
+    if (tok.startsWith('`') && tok.endsWith('`')) {
+      parent.appendChild(el('code', { textContent: tok.slice(1, -1) }));
+    } else if (tok.startsWith('**') && tok.endsWith('**')) {
+      parent.appendChild(el('strong', { textContent: tok.slice(2, -2) }));
+    } else if (tok.startsWith('*') && tok.endsWith('*')) {
+      parent.appendChild(el('em', { textContent: tok.slice(1, -1) }));
+    } else if (tok.startsWith('[')) {
+      const mid = tok.indexOf('](');
+      const label = mid > 1 ? tok.slice(1, mid) : tok;
+      const hrefRaw = mid > 1 ? tok.slice(mid + 2, -1) : '';
+      let parsed = null;
+      try {
+        const u = new URL(hrefRaw);
+        if (u.protocol === 'https:' || u.protocol === 'http:') parsed = u;
+      } catch {}
+      if (parsed) {
+        parent.appendChild(
+          el('a', {
+            href: parsed.href,
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            textContent: label,
+          })
+        );
+      } else {
+        parent.appendChild(document.createTextNode(tok));
+      }
+    }
+    lastIdx = idx + tok.length;
+  }
+  if (lastIdx < src.length) {
+    parent.appendChild(document.createTextNode(src.slice(lastIdx)));
+  }
+}
+
+/**
+ * Offline, zero-innerHTML CSP-safe Markdown DOM renderer for encrypted notes.
+ */
+export function renderSafeMarkdown(container, rawText) {
+  if (!container) return;
+  const text = String(rawText || '').replace(/\r\n?/g, '\n');
+  if (!text.trim()) {
+    container.replaceChildren(el('p', { className: 'muted', textContent: '(empty)' }));
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  const lines = text.split('\n');
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    if (line.trimStart().startsWith('```')) {
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !lines[i].trimStart().startsWith('```')) {
+        codeLines.push(lines[i]);
+        i++;
+      }
+      if (i < lines.length) i++;
+      frag.appendChild(el('pre', null, el('code', { textContent: codeLines.join('\n') })));
+      continue;
+    }
+
+    if (/^\s*(?:---|\*\*\*|___)\s*$/.test(line)) {
+      frag.appendChild(el('hr'));
+      i++;
+      continue;
+    }
+
+    const hMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const tag = `h${Math.min(4, hMatch[1].length)}`;
+      const h = el(tag);
+      appendInlineMarkdown(h, hMatch[2].trim());
+      frag.appendChild(h);
+      i++;
+      continue;
+    }
+
+    if (line.trimStart().startsWith('>')) {
+      const bqLines = [];
+      while (i < lines.length && lines[i].trimStart().startsWith('>')) {
+        bqLines.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      const bq = el('blockquote');
+      appendInlineMarkdown(bq, bqLines.join(' '));
+      frag.appendChild(bq);
+      continue;
+    }
+
+    if (/^\s*[-*+]\s+/.test(line)) {
+      const ul = el('ul');
+      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
+        const li = el('li');
+        appendInlineMarkdown(li, lines[i].replace(/^\s*[-*+]\s+/, ''));
+        ul.appendChild(li);
+        i++;
+      }
+      frag.appendChild(ul);
+      continue;
+    }
+
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = el('ol');
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = el('li');
+        appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ''));
+        ol.appendChild(li);
+        i++;
+      }
+      frag.appendChild(ol);
+      continue;
+    }
+
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !lines[i].trimStart().startsWith('```') &&
+      !/^\s*(?:---|\*\*\*|___)\s*$/.test(lines[i]) &&
+      !/^#{1,4}\s+/.test(lines[i]) &&
+      !lines[i].trimStart().startsWith('>') &&
+      !/^\s*[-*+]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    const p = el('p');
+    paraLines.forEach((pl, idx) => {
+      if (idx > 0) p.appendChild(el('br'));
+      appendInlineMarkdown(p, pl);
+    });
+    frag.appendChild(p);
+  }
+
+  container.replaceChildren(frag);
+}

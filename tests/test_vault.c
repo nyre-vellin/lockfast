@@ -8,6 +8,7 @@
 #include "model.h"
 #include "pgp_sym.h"
 #include "proton_crypto.h"
+#include "registry.h"
 #include "runtime.h"
 #include "sandbox.h"
 #include "service.h"
@@ -4315,6 +4316,305 @@ static void test_p3_canonical_model_service_and_v4_migration(void) {
     printf("PASS: test_p3_canonical_model_service_and_v4_migration\n");
 }
 
+static void test_p4_registry_collections_and_crash_journal(void) {
+    char dir[] = "/tmp/lf_p4_XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    ASSERT_TRUE(chmod(dir, 0700) == 0);
+
+    char reg_path[256];
+    char link_path[256];
+    snprintf(reg_path, sizeof(reg_path), "%s/vaults.json", dir);
+    snprintf(link_path, sizeof(link_path), "%s/link_vaults.json", dir);
+
+    char err[256] = {0};
+    RegistryState reg;
+    memset(&reg, 0, sizeof(reg));
+
+    /* 1. Corrupt registry preservation + explicit reset + symlink rejection */
+    {
+        FILE *f = fopen(reg_path, "wb");
+        ASSERT_TRUE(f != NULL);
+        fputs("{corrupt-registry-json", f);
+        fclose(f);
+        ASSERT_TRUE(chmod(reg_path, 0600) == 0);
+        ASSERT_TRUE(symlink(reg_path, link_path) == 0);
+
+        ASSERT_TRUE(registry_load(link_path, &reg, err, sizeof(err)) == REGISTRY_STATUS_UNSAFE);
+        ASSERT_TRUE(registry_load(reg_path, &reg, err, sizeof(err)) == REGISTRY_STATUS_CORRUPT);
+
+        /* Must not overwrite corrupt file implicitly */
+        bool created = false;
+        ASSERT_TRUE(registry_load_or_init(reg_path, &reg, &created, err, sizeof(err)) == REGISTRY_STATUS_CORRUPT);
+        ASSERT_TRUE(!created);
+
+        FILE *chk = fopen(reg_path, "rb");
+        ASSERT_TRUE(chk != NULL);
+        char raw_chk[64] = {0};
+        size_t nr = fread(raw_chk, 1U, sizeof(raw_chk) - 1U, chk);
+        fclose(chk);
+        ASSERT_TRUE(nr > 0U && strcmp(raw_chk, "{corrupt-registry-json") == 0);
+
+        ASSERT_TRUE(registry_reset_corrupt(reg_path, &reg, err, sizeof(err)));
+        ASSERT_TRUE(reg.namespace_count == 1U && strcmp(reg.namespaces[0].kind, "local") == 0);
+        registry_free(&reg);
+        (void)unlink(link_path);
+        (void)unlink(reg_path);
+    }
+
+    /* 2. Init fresh registry, create/rename/delete namespaces & verify 0600 perms */
+    bool created = false;
+    ASSERT_TRUE(registry_load_or_init(reg_path, &reg, &created, err, sizeof(err)) == REGISTRY_STATUS_OK);
+    ASSERT_TRUE(created && reg.namespace_count == 1U);
+    char local_ns[REGISTRY_UUID_CAP];
+    snprintf(local_ns, sizeof(local_ns), "%s", reg.namespaces[0].id);
+
+    char work_ns[REGISTRY_UUID_CAP] = {0};
+    char ent_ns[REGISTRY_UUID_CAP] = {0};
+    ASSERT_TRUE(registry_create_namespace(&reg, "Work Ops", "work", work_ns, err, sizeof(err)));
+    ASSERT_TRUE(registry_create_namespace(&reg, "Corp Cloud", "enterprise", ent_ns, err, sizeof(err)));
+    ASSERT_TRUE(reg.namespace_count == 3U);
+    ASSERT_TRUE(registry_rename_namespace(&reg, work_ns, "Engineering", "work", err, sizeof(err)));
+
+    /* 3. Create >=3 vaults with bound schema UUIDs & encrypted vault_schema_meta */
+    char vp1[256], vp2[256], vp3[256];
+    snprintf(vp1, sizeof(vp1), "%s/v1.db", dir);
+    snprintf(vp2, sizeof(vp2), "%s/v2.db", dir);
+    snprintf(vp3, sizeof(vp3), "%s/v3.db", dir);
+
+    LockfastSession s1, s2, s3;
+    session_init(&s1, 300);
+    session_init(&s2, 300);
+    session_init(&s3, 300);
+    bool f1 = false, f2 = false, f3 = false;
+    ASSERT_TRUE(session_open(&s1, vp1, &f1) && !f1 && session_create(&s1, "PassVaultOne#1"));
+    ASSERT_TRUE(session_open(&s2, vp2, &f2) && !f2 && session_create(&s2, "PassVaultTwo#2"));
+    ASSERT_TRUE(session_open(&s3, vp3, &f3) && !f3 && session_create(&s3, "PassVaultThree#3"));
+
+    ASSERT_TRUE(db_ext_set_vault_meta(s1.db, s1.dek, "{\"displayName\":\"Personal Main SecretLabel\",\"icon\":\"lock\",\"color\":\"#38bdf8\"}"));
+    ASSERT_TRUE(db_ext_set_vault_meta(s2.db, s2.dek, "{\"displayName\":\"Engineering Staging SecretLabel\",\"icon\":\"folder\",\"color\":\"#10b981\"}"));
+    ASSERT_TRUE(db_ext_set_vault_meta(s3.db, s3.dek, "{\"displayName\":\"Corp Archive SecretLabel\",\"icon\":\"shield\",\"color\":\"#f59e0b\"}"));
+
+    uint8_t raw_u1[16], raw_u2[16], raw_u3[16];
+    bool hu1 = false, hu2 = false, hu3 = false;
+    int sv1 = 0, sv2 = 0, sv3 = 0;
+    ASSERT_TRUE(db_ext_get_schema_version(s1.db, &sv1, raw_u1, &hu1) && hu1 && sv1 == DB_EXT_SCHEMA_V4);
+    ASSERT_TRUE(db_ext_get_schema_version(s2.db, &sv2, raw_u2, &hu2) && hu2 && sv2 == DB_EXT_SCHEMA_V4);
+    ASSERT_TRUE(db_ext_get_schema_version(s3.db, &sv3, raw_u3, &hu3) && hu3 && sv3 == DB_EXT_SCHEMA_V4);
+
+    char u1[REGISTRY_UUID_CAP], u2[REGISTRY_UUID_CAP], u3[REGISTRY_UUID_CAP];
+    model_uuid_format(raw_u1, u1);
+    model_uuid_format(raw_u2, u2);
+    model_uuid_format(raw_u3, u3);
+
+    char out_u[REGISTRY_UUID_CAP] = {0};
+    bool added = false;
+    ASSERT_TRUE(registry_enroll_vault(&reg, vp1, u1, local_ns, out_u, &added, err, sizeof(err)) && added);
+    ASSERT_TRUE(registry_enroll_vault(&reg, vp2, u2, work_ns, out_u, &added, err, sizeof(err)) && added);
+    ASSERT_TRUE(registry_enroll_vault(&reg, vp3, u3, ent_ns, out_u, &added, err, sizeof(err)) && added);
+    ASSERT_TRUE(reg.vault_count == 3U);
+
+    /* Reassign Corp Cloud namespace on delete -> u3 moves cleanly into work_ns */
+    ASSERT_TRUE(registry_delete_namespace(&reg, ent_ns, work_ns, err, sizeof(err)));
+    ASSERT_TRUE(reg.namespace_count == 2U);
+    const RegistryVault *rv3 = registry_find_vault_by_uuid(&reg, u3);
+    ASSERT_TRUE(rv3 != NULL && strcmp(rv3->namespace_id, work_ns) == 0);
+
+    /* Concurrent registry snapshots cannot overwrite a successfully persisted update. */
+    RegistryState *other = calloc(1, sizeof(*other));
+    ASSERT_TRUE(other != NULL);
+    ASSERT_TRUE(registry_save(reg_path, &reg, err, sizeof(err)));
+    ASSERT_TRUE(registry_load(reg_path, other, err, sizeof(err)) == REGISTRY_STATUS_OK);
+    ASSERT_TRUE(registry_rename_namespace(other, local_ns, "Concurrent Local", NULL, err, sizeof(err)));
+    ASSERT_TRUE(registry_save(reg_path, other, err, sizeof(err)));
+    ASSERT_TRUE(registry_rename_namespace(&reg, local_ns, "Stale Local", NULL, err, sizeof(err)));
+    ASSERT_TRUE(!registry_save(reg_path, &reg, err, sizeof(err)));
+    registry_free(other);
+    free(other);
+    registry_free(&reg);
+    ASSERT_TRUE(registry_load(reg_path, &reg, err, sizeof(err)) == REGISTRY_STATUS_OK);
+    ASSERT_TRUE(strcmp(registry_find_namespace(&reg, local_ns)->name, "Concurrent Local") == 0);
+
+    /* Overlapping collections + scope persistence across reload */
+    const char *c1_v[2] = {u1, u2};
+    const char *c2_v[2] = {u2, u3};
+    char col1[REGISTRY_UUID_CAP] = {0}, col2[REGISTRY_UUID_CAP] = {0};
+    ASSERT_TRUE(registry_upsert_collection(&reg, NULL, "Daily Ops", "star", c1_v, 2U, col1, err, sizeof(err)));
+    ASSERT_TRUE(registry_upsert_collection(&reg, NULL, "Ops Overlap", "folder", c2_v, 2U, col2, err, sizeof(err)));
+    ASSERT_TRUE(registry_set_selection(&reg, "collection", col1, u1, err, sizeof(err)));
+    ASSERT_TRUE(registry_save(reg_path, &reg, err, sizeof(err)));
+
+    struct stat reg_st;
+    ASSERT_TRUE(stat(reg_path, &reg_st) == 0 && (reg_st.st_mode & 0777) == 0600);
+
+    /* Plaintext minimalism check: encrypted vault displayName/icon/color MUST NOT leak to registry file */
+    FILE *rf = fopen(reg_path, "rb");
+    ASSERT_TRUE(rf != NULL);
+    char reg_buf[16384] = {0};
+    size_t rbytes = fread(reg_buf, 1U, sizeof(reg_buf) - 1U, rf);
+    fclose(rf);
+    ASSERT_TRUE(rbytes > 0U);
+    ASSERT_TRUE(strstr(reg_buf, "Personal Main SecretLabel") == NULL);
+    ASSERT_TRUE(strstr(reg_buf, "Engineering Staging SecretLabel") == NULL);
+    ASSERT_TRUE(strstr(reg_buf, "#38bdf8") == NULL);
+    ASSERT_TRUE(strstr(reg_buf, u1) != NULL && strstr(reg_buf, u2) != NULL && strstr(reg_buf, u3) != NULL);
+
+    registry_free(&reg);
+    memset(&reg, 0, sizeof(reg));
+    ASSERT_TRUE(registry_load(reg_path, &reg, err, sizeof(err)) == REGISTRY_STATUS_OK);
+    ASSERT_TRUE(reg.vault_count == 3U && reg.collection_count == 2U);
+    ASSERT_TRUE(strcmp(reg.selection.type, "collection") == 0 && strcmp(reg.selection.target_id, col1) == 0);
+    ASSERT_TRUE(registry_vault_in_scope(&reg, u1) && registry_vault_in_scope(&reg, u2) && !registry_vault_in_scope(&reg, u3));
+    ASSERT_TRUE(registry_set_selection(&reg, "all", "", u1, err, sizeof(err)));
+    ASSERT_TRUE(registry_vault_in_scope(&reg, u3));
+
+    /* 4. Populate s1 with 2 rich items and test crash-resumable copy + move journal */
+    ServiceItemInput in1, in2;
+    memset(&in1, 0, sizeof(in1));
+    memset(&in2, 0, sizeof(in2));
+    in1.has_title = true;    in1.title = "P4 Transfer Item 1";
+    in1.has_username = true; in1.username = "u1@example.com";
+    in1.has_password = true; in1.password = "SecretCopyOne!99";
+    in1.ext_meta_patch = "{\"category\":\"login\",\"tags\":[\"p4/xfer\",\"ops\"]}";
+    in2.has_title = true;    in2.title = "P4 Transfer Item 2";
+    in2.has_username = true; in2.username = "key_id_2";
+    in2.has_password = true; in2.password = "SecretCopyTwo!88";
+    in2.has_notes = true;    in2.notes = "Carry notes accurately";
+    in2.ext_meta_patch = "{\"category\":\"api\",\"tags\":[\"p4/xfer\"]}";
+
+    int64_t id1 = 0, id2 = 0;
+    ServiceStatus st = SVC_OK;
+    ASSERT_TRUE(service_save_item(&s1, 0, NULL, &in1, &id1, NULL, 0U, &st, err, sizeof(err)));
+    ASSERT_TRUE(service_save_item(&s1, 0, NULL, &in2, &id2, NULL, 0U, &st, err, sizeof(err)));
+
+    ServiceItemDetail det1, det2;
+    ASSERT_TRUE(service_get_item(&s1, id1, &det1, &st, err, sizeof(err)));
+    ASSERT_TRUE(service_get_item(&s1, id2, &det2, &st, err, sizeof(err)));
+
+    int64_t copy_ids[2] = {id1, id2};
+    const char *copy_uuids[2] = {det1.uuid_hex, det2.uuid_hex};
+    char op_copy[REGISTRY_UUID_CAP] = {0};
+    ASSERT_TRUE(registry_journal_begin(&reg, "copy", u1, u2, copy_ids, copy_uuids, 2U, op_copy, err, sizeof(err)));
+    ASSERT_TRUE(registry_save(reg_path, &reg, err, sizeof(err)));
+
+    /* Fault step 1 on item 0: stop after destination insert, before COPIED marker */
+    RegistryTransferResult xres;
+    memset(&xres, 0, sizeof(xres));
+    ASSERT_TRUE(!registry_execute_transfer(&reg, reg_path, op_copy, &s1, &s2, 1, &xres, &st, err, sizeof(err)));
+    ASSERT_TRUE(st == SVC_ERR && xres.interrupted_by_fault && reg.journal_count == 1U);
+
+    /* Reload from disk & fault step 2 on next unfinished item */
+    registry_free(&reg);
+    memset(&reg, 0, sizeof(reg));
+    ASSERT_TRUE(registry_load(reg_path, &reg, err, sizeof(err)) == REGISTRY_STATUS_OK);
+    ASSERT_TRUE(reg.journal_count == 1U);
+    ASSERT_TRUE(!registry_execute_transfer(&reg, reg_path, op_copy, &s1, &s2, 2, &xres, &st, err, sizeof(err)));
+    ASSERT_TRUE(st == SVC_ERR && xres.interrupted_by_fault);
+
+    /* Resume to completion with fault_stop_step = 0 -> must deduplicate step-1 write and finish with exact 2 copies */
+    ASSERT_TRUE(registry_execute_transfer(&reg, reg_path, op_copy, &s1, &s2, 0, &xres, &st, err, sizeof(err)));
+    ASSERT_TRUE(!xres.interrupted_by_fault && xres.completed_items == 2U && xres.deleted_source_items == 0U);
+    ASSERT_TRUE(reg.journal_count == 0U);
+
+    ServiceItemSummary *sum_s2 = NULL;
+    size_t cnt_s2 = 0U;
+    ASSERT_TRUE(service_list_items(&s2, NULL, &sum_s2, &cnt_s2, &st, err, sizeof(err)));
+    ASSERT_TRUE(cnt_s2 == 2U);
+    service_list_free(sum_s2, cnt_s2);
+
+    /* Crash-resumable move u1 -> u3 with fault step 3 (verified in dst, source NOT deleted yet) */
+    char op_move[REGISTRY_UUID_CAP] = {0};
+    ASSERT_TRUE(registry_journal_begin(&reg, "move", u1, u3, copy_ids, copy_uuids, 2U, op_move, err, sizeof(err)));
+    ASSERT_TRUE(registry_save(reg_path, &reg, err, sizeof(err)));
+    ASSERT_TRUE(!registry_execute_transfer(&reg, reg_path, op_move, &s1, &s3, 3, &xres, &st, err, sizeof(err)));
+    ASSERT_TRUE(st == SVC_ERR && xres.interrupted_by_fault && reg.journal_count == 1U);
+
+    ServiceItemSummary *sum_s1 = NULL;
+    size_t cnt_s1 = 0U;
+    ASSERT_TRUE(service_list_items(&s1, NULL, &sum_s1, &cnt_s1, &st, err, sizeof(err)));
+    ASSERT_TRUE(cnt_s1 == 2U); /* Source preserved on crash before delete! */
+    service_list_free(sum_s1, cnt_s1);
+
+    /* Resume move after reload -> completes purge cleanly */
+    registry_free(&reg);
+    memset(&reg, 0, sizeof(reg));
+    ASSERT_TRUE(registry_load(reg_path, &reg, err, sizeof(err)) == REGISTRY_STATUS_OK);
+    ServiceItemDetail moved_probe;
+    /* VERIFIED is not permission to delete changed data or trust a different session. */
+    ASSERT_TRUE(!registry_execute_transfer(&reg, reg_path, op_move, &s2, &s3, 0, &xres, &st, err, sizeof(err)));
+    ASSERT_TRUE(st == SVC_CONFLICT);
+    ASSERT_TRUE(sqlite3_exec(s3.db, "PRAGMA query_only=ON", NULL, NULL, NULL) == SQLITE_OK);
+    ASSERT_TRUE(!registry_execute_transfer(&reg, reg_path, op_move, &s1, &s3, 0, &xres, &st, err, sizeof(err)));
+    ASSERT_TRUE(st == SVC_ERR);
+    ASSERT_TRUE(sqlite3_exec(s3.db, "PRAGMA query_only=OFF", NULL, NULL, NULL) == SQLITE_OK);
+    RegistryJournalOp *pending_move = registry_journal_find(&reg, op_move);
+    ASSERT_TRUE(pending_move != NULL);
+    ServiceItemDetail saved_destination;
+    ASSERT_TRUE(service_get_item(&s3, pending_move->items[0].dst_entry_id, &saved_destination, &st, err, sizeof(err)));
+    VaultEntry modified = saved_destination.entry;
+    snprintf(modified.notes, sizeof(modified.notes), "Concurrent destination edit");
+    bool updated = false;
+    ASSERT_TRUE(db_update_entry(s3.db, s3.dek, &modified, &updated) && updated);
+    ASSERT_TRUE(!registry_execute_transfer(&reg, reg_path, op_move, &s1, &s3, 0, &xres, &st, err, sizeof(err)));
+    ASSERT_TRUE(st == SVC_CONFLICT);
+    ASSERT_TRUE(db_update_entry(s3.db, s3.dek, &saved_destination.entry, &updated) && updated);
+    modified = det1.entry;
+    snprintf(modified.notes, sizeof(modified.notes), "Concurrent source edit");
+    ASSERT_TRUE(db_update_entry(s1.db, s1.dek, &modified, &updated) && updated);
+    ASSERT_TRUE(!registry_execute_transfer(&reg, reg_path, op_move, &s1, &s3, 0, &xres, &st, err, sizeof(err)));
+    ASSERT_TRUE(st == SVC_CONFLICT);
+    ASSERT_TRUE(db_update_entry(s1.db, s1.dek, &det1.entry, &updated) && updated);
+    bool deleted = false;
+    ASSERT_TRUE(db_delete_entry(s3.db, saved_destination.entry.id, &deleted) && deleted);
+    ASSERT_TRUE(!registry_execute_transfer(&reg, reg_path, op_move, &s1, &s3, 0, &xres, &st, err, sizeof(err)));
+    ASSERT_TRUE(service_get_item(&s1, id1, &moved_probe, &st, err, sizeof(err)));
+    service_detail_free(&moved_probe);
+    uint8_t restored_dst_uuid[16];
+    ASSERT_TRUE(model_uuid_parse(saved_destination.uuid_hex, restored_dst_uuid));
+    int64_t restored_dst_id = 0;
+    ASSERT_TRUE(db_insert_entry_with_identity(s3.db, s3.dek, &saved_destination.entry, restored_dst_uuid,
+                                             saved_destination.created_at, &restored_dst_id));
+    ASSERT_TRUE(db_ext_set_entry(s3.db, s3.dek, restored_dst_id, saved_destination.ext_meta_json,
+                                 saved_destination.ext_sec_json));
+    service_detail_free(&saved_destination);
+    crypto_wipe(&modified, sizeof(modified));
+    ASSERT_TRUE(registry_execute_transfer(&reg, reg_path, op_move, &s1, &s3, 0, &xres, &st, err, sizeof(err)));
+    ASSERT_TRUE(!xres.interrupted_by_fault && xres.completed_items == 2U && xres.deleted_source_items == 2U);
+    ASSERT_TRUE(reg.journal_count == 0U);
+
+    ASSERT_TRUE(service_list_items(&s1, NULL, &sum_s1, &cnt_s1, &st, err, sizeof(err)));
+    ASSERT_TRUE(cnt_s1 == 0U);
+    service_list_free(sum_s1, cnt_s1);
+
+    ServiceItemSummary *sum_s3 = NULL;
+    size_t cnt_s3 = 0U;
+    ASSERT_TRUE(service_list_items(&s3, NULL, &sum_s3, &cnt_s3, &st, err, sizeof(err)));
+    ASSERT_TRUE(cnt_s3 == 2U);
+    ServiceItemDetail moved_det;
+    ASSERT_TRUE(service_get_item(&s3, sum_s3[0].base.id, &moved_det, &st, err, sizeof(err)));
+    ASSERT_TRUE(strcmp(moved_det.entry.password, "SecretCopyOne!99") == 0 ||
+                strcmp(moved_det.entry.password, "SecretCopyTwo!88") == 0);
+    service_detail_free(&moved_det);
+    service_list_free(sum_s3, cnt_s3);
+
+    service_detail_free(&det1);
+    service_detail_free(&det2);
+    registry_free(&reg);
+    session_lock(&s1);
+    session_lock(&s2);
+    session_lock(&s3);
+
+    const char *dbs[3] = {vp1, vp2, vp3};
+    for (size_t i = 0; i < 3; i++) {
+        (void)unlink(dbs[i]);
+        char aux[280];
+        snprintf(aux, sizeof(aux), "%s-wal", dbs[i]); (void)unlink(aux);
+        snprintf(aux, sizeof(aux), "%s-shm", dbs[i]); (void)unlink(aux);
+    }
+    (void)unlink(reg_path);
+    (void)rmdir(dir);
+    printf("PASS: test_p4_registry_collections_and_crash_journal\n");
+}
+
 int main(void) {
     ASSERT_TRUE(crypto_init());
     test_kdf_bounds();
@@ -4339,6 +4639,7 @@ int main(void) {
     test_p1_commit_failure_and_full_bk4_matrix();
     test_p2_clipboard_security();
     test_p3_canonical_model_service_and_v4_migration();
+    test_p4_registry_collections_and_crash_journal();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

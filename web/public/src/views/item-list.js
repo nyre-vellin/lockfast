@@ -13,13 +13,14 @@ function entrySubtitle(entry, categoryMeta) {
   return categoryMeta.label;
 }
 
-function buildEntryRow(entry, { selectedId, selectedIds, auditInfo, activeNav, handlers }) {
-  const isSelected = selectedId === entry.id;
-  const isChecked = selectedIds.has(entry.id);
+function buildEntryRow(entry, { selectedKey, selectedIds, auditInfo, activeNav, showVaultBadge, handlers }) {
+  const k = handlers.keyFor(entry);
+  const isSelected = selectedKey != null && selectedKey === k;
+  const isChecked = selectedIds.has(k);
   const type = inferEntryType(entry);
   const catMeta = getCategoryMeta(type);
-  const hasTotp = Boolean(auditInfo?.hasTotp);
-  const hasPasskey = Boolean(auditInfo?.hasPasskey);
+  const hasTotp = Boolean(auditInfo?.hasTotp ?? entry.hasTotp);
+  const hasPasskey = Boolean(auditInfo?.hasPasskey ?? entry.hasPasskey);
   const isWeakOrReused =
     activeNav !== 'trash' &&
     activeNav !== 'archive' &&
@@ -51,15 +52,15 @@ function buildEntryRow(entry, { selectedId, selectedIds, auditInfo, activeNav, h
       className: `entry-row${isSelected ? ' active' : ''}${isChecked ? ' is-checked' : ''}`,
       role: 'option',
       tabindex: isSelected ? '0' : '-1',
-      dataset: { id: String(entry.id) },
+      dataset: { key: k, id: String(entry.id), vaultUuid: entry.vaultUuid || '' },
       'aria-selected': isSelected ? 'true' : 'false',
       onClick: (e) => {
         if (e.shiftKey || e.ctrlKey || e.metaKey) {
           e.preventDefault();
-          handlers.onToggleCheck?.(entry.id, e);
+          handlers.onToggleCheck?.(k, entry, e);
           return;
         }
-        handlers.onSelect(entry.id);
+        handlers.onSelect(entry);
       },
       onContextmenu: (e) => {
         e.preventDefault();
@@ -76,7 +77,7 @@ function buildEntryRow(entry, { selectedId, selectedIds, auditInfo, activeNav, h
         title: 'Select item',
         onClick: (e) => {
           e.stopPropagation();
-          handlers.onToggleCheck?.(entry.id, e);
+          handlers.onToggleCheck?.(k, entry, e);
         },
       },
       isChecked ? icon('check', 'ico ico-xs') : null
@@ -89,7 +90,8 @@ function buildEntryRow(entry, { selectedId, selectedIds, auditInfo, activeNav, h
         'div',
         { className: 'entry-row-top' },
         el('span', { className: 'entry-row-title', textContent: entry.title || 'Untitled Item' }),
-        type !== 'login' ? el('span', { className: 'row-cat-pill', textContent: catMeta.label }) : null
+        type !== 'login' ? el('span', { className: 'row-cat-pill', textContent: catMeta.label }) : null,
+        showVaultBadge && entry.vaultName ? el('span', { className: 'row-vault-pill', textContent: entry.vaultName }) : null
       ),
       el('div', { className: 'entry-row-sub', textContent: entrySubtitle(entry, catMeta) })
     ),
@@ -104,7 +106,7 @@ function buildEntryRow(entry, { selectedId, selectedIds, auditInfo, activeNav, h
         title: 'Copy primary credential',
         onClick: (e) => {
           e.stopPropagation();
-          handlers.onQuickCopy(entry.id);
+          handlers.onQuickCopy(entry);
         },
       },
       icon('copy', 'ico ico-xs')
@@ -235,11 +237,13 @@ export function renderBulkActionBar({
   selectedIds,
   filteredEntries,
   activeNav,
+  keyFor,
   onSelectAll,
   onClearSelection,
   onBulkAction,
 }) {
   if (!container) return;
+  const handlersKey = keyFor || ((e) => (e.vaultUuid ? `${e.vaultUuid}:${e.id}` : String(e.id)));
   const count = selectedIds.size;
   if (count === 0) {
     container.hidden = true;
@@ -247,7 +251,7 @@ export function renderBulkActionBar({
     return;
   }
   container.hidden = false;
-  const allSelected = filteredEntries.length > 0 && filteredEntries.every((e) => selectedIds.has(e.id));
+  const allSelected = filteredEntries.length > 0 && filteredEntries.every((e) => selectedIds.has(handlersKey(e)));
 
   const actions = [];
   if (activeNav === 'trash') {
@@ -267,6 +271,7 @@ export function renderBulkActionBar({
         },
         activeNav === 'archive' ? 'Unarchive' : 'Archive'
       ),
+      el('button', { type: 'button', className: 'btn btn-secondary btn-xs', onClick: () => onBulkAction('transfer') }, 'Copy / Move…'),
       el('button', { type: 'button', className: 'btn btn-danger btn-xs', onClick: () => onBulkAction('trash') }, 'Trash')
     );
   }
@@ -306,12 +311,16 @@ export function renderItemList({
   entries,
   totalVaultCount,
   selectedId,
+  selectedKey = null,
   selectedIds = new Set(),
   activeNav,
   searchQuery,
   auditCache,
+  showVaultBadge = false,
   handlers,
 }) {
+  const keyFor = handlers.keyFor || ((e) => (e.vaultUuid ? `${e.vaultUuid}:${e.id}` : String(e.id)));
+  const useSelectedKey = selectedKey ?? (selectedId != null ? String(selectedId) : null);
   const myRender = ++chunkRenderId;
   clear(container);
 
@@ -361,11 +370,12 @@ export function renderItemList({
   }
 
   const rowOpts = (entry) => ({
-    selectedId,
+    selectedKey: useSelectedKey,
     selectedIds,
-    auditInfo: auditCache?.get(entry.id) || null,
+    auditInfo: auditCache?.get(keyFor(entry)) || auditCache?.get(entry.id) || null,
     activeNav,
-    handlers,
+    showVaultBadge,
+    handlers: { ...handlers, keyFor },
   });
 
   const FIRST_BATCH = 80;
@@ -396,7 +406,7 @@ export function renderItemList({
   }
 }
 
-export function syncSelectedRow(container, selectedId) {
+export function syncSelectedRow(container, selectedKeyOrId) {
   if (!container) return;
   const prev = container.querySelector('.entry-row.active');
   if (prev) {
@@ -404,8 +414,11 @@ export function syncSelectedRow(container, selectedId) {
     prev.setAttribute('aria-selected', 'false');
     prev.setAttribute('tabindex', '-1');
   }
-  if (selectedId != null) {
-    const next = container.querySelector(`.entry-row[data-id="${selectedId}"]`);
+  if (selectedKeyOrId != null) {
+    const sk = String(selectedKeyOrId);
+    const next =
+      container.querySelector(`.entry-row[data-key="${CSS.escape(sk)}"]`) ||
+      container.querySelector(`.entry-row[data-id="${CSS.escape(sk)}"]`);
     if (next) {
       next.classList.add('active');
       next.setAttribute('aria-selected', 'true');

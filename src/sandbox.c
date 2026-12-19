@@ -251,10 +251,10 @@ SandboxResult lockfast_sandbox_apply_agent(const char *sock_dir) {
     return enforce_ruleset(ruleset_fd);
 }
 
-SandboxResult lockfast_sandbox_apply_client(const char *vault_dir,
-                                         const char *agent_sock_dir,
-                                         const char *extra_ro_dir,
-                                         const char *extra_rw_dir) {
+SandboxResult lockfast_sandbox_apply_client_multi(const char *const *rw_dirs,
+                                               size_t rw_count,
+                                               const char *agent_sock_dir,
+                                               const char *extra_ro_dir) {
     if (lockfast_sandbox_disabled_by_env()) {
         return SANDBOX_DISABLED;
     }
@@ -275,17 +275,16 @@ SandboxResult lockfast_sandbox_apply_client(const char *vault_dir,
         LANDLOCK_ACCESS_FS_READ_DIR;
 
     bool ok = true;
-    if (vault_dir && vault_dir[0] != '\0') {
-        ok = ok && add_path_rule(ruleset_fd, vault_dir, rw_rights, handled, false);
+    for (size_t i = 0U; i < rw_count; i++) {
+        if (rw_dirs && rw_dirs[i] && rw_dirs[i][0] != '\0') {
+            ok = ok && add_path_rule(ruleset_fd, rw_dirs[i], rw_rights, handled, (i > 0U));
+        }
     }
     if (agent_sock_dir && agent_sock_dir[0] != '\0') {
         ok = ok && add_path_rule(ruleset_fd, agent_sock_dir, rw_sock_rights, handled, true);
     }
     if (extra_ro_dir && extra_ro_dir[0] != '\0') {
         ok = ok && add_path_rule(ruleset_fd, extra_ro_dir, ro_rights, handled, true);
-    }
-    if (extra_rw_dir && extra_rw_dir[0] != '\0') {
-        ok = ok && add_path_rule(ruleset_fd, extra_rw_dir, rw_rights, handled, true);
     }
 
     const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
@@ -323,6 +322,14 @@ SandboxResult lockfast_sandbox_apply_client(const char *vault_dir,
     }
 
     return enforce_ruleset(ruleset_fd);
+}
+
+SandboxResult lockfast_sandbox_apply_client(const char *vault_dir,
+                                         const char *agent_sock_dir,
+                                         const char *extra_ro_dir,
+                                         const char *extra_rw_dir) {
+    const char *dirs[2] = {vault_dir, extra_rw_dir};
+    return lockfast_sandbox_apply_client_multi(dirs, 2U, agent_sock_dir, extra_ro_dir);
 }
 
 #else

@@ -1,6 +1,7 @@
 import { clear, el, mount, svgEl } from '../dom.js';
 import { createSquircleAvatar, formatRelativeDate } from '../format.js';
 import { icon } from '../icons.js';
+import { entryKey } from '../state.js';
 
 function scoreTierColor(score) {
   if (score >= 85) return 'good';
@@ -70,7 +71,7 @@ function buildFindingRow(entry, item, reasonLabel, badges, { showQuickFix, onIns
       {
         type: 'button',
         className: 'wt-finding-main',
-        onClick: () => onInspectItem(entry.id),
+        onClick: () => onInspectItem(entry),
       },
       createSquircleAvatar({ entry, auditInfo: item }),
       el(
@@ -103,7 +104,7 @@ function buildFindingContent({
   onInspectItem,
   onQuickReplacePassword,
 }) {
-  const entryMap = new Map(allEntries.map((e) => [e.id, e]));
+  const entryMap = new Map(allEntries.map((e) => [entryKey(e), e]));
   const items = auditCache?.items || [];
 
   const nodes = [];
@@ -113,7 +114,7 @@ function buildFindingContent({
     const groups = new Map();
     for (const item of items) {
       if (item.archived || !item.reused || !item.reuseTag) continue;
-      const entry = entryMap.get(item.id);
+      const entry = entryMap.get(entryKey(item)) || allEntries.find((e) => e.id === item.id);
       if (!entry) continue;
       if (!groups.has(item.reuseTag)) groups.set(item.reuseTag, []);
       groups.get(item.reuseTag).push({ entry, item });
@@ -164,7 +165,7 @@ function buildFindingContent({
 
   for (const item of items) {
     if (item.archived) continue;
-    const entry = entryMap.get(item.id);
+    const entry = entryMap.get(entryKey(item)) || allEntries.find((e) => e.id === item.id);
     if (!entry) continue;
 
     const isWeak = item.hasPassword && item.strengthScore < 60;

@@ -126,6 +126,9 @@ export interface SectionDef {
 export interface ItemSummary {
   id: number;
   uuid: string;
+  vaultUuid?: string;
+  vaultName?: string;
+  namespaceId?: string;
   title: string;
   username: string;
   url: string;
@@ -141,6 +144,67 @@ export interface ItemSummary {
   extraUrls: string[];
   hasTotp: boolean;
   hasPasskey: boolean;
+}
+
+export interface NamespaceDescriptor {
+  id: string;
+  name: string;
+  kind: "local" | "work" | "enterprise" | string;
+  createdAt: number;
+}
+
+export interface VaultDescriptor {
+  uuid: string;
+  namespaceId: string;
+  filename: string;
+  path: string;
+  active: boolean;
+  inScope: boolean;
+  initialized: boolean;
+  unlocked: boolean;
+  state: "unlocked" | "locked" | "missing" | "offline" | "corrupt" | string;
+  displayName: string | null;
+  icon: string | null;
+  color: string | null;
+  entryCount: number;
+  extSchemaVersion: number;
+  size: number;
+  enrolledAt: number;
+}
+
+export interface CollectionDescriptor {
+  id: string;
+  name: string;
+  icon: string;
+  createdAt: number;
+  vaultUuids: string[];
+}
+
+export interface ScopeSelection {
+  type: "vault" | "collection" | "all";
+  targetId: string;
+  activeVaultUuid: string;
+}
+
+export interface ScopeSummary {
+  totalInScope: number;
+  unlockedCount: number;
+  lockedCount: number;
+  missingCount: number;
+  offlineCount: number;
+  corruptCount: number;
+}
+
+export interface JournalOperation {
+  opId: string;
+  kind: "copy" | "move";
+  srcVaultUuid: string;
+  dstVaultUuid: string;
+  createdAt: number;
+  totalItems: number;
+  completedItems: number;
+  copiedItems: number;
+  verifiedItems: number;
 }
 
 export const CANONICAL_SCHEMA = schemaJson as LockfastSchema;

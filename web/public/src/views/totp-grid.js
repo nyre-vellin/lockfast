@@ -7,6 +7,7 @@ import {
   totpUrgencyLevel,
 } from '../format.js';
 import { icon } from '../icons.js';
+import { entryKey } from '../state.js';
 
 export function flashTotpCardCopied(cardEl) {
   if (!cardEl) return;
@@ -21,10 +22,10 @@ export function flashTotpCardCopied(cardEl) {
 export function updateTotpGridTimers(gridContainer, items) {
   if (!gridContainer || !items?.length) return;
   const nowMs = Date.now();
-  const byId = new Map(items.map((it) => [String(it.id), it]));
+  const byId = new Map(items.map((it) => [entryKey(it), it]));
 
   for (const card of gridContainer.querySelectorAll('.totp-card')) {
-    const item = byId.get(card.dataset.id);
+    const item = byId.get(card.dataset.key || card.dataset.id);
     if (!item) continue;
     const period = Math.max(15, Number(item.totpPeriodSec || 30));
     const rem = computeTotpRemaining(period, nowMs);
@@ -129,9 +130,10 @@ export function renderTotpGridView({ container, items, searchQuery, onFilterInpu
     const rem = computeTotpRemaining(period, nowMs);
     const urgency = totpUrgencyLevel(rem, period);
     const formattedCode = formatTotpCode(item.totpCode);
+    const k = entryKey(item);
     const cardEl = el('div', {
       className: 'totp-card',
-      dataset: { id: String(item.id) },
+      dataset: { key: k, id: String(item.id), vaultUuid: item.vaultUuid || '' },
     });
 
     const copyBtn = el(
@@ -140,7 +142,7 @@ export function renderTotpGridView({ container, items, searchQuery, onFilterInpu
         type: 'button',
         className: 'totp-card-copy-area',
         'aria-label': `${item.title}, code ${formattedCode}, ${rem} seconds remaining. Click to copy.`,
-        onClick: () => handlers.onCopyCode(item.id, cardEl),
+        onClick: () => handlers.onCopyCode(item.id, cardEl, item),
       },
       el(
         'div',
@@ -179,7 +181,7 @@ export function renderTotpGridView({ container, items, searchQuery, onFilterInpu
           {
             type: 'button',
             className: 'btn-text-xs',
-            onClick: () => handlers.onInspectItem(item.id),
+            onClick: () => handlers.onInspectItem(item),
           },
           'Inspect'
         )

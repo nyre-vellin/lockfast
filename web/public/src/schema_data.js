@@ -1028,6 +1028,7 @@ export const CANONICAL_SCHEMA = Object.freeze({
     "type:",
     "tag:",
     "folder:",
+    "vault:",
     "fav:",
     "is:",
     "has:"

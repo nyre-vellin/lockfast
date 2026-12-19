@@ -240,7 +240,58 @@ def test_cli_conformance_and_cross_client(tmpdir: Path):
         bad_pw = run_cli(base_env, vault_path, ["--no-agent", "list", "--json"], stdin_text="wrongpw1\nwrongpw2\nwrongpw3\n")
         assert bad_pw.returncode == 3 and json.loads(bad_pw.stdout)["code"] == "vault_locked"
 
-        print("PASS: CLI conformance, JSON exit codes 0..5, schema parity, and Web <-> CLI cross-client sync")
+        # P4 CLI multi-vault, namespace, collection, and cross-vault copy/move conformance
+        reg_path = tmpdir / "vaults.json"
+        v2_path = tmpdir / "vaults" / "second_cli.db"
+        pw2 = "CliSecondPw!2"
+
+        r_ns_cr = run_cli(base_env, vault_path, ["namespace", "create", "Work CLI", "--kind", "work", "--registry", str(reg_path), "--json"])
+        assert r_ns_cr.returncode == 0, r_ns_cr.stderr + r_ns_cr.stdout
+        ns_id = json.loads(r_ns_cr.stdout)["id"]
+        assert run_cli(base_env, vault_path, ["namespace", "rename", ns_id, "Work Renamed", "--registry", str(reg_path), "--json"]).returncode == 0
+        ns_list = json.loads(run_cli(base_env, vault_path, ["namespace", "list", "--registry", str(reg_path), "--json"]).stdout)["namespaces"]
+        local_ns_id = next(n["id"] for n in ns_list if n["kind"] == "local")
+
+        r_en1 = run_cli(base_env, vault_path, ["vault", "enroll", str(vault_path), "--registry", str(reg_path), "--json"])
+        assert r_en1.returncode == 0, r_en1.stderr + r_en1.stdout
+        u1 = json.loads(r_en1.stdout)["uuid"]
+
+        r_cr2 = run_cli(base_env, vault_path, ["vault", "create", str(v2_path), "--namespace", ns_id, "--registry", str(reg_path), "--json"],
+                        stdin_text=pw2 + "\n" + pw2 + "\n")
+        assert r_cr2.returncode == 0, r_cr2.stderr + r_cr2.stdout
+        u2 = json.loads(r_cr2.stdout)["uuid"]
+
+        assert run_cli(base_env, vault_path, ["vault", "rename", u2, "Renamed CLI Vault", "--registry", str(reg_path), "--json"]).returncode == 0
+        r_vlist = run_cli(base_env, vault_path, ["vault", "list", "--registry", str(reg_path), "--json"])
+        assert r_vlist.returncode == 0 and len(json.loads(r_vlist.stdout)["vaults"]) == 2
+
+        r_col = run_cli(base_env, vault_path, ["collection", "save", "CLI Coll", "--vaults", f"{u1},{u2}", "--registry", str(reg_path), "--json"])
+        assert r_col.returncode == 0, r_col.stderr + r_col.stdout
+        col_id = json.loads(r_col.stdout)["id"]
+        r_clist = run_cli(base_env, vault_path, ["collection", "list", "--registry", str(reg_path), "--json"])
+        assert r_clist.returncode == 0 and len(json.loads(r_clist.stdout)["collections"]) == 1
+
+        # Cross-vault copy & move using explicit --registry and --to-vault
+        r_add2 = run_cli(base_env, vault_path, ["add", "--title", "Movable CLI Item", "--username", "mv@example.com", "--generate", "--json"])
+        assert r_add2.returncode == 0
+        mv_uuid = json.loads(r_add2.stdout)["item"]["uuid"]
+
+        r_copy = run_cli(base_env, vault_path, ["copy", web_uuid, "--to-vault", str(v2_path), "--registry", str(reg_path), "--json"])
+        assert r_copy.returncode == 0, r_copy.stderr + r_copy.stdout
+        r_move = run_cli(base_env, vault_path, ["move", mv_uuid, "--to-vault", u2, "--registry", str(reg_path), "--json"])
+        assert r_move.returncode == 0, r_move.stderr + r_move.stdout
+
+        v2_active = json.loads(run_cli(base_env, v2_path, ["list", "--json"]).stdout)["items"]
+        v2_all = json.loads(run_cli(base_env, v2_path, ["list", "status:all", "--json"]).stdout)["items"]
+        assert len(v2_active) == 1 and len(v2_all) == 2
+        v1_mv = json.loads(run_cli(base_env, vault_path, ["get", mv_uuid, "--json"]).stdout)
+        assert v1_mv["ok"] is False and v1_mv["code"] == "not_found"
+
+        assert run_cli(base_env, vault_path, ["namespace", "delete", ns_id, "--reassign", local_ns_id, "--registry", str(reg_path), "--json"]).returncode == 0
+        assert run_cli(base_env, vault_path, ["collection", "delete", col_id, "--registry", str(reg_path), "--json"]).returncode == 0
+        assert run_cli(base_env, vault_path, ["vault", "remove", u2, "--delete-file", "--yes", "--registry", str(reg_path), "--json"]).returncode == 0
+
+        print("PASS: CLI conformance, JSON exit codes 0..5, schema parity, P4 registry/copy/move, and Web <-> CLI cross-client sync")
     finally:
         if web_proc:
             web_proc.terminate()

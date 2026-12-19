@@ -13,11 +13,13 @@ import {
   estimatePasswordStrength,
   formatTotpCode,
   renderColoredPassword,
+  renderSafeMarkdown,
 } from './format.js';
 import { icon, inlineSvgIcon } from './icons.js';
 import { createQrSvg } from './qr.js';
 import {
   consumeLegacyLocalFavorites,
+  entryKey,
   getState,
   loadDensity,
   loadIdlePreference,
@@ -26,6 +28,7 @@ import {
   loadStoredTheme,
   normalizeSortBy,
   saveCollapsedSections,
+  saveCollapsedTags,
   saveDensity,
   saveIdlePreference,
   saveSortBy,
@@ -82,6 +85,7 @@ const els = {
   lockBtn: byId('lock-btn'),
 
   listPane: byId('list-pane'),
+  scopeStatusBanner: byId('scope-status-banner'),
   listHeaderSlot: byId('list-header-slot'),
   bulkActionSlot: byId('bulk-action-slot'),
   entriesList: byId('entries-list'),
@@ -176,9 +180,46 @@ const els = {
   vaultCreateDialog: byId('vault-create-dialog'),
   vaultCreateForm: byId('vault-create-form'),
   vaultCreateName: byId('vault-create-name'),
+  vaultCreateNs: byId('vault-create-ns'),
   vaultCreatePw: byId('vault-create-pw'),
   vaultCreateConfirm: byId('vault-create-confirm'),
   vaultCreateError: byId('vault-create-error'),
+
+  vaultUnlockDialog: byId('vault-unlock-dialog'),
+  vaultUnlockForm: byId('vault-unlock-form'),
+  vaultUnlockSub: byId('vault-unlock-sub'),
+  vaultUnlockPw: byId('vault-unlock-pw'),
+  vaultUnlockError: byId('vault-unlock-error'),
+
+  collectionDialog: byId('collection-dialog'),
+  collectionForm: byId('collection-form'),
+  collectionEditId: byId('collection-edit-id'),
+  collectionEditName: byId('collection-edit-name'),
+  collectionVaultsList: byId('collection-vaults-list'),
+  collectionError: byId('collection-error'),
+  collectionDeleteBtn: byId('collection-delete-btn'),
+
+  transferItemDialog: byId('transfer-item-dialog'),
+  transferItemForm: byId('transfer-item-form'),
+  xferItemSummary: byId('xfer-item-summary'),
+  xferItemKind: byId('xfer-item-kind'),
+  xferItemDst: byId('xfer-item-dst'),
+  xferItemError: byId('xfer-item-error'),
+  xferItemSubmit: byId('xfer-item-submit'),
+
+  vaultManageDialog: byId('vault-manage-dialog'),
+  vaultManageError: byId('vault-manage-error'),
+  vmNewVaultBtn: byId('vm-new-vault-btn'),
+  vmVaultsList: byId('vm-vaults-list'),
+  vmEnrollForm: byId('vm-enroll-form'),
+  vmEnrollPath: byId('vm-enroll-path'),
+  vmEnrollNs: byId('vm-enroll-ns'),
+  vmNsList: byId('vm-ns-list'),
+  vmNsForm: byId('vm-ns-form'),
+  vmNsName: byId('vm-ns-name'),
+  vmNsKind: byId('vm-ns-kind'),
+  vmJournalSec: byId('vm-journal-sec'),
+  vmJournalList: byId('vm-journal-list'),
 
   settingsDialog: byId('settings-dialog'),
   settingsError: byId('settings-error'),
@@ -192,6 +233,10 @@ const els = {
   masterSaveBtn: byId('master-save-btn'),
   engineDiagGrid: byId('engine-diag-grid'),
 
+  unsavedDialog: byId('unsaved-dialog'),
+  unsavedKeepBtn: byId('unsaved-keep-btn'),
+  unsavedStayBtn: byId('unsaved-stay-btn'),
+  unsavedDiscardBtn: byId('unsaved-discard-btn'),
   helpDialog: byId('help-dialog'),
   printKitArea: byId('print-kit-area'),
 };
@@ -199,6 +244,8 @@ const els = {
 let gateRefs = null;
 let listHeaderRefs = null;
 let inspectorRefs = null;
+let editorCtrl = null;
+let pendingUnsavedAction = null;
 let watchtowerRefs = null;
 let totpGridRefs = null;
 let paletteApi = null;
@@ -212,6 +259,29 @@ let idleTimer = null;
 let largeTypeTimer = null;
 let searchDebounceTimer = null;
 let inspectSeq = 0;
+let pendingUnlockVaultUuid = '';
+let pendingTransferItems = [];
+let pendingDeleteTarget = null;
+
+function activeTargetVaultUuid() {
+  const st = getState();
+  return st.inspectedEntry?.vaultUuid || st.selectedVaultUuid || st.activeVaultUuid || '';
+}
+
+function getSelectedEntryRecord() {
+  const st = getState();
+  if (st.inspectedEntry) return st.inspectedEntry;
+  if (st.selectedKey) {
+    const byKey = st.entries.find((e) => entryKey(e) === st.selectedKey);
+    if (byKey) return byKey;
+  }
+  return st.entries.find((e) => e.id === st.selectedId) || null;
+}
+
+function vaultLabelForState(v) {
+  if (!v) return 'Vault';
+  return v.unlocked ? v.displayName || v.filename.replace(/\.db$/i, '') : `Locked (${v.filename})`;
+}
 let genMode = 'password';
 let genHistory = [];
 let lastGeneratedSecret = '';
@@ -590,6 +660,99 @@ function applyVaultPrefs(prefs) {
   setState(patch);
 }
 
+function renderScopeStatusBanner() {
+  const box = els.scopeStatusBanner;
+  if (!box) return;
+  clear(box);
+  const { registryStatus, registryError, vaults = [], scopeSummary, selection, journal = [] } = getState();
+  const blocks = [];
+
+  if (registryStatus && registryStatus !== 'ok') {
+    blocks.push(
+      el(
+        'div',
+        { className: 'scope-alert is-danger' },
+        el('span', { textContent: registryError || 'Vault registry is corrupt or unsafe.' }),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-danger btn-xs',
+            onClick: async () => {
+              if (!confirm('Reset corrupted vault registry? Your vault .db files stay on disk and can be re-enrolled.')) return;
+              try {
+                await api.resetRegistry();
+                await refreshState();
+                showToast('Vault registry reset cleanly.', 'success');
+              } catch (err) {
+                showToast(err.message || 'Failed resetting registry', 'error');
+              }
+            },
+          },
+          'Reset Registry'
+        )
+      )
+    );
+  }
+
+  if (scopeSummary && (scopeSummary.lockedCount > 0 || scopeSummary.missingCount > 0 || scopeSummary.offlineCount > 0 || scopeSummary.corruptCount > 0)) {
+    const affected = vaults.filter((v) => v.inScope && !v.unlocked);
+    const msgs = [];
+    if (scopeSummary.lockedCount > 0) msgs.push(`${scopeSummary.lockedCount} locked`);
+    if (scopeSummary.missingCount > 0) msgs.push(`${scopeSummary.missingCount} missing`);
+    if (scopeSummary.offlineCount > 0) msgs.push(`${scopeSummary.offlineCount} offline`);
+    if (scopeSummary.corruptCount > 0) msgs.push(`${scopeSummary.corruptCount} corrupt`);
+
+    const btns = affected
+      .filter((v) => v.state === 'locked')
+      .map((v) =>
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-secondary btn-xs',
+            onClick: () => openUnlockVaultDialog(v),
+          },
+          `Unlock ${v.filename}`
+        )
+      );
+    blocks.push(
+      el(
+        'div',
+        { className: 'scope-alert is-warn' },
+        el('span', { textContent: `Scope (${selection?.type || 'vault'}): ${msgs.join(', ')} vault(s) unavailable.` }),
+        btns.length > 0 ? el('div', { className: 'scope-alert-actions' }, ...btns) : null
+      )
+    );
+  }
+
+  if (journal.length > 0) {
+    blocks.push(
+      el(
+        'div',
+        { className: 'scope-alert is-info' },
+        el('span', { textContent: `${journal.length} pending cross-vault transfer operation(s) can be resumed.` }),
+        el(
+          'button',
+          {
+            type: 'button',
+            className: 'btn btn-secondary btn-xs',
+            onClick: () => void openVaultManageDialog(),
+          },
+          'Review Journal'
+        )
+      )
+    );
+  }
+
+  if (blocks.length === 0) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  mount(box, ...blocks);
+}
+
 async function openVaultSwitcherMenu(anchorEl) {
   const pop = els.vaultSwitcherPopover;
   clear(pop);
@@ -602,31 +765,79 @@ async function openVaultSwitcherMenu(anchorEl) {
   try {
     const res = await api.fetchVaults();
     const vaults = res.vaults || [];
-    setState({ vaults, activeVault: res.activeVault || '' });
+    const namespaces = res.namespaces || [];
+    const collections = res.collections || [];
+    const selection = res.selection || getState().selection;
+    setState({
+      vaults,
+      namespaces,
+      collections,
+      selection,
+      activeVault: res.activeVault || '',
+      activeVaultUuid: res.activeVaultUuid || '',
+    });
     clear(pop);
-    for (const v of vaults) {
-      const displayName = v.filename === 'vault.db' ? 'Personal Vault' : v.filename.replace(/\.db$/i, '');
+    pop.appendChild(
+      el(
+        'button',
+        {
+          type: 'button',
+          className: `menu-item${selection?.type === 'all' ? ' active' : ''}`,
+          role: 'menuitem',
+          onClick: async () => {
+            try { pop.hidePopover(); } catch {}
+            await handleSelectScope('all', '');
+          },
+        },
+        icon('vault', 'ico ico-sm'),
+        el('div', { className: 'vault-menu-label' }, el('strong', { textContent: 'All Vaults' }), el('span', { className: 'muted', textContent: `${vaults.filter((v) => v.unlocked).length}/${vaults.length} unlocked` }))
+      )
+    );
+    for (const col of collections) {
+      const isColSel = selection?.type === 'collection' && selection.targetId === col.id;
       pop.appendChild(
         el(
           'button',
           {
             type: 'button',
-            className: `menu-item${v.active ? ' active' : ''}`,
+            className: `menu-item${isColSel ? ' active' : ''}`,
+            role: 'menuitem',
+            onClick: async () => {
+              try { pop.hidePopover(); } catch {}
+              await handleSelectScope('collection', col.id);
+            },
+          },
+          icon('tag', 'ico ico-sm'),
+          el('div', { className: 'vault-menu-label' }, el('strong', { textContent: col.name }), el('span', { className: 'muted', textContent: `Collection · ${col.vaultUuids?.length || 0} vaults` }))
+        )
+      );
+    }
+    if (vaults.length > 0) pop.appendChild(el('hr', { className: 'menu-sep' }));
+    for (const v of vaults) {
+      const displayName = v.unlocked
+        ? v.displayName || (v.filename === 'vault.db' ? 'Personal Vault' : v.filename.replace(/\.db$/i, ''))
+        : `Locked (${v.filename})`;
+      const isSel = selection?.type === 'vault' && selection.targetId === v.uuid;
+      pop.appendChild(
+        el(
+          'button',
+          {
+            type: 'button',
+            className: `menu-item${isSel ? ' active' : ''}`,
             role: 'menuitem',
             onClick: async () => {
               try {
                 pop.hidePopover();
               } catch {}
-              if (v.active) return;
-              await handleSwitchVault(v.filename);
+              await handleSelectScope('vault', v.uuid);
             },
           },
-          icon(v.active ? 'check' : 'vault', 'ico ico-sm'),
+          icon(isSel ? 'check' : v.unlocked ? 'vault' : 'lock', 'ico ico-sm'),
           el(
             'div',
             { className: 'vault-menu-label' },
             el('strong', { textContent: displayName }),
-            el('span', { className: 'muted', textContent: v.filename })
+            el('span', { className: 'muted', textContent: `${v.filename} · ${v.state}` })
           )
         )
       );
@@ -648,6 +859,20 @@ async function openVaultSwitcherMenu(anchorEl) {
         },
         icon('plus', 'ico ico-sm'),
         el('span', { textContent: 'New Encrypted Vault…' })
+      ),
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'menu-item',
+          role: 'menuitem',
+          onClick: () => {
+            try { pop.hidePopover(); } catch {}
+            void openVaultManageDialog();
+          },
+        },
+        icon('settings', 'ico ico-sm'),
+        el('span', { textContent: 'Manage Vaults, Accounts & Journal…' })
       )
     );
     positionAnchoredPopover(anchorEl, pop, { align: 'start', useCssAnchor: false });
@@ -657,20 +882,26 @@ async function openVaultSwitcherMenu(anchorEl) {
   }
 }
 
-async function handleSwitchVault(filename) {
+async function handleSelectScope(type, targetId) {
   try {
     closeMobileSidebar(false);
     clearAllInMemorySecrets();
-    const res = await api.switchVault(filename);
+    const res = await api.selectScope(type, targetId, '');
     updateLatency(res.elapsedUs);
     setState({
       status: res,
-      activeVault: res.activeVault || filename,
+      selection: res.selection || { type, targetId, activeVaultUuid: res.activeVaultUuid || '' },
+      activeVault: res.activeVault || '',
+      activeVaultUuid: res.activeVaultUuid || '',
+      namespaces: res.namespaces || getState().namespaces,
+      collections: res.collections || getState().collections,
       unlocked: Boolean(res.unlocked),
       initialized: Boolean(res.initialized),
       entries: [],
       filteredEntries: [],
       selectedId: null,
+      selectedVaultUuid: '',
+      selectedKey: null,
       selectedIds: new Set(),
       inspectedEntry: null,
       audit: null,
@@ -678,7 +909,37 @@ async function handleSwitchVault(filename) {
       composerOpen: false,
     });
     await refreshState();
-    showToast(`Switched to ${filename}`, 'info');
+  } catch (err) {
+    showToast(err.message || 'Failed switching scope', 'error');
+  }
+}
+
+async function handleSwitchVault(target) {
+  try {
+    closeMobileSidebar(false);
+    clearAllInMemorySecrets();
+    const res = await api.switchVault(target);
+    updateLatency(res.elapsedUs);
+    setState({
+      status: res,
+      activeVault: res.activeVault || '',
+      activeVaultUuid: res.activeVaultUuid || '',
+      selection: res.selection || getState().selection,
+      unlocked: Boolean(res.unlocked),
+      initialized: Boolean(res.initialized),
+      entries: [],
+      filteredEntries: [],
+      selectedId: null,
+      selectedVaultUuid: '',
+      selectedKey: null,
+      selectedIds: new Set(),
+      inspectedEntry: null,
+      audit: null,
+      auditMap: new Map(),
+      composerOpen: false,
+    });
+    await refreshState();
+    showToast(`Switched vault`, 'info');
   } catch (err) {
     showToast(err.message || 'Failed switching vault', 'error');
   }
@@ -687,8 +948,336 @@ async function handleSwitchVault(filename) {
 function openCreateVaultDialog() {
   showDialogError(els.vaultCreateError, '');
   els.vaultCreateForm.reset();
+  if (els.vaultCreateNs) {
+    clear(els.vaultCreateNs);
+    for (const ns of getState().namespaces || []) {
+      els.vaultCreateNs.appendChild(
+        el('option', {
+          value: ns.id,
+          textContent: `${ns.name} (${ns.kind})`,
+          selected: getState().activeNamespaceId === ns.id,
+        })
+      );
+    }
+  }
   els.vaultCreateDialog.showModal();
   requestAnimationFrame(() => els.vaultCreateName.focus());
+}
+
+function openUnlockVaultDialog(vaultObj) {
+  if (!vaultObj) return;
+  pendingUnlockVaultUuid = vaultObj.uuid;
+  els.vaultUnlockSub.textContent = `Enter master password for ${vaultObj.filename}`;
+  showDialogError(els.vaultUnlockError, '');
+  els.vaultUnlockForm.reset();
+  els.vaultUnlockDialog.showModal();
+  requestAnimationFrame(() => els.vaultUnlockPw.focus());
+}
+
+async function handleLockSingleVault(vaultUuid) {
+  try {
+    clearAllInMemorySecrets();
+    await api.lockSpecificVault(vaultUuid);
+    await refreshState();
+    showToast('Vault locked.', 'info');
+  } catch (err) {
+    showToast(err.message || 'Failed locking vault', 'error');
+  }
+}
+
+function openCollectionDialog(col = null) {
+  showDialogError(els.collectionError, '');
+  els.collectionEditId.value = col?.id || '';
+  els.collectionEditName.value = col?.name || '';
+  els.collectionDeleteBtn.hidden = !col?.id;
+  clear(els.collectionVaultsList);
+  const memberSet = new Set(col?.vaultUuids || []);
+  for (const v of getState().vaults || []) {
+    const label = vaultLabelForState(v);
+    const cb = el('input', {
+      type: 'checkbox',
+      value: v.uuid,
+      checked: memberSet.has(v.uuid),
+    });
+    els.collectionVaultsList.appendChild(
+      el(
+        'label',
+        { className: 'coll-vault-opt' },
+        cb,
+        el('span', { textContent: `${label} (${v.filename})` })
+      )
+    );
+  }
+  els.collectionDialog.showModal();
+  requestAnimationFrame(() => els.collectionEditName.focus());
+}
+
+function openTransferItemDialog(items) {
+  pendingTransferItems = (items || []).filter((it) => it && it.id && it.vaultUuid);
+  if (pendingTransferItems.length === 0) {
+    showToast('Select unlocked item(s) with valid source vault first.', 'error');
+    return;
+  }
+  showDialogError(els.xferItemError, '');
+  const srcSet = new Set(pendingTransferItems.map((it) => it.vaultUuid));
+  const unlockedDsts = (getState().vaults || []).filter((v) => v.unlocked && !(srcSet.size === 1 && srcSet.has(v.uuid)));
+  clear(els.xferItemDst);
+  for (const v of unlockedDsts) {
+    els.xferItemDst.appendChild(
+      el('option', {
+        value: v.uuid,
+        textContent: `${vaultLabelForState(v)} (${v.filename})`,
+      })
+    );
+  }
+  if (unlockedDsts.length === 0) {
+    els.xferItemDst.appendChild(el('option', { value: '', textContent: 'Unlock another destination vault first' }));
+  }
+  els.xferItemSubmit.disabled = unlockedDsts.length === 0;
+  els.xferItemSummary.textContent =
+    pendingTransferItems.length === 1
+      ? `Transfer "${pendingTransferItems[0].title || 'Untitled'}"`
+      : `Transfer ${pendingTransferItems.length} selected item(s)`;
+  els.transferItemDialog.showModal();
+}
+
+async function renderVaultManagerLists() {
+  const vaultsRes = await api.fetchVaults().catch(() => null);
+  const journalRes = await api.fetchJournal().catch(() => ({ journal: [] }));
+  const vaults = vaultsRes?.vaults || getState().vaults || [];
+  const namespaces = vaultsRes?.namespaces || getState().namespaces || [];
+  const journal = journalRes?.journal || [];
+  if (vaultsRes?.ok) {
+    setState({ vaults, namespaces, collections: vaultsRes.collections || getState().collections, journal });
+  } else {
+    setState({ journal });
+  }
+
+  clear(els.vmVaultsList);
+  for (const v of vaults) {
+    const label = vaultLabelForState(v);
+    const nsSel = el(
+      'select',
+      {
+        className: 'vm-ns-select',
+        'aria-label': `Namespace for ${label}`,
+        onChange: async (e) => {
+          try {
+            await api.assignVaultNamespace(v.uuid, e.target.value);
+            await renderVaultManagerLists();
+            await refreshState();
+          } catch (err) {
+            showDialogError(els.vaultManageError, err.message);
+          }
+        },
+      },
+      ...namespaces.map((ns) => el('option', { value: ns.id, textContent: ns.name, selected: ns.id === v.namespaceId }))
+    );
+
+    const rowBtns = [
+      v.unlocked
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-ghost btn-xs',
+              onClick: async () => {
+                const nextName = prompt('New encrypted vault display name:', v.displayName || label);
+                if (!nextName || !nextName.trim()) return;
+                try {
+                  await api.renameVault(v.uuid, nextName.trim());
+                  await renderVaultManagerLists();
+                  await refreshState();
+                } catch (err) {
+                  showDialogError(els.vaultManageError, err.message);
+                }
+              },
+            },
+            'Rename'
+          )
+        : el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-secondary btn-xs',
+              onClick: () => {
+                els.vaultManageDialog.close();
+                openUnlockVaultDialog(v);
+              },
+            },
+            'Unlock'
+          ),
+      v.unlocked && vaults.filter((x) => x.unlocked).length > 1
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-ghost btn-xs',
+              onClick: async () => {
+                await handleLockSingleVault(v.uuid);
+                await renderVaultManagerLists();
+              },
+            },
+            'Lock'
+          )
+        : null,
+      vaults.length > 1
+        ? el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-danger btn-xs',
+              onClick: async () => {
+                if (!confirm(`Remove "${label}" (${v.filename}) from registry? File remains on disk unless deleted manually.`)) return;
+                try {
+                  await api.removeVault(v.uuid, false);
+                  await renderVaultManagerLists();
+                  await refreshState();
+                } catch (err) {
+                  showDialogError(els.vaultManageError, err.message);
+                }
+              },
+            },
+            'Unenroll'
+          )
+        : null,
+    ].filter(Boolean);
+
+    els.vmVaultsList.appendChild(
+      el(
+        'div',
+        { className: 'vm-row' },
+        el(
+          'div',
+          { className: 'vm-row-meta' },
+          el('strong', { textContent: label }),
+          el('span', { className: 'muted', textContent: `${v.filename} · ${v.state}` })
+        ),
+        nsSel,
+        el('div', { className: 'vm-row-actions' }, ...rowBtns)
+      )
+    );
+  }
+
+  clear(els.vmEnrollNs);
+  for (const ns of namespaces) {
+    els.vmEnrollNs.appendChild(el('option', { value: ns.id, textContent: ns.name }));
+  }
+
+  clear(els.vmNsList);
+  for (const ns of namespaces) {
+    els.vmNsList.appendChild(
+      el(
+        'div',
+        { className: 'vm-row' },
+        el('div', { className: 'vm-row-meta' }, el('strong', { textContent: ns.name }), el('span', { className: 'muted', textContent: ns.kind })),
+        el(
+          'div',
+          { className: 'vm-row-actions' },
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-ghost btn-xs',
+              onClick: async () => {
+                const nn = prompt('Rename namespace:', ns.name);
+                if (!nn || !nn.trim()) return;
+                try {
+                  await api.renameNamespace(ns.id, nn.trim(), ns.kind);
+                  await renderVaultManagerLists();
+                  await refreshState();
+                } catch (err) {
+                  showDialogError(els.vaultManageError, err.message);
+                }
+              },
+            },
+            'Rename'
+          ),
+          namespaces.length > 1
+            ? el(
+                'button',
+                {
+                  type: 'button',
+                  className: 'btn btn-danger btn-xs',
+                  onClick: async () => {
+                    try {
+                      await api.deleteNamespace(ns.id);
+                      await renderVaultManagerLists();
+                      await refreshState();
+                    } catch (err) {
+                      showDialogError(els.vaultManageError, err.message);
+                    }
+                  },
+                },
+                'Delete'
+              )
+            : null
+        )
+      )
+    );
+  }
+
+  els.vmJournalSec.hidden = journal.length === 0;
+  clear(els.vmJournalList);
+  for (const op of journal) {
+    els.vmJournalList.appendChild(
+      el(
+        'div',
+        { className: 'vm-row' },
+        el(
+          'div',
+          { className: 'vm-row-meta' },
+          el('strong', { textContent: `${op.kind.toUpperCase()} (${op.completedItems}/${op.totalItems})` }),
+          el('span', { className: 'muted mono-text', textContent: op.opId })
+        ),
+        el(
+          'div',
+          { className: 'vm-row-actions' },
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-primary btn-xs',
+              onClick: async () => {
+                try {
+                  await api.resumeJournal(op.opId);
+                  await renderVaultManagerLists();
+                  await refreshState();
+                  showToast('Resumed transfer completed.', 'success');
+                } catch (err) {
+                  showDialogError(els.vaultManageError, err.message);
+                }
+              },
+            },
+            'Resume'
+          ),
+          el(
+            'button',
+            {
+              type: 'button',
+              className: 'btn btn-ghost btn-xs',
+              onClick: async () => {
+                try {
+                  await api.discardJournal(op.opId);
+                  await renderVaultManagerLists();
+                  renderScopeStatusBanner();
+                } catch (err) {
+                  showDialogError(els.vaultManageError, err.message);
+                }
+              },
+            },
+            'Discard'
+          )
+        )
+      )
+    );
+  }
+}
+
+async function openVaultManageDialog() {
+  showDialogError(els.vaultManageError, '');
+  els.vaultManageDialog.showModal();
+  await renderVaultManagerLists();
 }
 
 /* ---------------- Sidebar, Filters, Context Menu, Bulk ---------------- */
@@ -747,7 +1336,24 @@ function updateSidebarNavigation() {
         setState({ collapsedSections: next });
         updateSidebarNavigation();
       },
+      onToggleTagNode: (tagPath) => {
+        const next = new Set(getState().collapsedTags);
+        if (next.has(tagPath)) next.delete(tagPath);
+        else next.add(tagPath);
+        saveCollapsedTags(next);
+        setState({ collapsedTags: next });
+        updateSidebarNavigation();
+      },
       onOpenVaultSwitcher: (btn) => void openVaultSwitcherMenu(btn),
+      onSelectScope: (t, tid) => void handleSelectScope(t, tid),
+      onSelectNamespace: (nsId) => {
+        setState({ activeNamespaceId: nsId || 'all' });
+        updateSidebarNavigation();
+      },
+      onPromptUnlockVault: (v) => openUnlockVaultDialog(v),
+      onLockSingleVault: (vu) => void handleLockSingleVault(vu),
+      onOpenCollectionDialog: (c) => openCollectionDialog(c),
+      onOpenVaultManager: () => void openVaultManageDialog(),
       onOpenGenerator: openGeneratorDialog,
       onOpenTransfer: () => openTransferDialog('export'),
       onOpenEmergency: openEmergencyDialog,
@@ -786,11 +1392,24 @@ function applyFilters() {
     if (activeNav.startsWith('cat:') && inferEntryType(e) !== activeNav.slice(4)) return false;
     if (activeNav.startsWith('folder:') && (e.folder || '') !== activeNav.slice(7)) return false;
     if (activeNav.startsWith('col:') && (e.collection || '') !== activeNav.slice(4)) return false;
-    if (activeNav.startsWith('tag:') && !(Array.isArray(e.tags) && e.tags.includes(activeNav.slice(4)))) return false;
+    if (activeNav.startsWith('tag:')) {
+      const targetTag = activeNav.slice(4);
+      const prefix = `${targetTag}/`;
+      if (!(Array.isArray(e.tags) && e.tags.some((t) => t === targetTag || String(t).startsWith(prefix)))) {
+        return false;
+      }
+    }
 
     if (q) {
-      const hay = `${e.title || ''} ${e.username || ''} ${e.url || ''} ${e.folder || ''} ${e.collection || ''} ${(e.tags || []).join(' ')}`.toLowerCase();
-      if (!hay.includes(q)) return false;
+      if (q.startsWith('vault:')) {
+        const vf = q.slice(6).trim();
+        const vn = (e.vaultName || '').toLowerCase();
+        const vu = (e.vaultUuid || '').toLowerCase();
+        if (!vf || (vn !== vf && vu !== vf && !vn.includes(vf))) return false;
+      } else {
+        const hay = `${e.title || ''} ${e.username || ''} ${e.url || ''} ${e.folder || ''} ${e.collection || ''} ${e.vaultName || ''} ${(e.tags || []).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
     }
     return true;
   });
@@ -803,8 +1422,8 @@ function applyFilters() {
     } else if (sortBy === 'modified' || sortBy === 'recent') {
       cmp = (Number(a.updatedAt || 0) - Number(b.updatedAt || 0));
     } else if (sortBy === 'strength') {
-      const sa = auditMap.get(a.id)?.strengthScore ?? -1;
-      const sb = auditMap.get(b.id)?.strengthScore ?? -1;
+      const sa = auditMap.get(entryKey(a))?.strengthScore ?? -1;
+      const sb = auditMap.get(entryKey(b))?.strengthScore ?? -1;
       cmp = sa - sb;
     } else {
       cmp = (a.title || '').localeCompare(b.title || '', undefined, { sensitivity: 'base' });
@@ -823,8 +1442,9 @@ function renderBulkToolbarNow() {
     selectedIds,
     filteredEntries,
     activeNav,
+    keyFor: entryKey,
     onSelectAll: () => {
-      setState({ selectedIds: new Set(getState().filteredEntries.map((e) => e.id)) });
+      setState({ selectedIds: new Set(getState().filteredEntries.map((e) => entryKey(e))) });
       renderEntriesList();
       renderBulkToolbarNow();
     },
@@ -838,14 +1458,31 @@ function renderBulkToolbarNow() {
 }
 
 async function runBulkAction(action) {
-  const ids = [...getState().selectedIds];
-  if (ids.length === 0) return;
+  const selKeys = getState().selectedIds;
+  const targets = getState().entries.filter((e) => selKeys.has(entryKey(e)));
+  if (targets.length === 0) return;
+  if (action === 'transfer') {
+    openTransferItemDialog(targets);
+    return;
+  }
   if (action === 'delete') {
-    const confirmed = confirm(`Permanently delete ${ids.length} item(s) from vault? This cannot be undone.`);
+    const confirmed = confirm(`Permanently delete ${targets.length} item(s) from vault? This cannot be undone.`);
     if (!confirmed) return;
   }
   try {
-    const res = await api.bulkEntries(action, ids);
+    const uniqueVaults = new Set(targets.map((t) => t.vaultUuid || activeTargetVaultUuid()));
+    const res =
+      uniqueVaults.size <= 1
+        ? await api.bulkEntries(
+            action,
+            targets.map((t) => t.id),
+            '',
+            targets[0].vaultUuid || activeTargetVaultUuid()
+          )
+        : await api.bulkEntries(
+            action,
+            targets.map((t) => ({ vaultUuid: t.vaultUuid || activeTargetVaultUuid(), id: t.id }))
+          );
     updateLatency(res.elapsedUs);
     setState({ selectedIds: new Set() });
     await loadEntries(true);
@@ -873,7 +1510,8 @@ async function emptyTrashNow() {
 
 function openRowContextMenu(entry, targetOpts) {
   const menu = els.rowContextMenu;
-  const aud = getState().auditMap.get(entry.id);
+  const vu = entry.vaultUuid || activeTargetVaultUuid();
+  const aud = getState().auditMap.get(entryKey(entry)) || getState().auditMap.get(entry.id);
   const isTrashed = Number(entry.trashedAt || 0) > 0;
   const closeAndRun = (fn) => () => {
     try {
@@ -887,14 +1525,14 @@ function openRowContextMenu(entry, targetOpts) {
     menu,
     el(
       'button',
-      { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => selectEntry(entry.id)) },
+      { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => selectEntry(entry)) },
       icon('eye', 'ico ico-sm'),
       el('span', { textContent: 'Inspect' })
     ),
     !isTrashed
       ? el(
           'button',
-          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(async () => { await selectEntry(entry.id); await openInPlaceEditor('edit', getState().inspectedEntry); }) },
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(async () => { await selectEntry(entry); await openInPlaceEditor('edit', getState().inspectedEntry); }) },
           icon('edit', 'ico ico-sm'),
           el('span', { textContent: 'Edit Item' })
         )
@@ -902,21 +1540,21 @@ function openRowContextMenu(entry, targetOpts) {
     entry.username
       ? el(
           'button',
-          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => copySpecificEntryField(entry.id, 'username', null)) },
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => copySpecificEntryField(entry.id, 'username', null, vu)) },
           icon('copy', 'ico ico-sm'),
           el('span', { textContent: 'Copy Username' })
         )
       : null,
     el(
       'button',
-      { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => copySpecificEntryField(entry.id, 'password', null)) },
+      { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => copySpecificEntryField(entry.id, 'password', null, vu)) },
       icon('key', 'ico ico-sm'),
       el('span', { textContent: 'Copy Password' })
     ),
     aud?.hasTotp
       ? el(
           'button',
-          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => copySpecificEntryField(entry.id, 'totp', null)) },
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => copySpecificEntryField(entry.id, 'totp', null, vu)) },
           icon('clock', 'ico ico-sm'),
           el('span', { textContent: 'Copy 2FA Code' })
         )
@@ -925,7 +1563,7 @@ function openRowContextMenu(entry, targetOpts) {
     !isTrashed
       ? el(
           'button',
-          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => toggleFavoriteForId(entry.id, !entry.favorite)) },
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => toggleFavoriteForId(entry.id, !entry.favorite, vu)) },
           inlineSvgIcon(entry.favorite ? 'star-filled' : 'star', 'ico ico-sm'),
           el('span', { textContent: entry.favorite ? 'Remove Favorite' : 'Add to Favorites' })
         )
@@ -933,7 +1571,7 @@ function openRowContextMenu(entry, targetOpts) {
     !isTrashed
       ? el(
           'button',
-          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => duplicateEntryById(entry.id)) },
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => duplicateEntryById(entry.id, vu)) },
           inlineSvgIcon('duplicate', 'ico ico-sm'),
           el('span', { textContent: 'Duplicate Item' })
         )
@@ -941,7 +1579,15 @@ function openRowContextMenu(entry, targetOpts) {
     !isTrashed
       ? el(
           'button',
-          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => setEntryArchived(entry.id, !entry.archived)) },
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => openTransferItemDialog([{ ...entry, vaultUuid: vu }])) },
+          icon('transfer', 'ico ico-sm'),
+          el('span', { textContent: 'Copy / Move to Vault…' })
+        )
+      : null,
+    !isTrashed
+      ? el(
+          'button',
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => setEntryArchived(entry.id, !entry.archived, vu)) },
           inlineSvgIcon('archive', 'ico ico-sm'),
           el('span', { textContent: entry.archived ? 'Unarchive' : 'Archive' })
         )
@@ -949,7 +1595,7 @@ function openRowContextMenu(entry, targetOpts) {
     isTrashed
       ? el(
           'button',
-          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => restoreEntryById(entry.id)) },
+          { type: 'button', className: 'menu-item', role: 'menuitem', onClick: closeAndRun(() => restoreEntryById(entry.id, vu)) },
           inlineSvgIcon('restore', 'ico ico-sm'),
           el('span', { textContent: 'Restore' })
         )
@@ -960,7 +1606,7 @@ function openRowContextMenu(entry, targetOpts) {
         type: 'button',
         className: 'menu-item text-danger',
         role: 'menuitem',
-        onClick: closeAndRun(() => (isTrashed ? promptDeletePermanent(entry) : moveEntryToTrash(entry.id))),
+        onClick: closeAndRun(() => (isTrashed ? promptDeletePermanent(entry) : moveEntryToTrash(entry.id, vu))),
       },
       icon('trash', 'ico ico-sm'),
       el('span', { textContent: isTrashed ? 'Delete Permanently' : 'Move to Trash' })
@@ -977,7 +1623,8 @@ function openRowContextMenu(entry, targetOpts) {
 }
 
 function renderEntriesList() {
-  const { filteredEntries, entries, selectedId, selectedIds, activeNav, searchQuery, auditMap, sortBy, sortDir } = getState();
+  const { filteredEntries, entries, selectedId, selectedKey, selectedIds, activeNav, searchQuery, auditMap, sortBy, sortDir, selection } = getState();
+  const showVaultBadge = selection?.type === 'all' || selection?.type === 'collection';
 
   updateListHeader(listHeaderRefs, {
     count: filteredEntries.length,
@@ -994,20 +1641,23 @@ function renderEntriesList() {
     entries: filteredEntries,
     totalVaultCount: entries.length,
     selectedId,
+    selectedKey,
     selectedIds,
     activeNav,
     searchQuery,
     auditCache: auditMap,
+    showVaultBadge,
     handlers: {
-      onSelect: (id) => void selectEntry(id),
-      onToggleCheck: (id) => {
+      keyFor: entryKey,
+      onSelect: (entry) => guardUnsavedEditor(() => void selectEntry(entry)),
+      onToggleCheck: (k) => {
         const next = new Set(getState().selectedIds);
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
+        if (next.has(k)) next.delete(k);
+        else next.add(k);
         setState({ selectedIds: next });
         renderEntriesList();
       },
-      onQuickCopy: (id) => void copySpecificEntryField(id, 'password', null),
+      onQuickCopy: (entry) => void copySpecificEntryField(entry.id, 'password', null, entry.vaultUuid),
       onContextMenu: (entry, opts) => openRowContextMenu(entry, opts),
       onClearFilter: handleClearListFilter,
       onNewItem: () => openInPlaceEditor('create', null, 'login'),
@@ -1024,6 +1674,12 @@ function handleClearListFilter() {
 }
 
 async function switchView(view, opts = {}) {
+  if (!opts.bypassUnsavedGuard && getState().composerOpen && editorCtrl?.isDirty?.()) {
+    guardUnsavedEditor(() => void switchView(view, { ...opts, bypassUnsavedGuard: true }));
+    return;
+  }
+  editorCtrl?.markClean?.();
+  editorCtrl = null;
   const prevNav = getState().activeNav;
   setState({ activeNav: view, composerOpen: false, selectedIds: new Set() });
   closeMobileSidebar(false);
@@ -1050,36 +1706,45 @@ async function switchView(view, opts = {}) {
   applyFilters();
   renderEntriesList();
 
-  const { filteredEntries, selectedId, inspectedEntry } = getState();
+  const { filteredEntries, selectedKey, inspectedEntry } = getState();
   if (filteredEntries.length > 0) {
-    const stillValid = selectedId && filteredEntries.some((e) => e.id === selectedId);
-    const targetId = stillValid ? selectedId : filteredEntries[0].id;
-    const needsFetch = !stillValid || !inspectedEntry || inspectedEntry.id !== targetId || prevNav === 'watchtower' || prevNav === 'totp';
+    const match = selectedKey && filteredEntries.find((e) => entryKey(e) === selectedKey);
+    const target = match || filteredEntries[0];
+    const targetKey = entryKey(target);
+    const needsFetch = !match || !inspectedEntry || entryKey(inspectedEntry) !== targetKey || prevNav === 'watchtower' || prevNav === 'totp';
     if (needsFetch) {
-      await selectEntry(targetId);
+      await selectEntry(target);
     } else {
       setWorkspacePaneMode('inspector');
     }
   } else {
-    setState({ selectedId: null, inspectedEntry: null });
+    setState({ selectedId: null, selectedVaultUuid: '', selectedKey: null, inspectedEntry: null });
     renderInspector(null);
   }
 }
 
 /* ---------------- Inspector, TOTP, Actions, & QR ---------------- */
 
-async function selectEntry(id) {
+async function selectEntry(entryOrId, optVaultUuid = '') {
+  const id = typeof entryOrId === 'object' ? entryOrId.id : entryOrId;
+  const vu = (typeof entryOrId === 'object' ? entryOrId.vaultUuid : optVaultUuid) || activeTargetVaultUuid();
+  const k = entryKey({ id, vaultUuid: vu });
   const seq = ++inspectSeq;
-  setState({ selectedId: id, composerOpen: false });
-  syncSelectedRow(els.entriesList, id);
+  setState({ selectedId: id, selectedVaultUuid: vu, selectedKey: k, composerOpen: false });
+  syncSelectedRow(els.entriesList, k);
   els.detailPane.classList.add('mobile-active');
 
   try {
-    const res = await api.inspectEntry(id);
+    const res = await api.inspectEntry(id, vu);
     if (seq !== inspectSeq) return;
     updateLatency(res.elapsedUs);
-    setState({ inspectedEntry: res.entry });
-    renderInspector(res.entry);
+    const fullEntry = { ...res.entry, vaultUuid: res.entry.vaultUuid || vu };
+    if (!fullEntry.vaultName && fullEntry.vaultUuid) {
+      const vObj = (getState().vaults || []).find((x) => x.uuid === fullEntry.vaultUuid);
+      if (vObj) fullEntry.vaultName = vaultLabelForState(vObj);
+    }
+    setState({ inspectedEntry: fullEntry });
+    renderInspector(fullEntry);
   } catch (err) {
     if (seq !== inspectSeq) return;
     if (err.status === 423) {
@@ -1100,7 +1765,8 @@ function renderInspector(entry) {
   }
 
   const { auditMap, inspectorTab } = getState();
-  const auditInfo = auditMap.get(entry.id) || null;
+  const vu = entry.vaultUuid || activeTargetVaultUuid();
+  const auditInfo = auditMap.get(entryKey(entry)) || auditMap.get(entry.id) || null;
   setWorkspacePaneMode('inspector');
 
   inspectorRefs = renderInspectorView({
@@ -1108,22 +1774,29 @@ function renderInspector(entry) {
     entry,
     auditInfo,
     activeTab: inspectorTab,
+    availableEntries: getState().entries,
     handlers: {
       onBackMobile: () => els.detailPane.classList.remove('mobile-active'),
+      onOpenReference: (target) => {
+        if (target && typeof target === 'object') {
+          guardUnsavedEditor(() => void selectEntry(target));
+        }
+      },
       onEdit: () => void openInPlaceEditor('edit', entry),
-      onToggleFavorite: () => void toggleFavoriteForId(entry.id, !entry.favorite),
-      onDuplicate: () => void duplicateEntryById(entry.id),
-      onToggleArchive: (arch) => void setEntryArchived(entry.id, arch),
-      onMoveToTrash: () => void moveEntryToTrash(entry.id),
-      onRestore: () => void restoreEntryById(entry.id),
+      onToggleFavorite: () => void toggleFavoriteForId(entry.id, !entry.favorite, vu),
+      onDuplicate: () => void duplicateEntryById(entry.id, vu),
+      onTransferItem: (ent) => openTransferItemDialog([{ ...ent, vaultUuid: vu }]),
+      onToggleArchive: (arch) => void setEntryArchived(entry.id, arch, vu),
+      onMoveToTrash: () => void moveEntryToTrash(entry.id, vu),
+      onRestore: () => void restoreEntryById(entry.id, vu),
       onDelete: () => promptDeletePermanent(entry),
       onLargeType: () => void openLargeTypeModal(),
       onOpenQr: () => void openQrModal(entry),
-      onCopyField: (field, btn) => void copySpecificEntryField(entry.id, field, btn),
+      onCopyField: (field, btn) => void copySpecificEntryField(entry.id, field, btn, vu),
       onCopyRawText: (text, btn, lbl) => void copyRawText(text, btn, lbl),
       onRevealRawField: async (field) => {
         try {
-          const r = await api.revealField(entry.id, field);
+          const r = await api.revealField(entry.id, field, vu);
           updateLatency(r.elapsedUs);
           scheduleSecretAutoHide();
           return r.value ?? '';
@@ -1172,9 +1845,10 @@ async function copyRawText(text, btn, label) {
   }
 }
 
-async function copySpecificEntryField(entryId, field, btn) {
+async function copySpecificEntryField(entryId, field, btn, optVaultUuid = '') {
+  const vu = optVaultUuid || activeTargetVaultUuid();
   try {
-    const res = await api.copyField(entryId, field);
+    const res = await api.copyField(entryId, field, vu);
     updateLatency(res.elapsedUs);
     reportCopyButton(btn, true);
     startClipboardCountdown(30);
@@ -1185,8 +1859,8 @@ async function copySpecificEntryField(entryId, field, btn) {
       const fKey = field === 'totp' ? 'totp' : field;
       const valRes =
         fKey === 'totp'
-          ? await api.fetchTotp(entryId).then((t) => ({ value: t.totpCode }))
-          : await api.revealField(entryId, fKey);
+          ? await api.fetchTotp(entryId, false, vu).then((t) => ({ value: t.totpCode }))
+          : await api.revealField(entryId, fKey, vu);
       if (valRes?.value && (await fallbackBrowserCopy(valRes.value, field))) {
         reportCopyButton(btn, true);
         return;
@@ -1210,7 +1884,7 @@ async function toggleRevealPassword(forceHide = false) {
     return;
   }
   try {
-    const res = await api.revealField(entry.id, 'password');
+    const res = await api.revealField(entry.id, 'password', entry.vaultUuid || activeTargetVaultUuid());
     updateLatency(res.elapsedUs);
     renderColoredPassword(inspectorRefs.passwordEl, res.value || '');
     inspectorRefs.passwordEl.classList.remove('is-masked');
@@ -1228,23 +1902,28 @@ async function toggleRevealNotes(forceHide = false) {
   const entry = getState().inspectedEntry;
   if (!entry || !inspectorRefs?.notesEl) return;
   if (forceHide || inspectorRefs.notesRevealed) {
+    inspectorRefs.notesEl.replaceChildren();
     inspectorRefs.notesEl.textContent = 'Protected notes hidden — click Show to decrypt.';
+    inspectorRefs.notesEl.classList.remove('notes-md');
     inspectorRefs.notesEl.classList.add('is-masked', 'muted');
     inspectorRefs.notesRevealed = false;
     inspectorRefs.revealNotesBtn?.setAttribute('aria-pressed', 'false');
     const lbl = inspectorRefs.revealNotesBtn?.querySelector('.btn-label-inline');
     if (lbl) lbl.textContent = 'Show';
+    ariaNotify('Notes hidden');
     return;
   }
   try {
-    const res = await api.revealField(entry.id, 'notes');
+    const res = await api.revealField(entry.id, 'notes', entry.vaultUuid || activeTargetVaultUuid());
     updateLatency(res.elapsedUs);
-    inspectorRefs.notesEl.textContent = res.value || '(empty)';
     inspectorRefs.notesEl.classList.remove('is-masked', 'muted');
+    inspectorRefs.notesEl.classList.add('notes-md');
+    renderSafeMarkdown(inspectorRefs.notesEl, res.value || '');
     inspectorRefs.notesRevealed = true;
     inspectorRefs.revealNotesBtn?.setAttribute('aria-pressed', 'true');
     const lbl = inspectorRefs.revealNotesBtn?.querySelector('.btn-label-inline');
     if (lbl) lbl.textContent = 'Hide';
+    ariaNotify('Encrypted notes revealed cleanly');
   } catch (err) {
     showToast(err.message || 'Failed to reveal notes', 'error');
   }
@@ -1261,7 +1940,7 @@ async function toggleRevealTotpSecret(forceHide = false) {
     return;
   }
   try {
-    const res = await api.revealField(entry.id, 'totpSpec');
+    const res = await api.revealField(entry.id, 'totpSpec', entry.vaultUuid || activeTargetVaultUuid());
     updateLatency(res.elapsedUs);
     inspectorRefs.totpSecretEl.textContent = res.value || '';
     inspectorRefs.totpSecretEl.hidden = false;
@@ -1277,19 +1956,30 @@ async function openLargeTypeModal() {
   const entry = getState().inspectedEntry;
   if (!entry) return;
   try {
-    const res = await api.revealField(entry.id, 'password');
+    const res = await api.revealField(entry.id, 'password', entry.vaultUuid || activeTargetVaultUuid());
     updateLatency(res.elapsedUs);
     const pw = res.value || '';
     clear(els.largeTypeGrid);
     Array.from(pw).forEach((ch, idx) => {
       let cls = 'lt-letter';
-      if (/[0-9]/.test(ch)) cls = 'lt-digit';
-      else if (/[^a-zA-Z0-9]/.test(ch)) cls = 'lt-sym';
+      let disp = ch;
+      let title = `Character ${idx + 1}`;
+      if (ch === ' ') {
+        cls = 'lt-space';
+        disp = '␣';
+        title = `Space at position ${idx + 1}`;
+      } else if (/[0-9]/.test(ch)) {
+        cls = 'lt-digit';
+        title = `Digit at position ${idx + 1}`;
+      } else if (/[^a-zA-Z0-9]/.test(ch)) {
+        cls = 'lt-sym';
+        title = `Symbol at position ${idx + 1}`;
+      }
       els.largeTypeGrid.appendChild(
         el(
           'div',
-          { className: `lt-cell ${cls}` },
-          el('span', { className: 'lt-char', textContent: ch }),
+          { className: `lt-cell ${cls}`, title },
+          el('span', { className: 'lt-char', textContent: disp }),
           el('span', { className: 'lt-idx', textContent: String(idx + 1) })
         )
       );
@@ -1308,7 +1998,7 @@ async function openLargeTypeModal() {
 async function openQrModal(entry) {
   if (!entry) return;
   try {
-    const res = await api.revealField(entry.id, 'totpUri');
+    const res = await api.revealField(entry.id, 'totpUri', entry.vaultUuid || activeTargetVaultUuid());
     updateLatency(res.elapsedUs);
     const uri = res.value || '';
     if (!uri) {
@@ -1348,7 +2038,7 @@ function startTotpCountdown() {
     updateTotpCountdownUI(inspectorRefs, rem, p);
     if (rem > prevRem) {
       try {
-        const res = await api.fetchTotp(cur.id, true);
+        const res = await api.fetchTotp(cur.id, true, cur.vaultUuid || activeTargetVaultUuid());
         cur.totpCode = res.totpCode;
         cur.totpPeriodSec = res.totpPeriodSec || p;
         cur.totpDigits = res.totpDigits || cur.totpDigits;
@@ -1364,12 +2054,13 @@ function startTotpCountdown() {
 
 /* ---------------- Item Meta / Trash / Duplicate / Editor ---------------- */
 
-async function toggleFavoriteForId(id, fav) {
+async function toggleFavoriteForId(id, fav, optVaultUuid = '') {
+  const vu = optVaultUuid || activeTargetVaultUuid();
   try {
-    const res = await api.patchEntryMeta(id, { favorite: fav });
+    const res = await api.patchEntryMeta(id, { favorite: fav, ...(vu ? { vaultUuid: vu } : {}) });
     updateLatency(res.elapsedUs);
     const cur = getState().inspectedEntry;
-    if (cur && cur.id === id) {
+    if (cur && cur.id === id && (!vu || cur.vaultUuid === vu)) {
       cur.favorite = fav;
       updateInspectorFavoriteUI(inspectorRefs, fav);
     }
@@ -1380,9 +2071,10 @@ async function toggleFavoriteForId(id, fav) {
   }
 }
 
-async function setEntryArchived(id, archived) {
+async function setEntryArchived(id, archived, optVaultUuid = '') {
+  const vu = optVaultUuid || activeTargetVaultUuid();
   try {
-    const res = await api.patchEntryMeta(id, { archived });
+    const res = await api.patchEntryMeta(id, { archived, ...(vu ? { vaultUuid: vu } : {}) });
     updateLatency(res.elapsedUs);
     await loadEntries(true);
     void ensureAuditLoaded(true);
@@ -1392,9 +2084,10 @@ async function setEntryArchived(id, archived) {
   }
 }
 
-async function moveEntryToTrash(id) {
+async function moveEntryToTrash(id, optVaultUuid = '') {
+  const vu = optVaultUuid || activeTargetVaultUuid();
   try {
-    const res = await api.patchEntryMeta(id, { trashed: true, favorite: false });
+    const res = await api.patchEntryMeta(id, { trashed: true, favorite: false, ...(vu ? { vaultUuid: vu } : {}) });
     updateLatency(res.elapsedUs);
     await loadEntries(true);
     void ensureAuditLoaded(true);
@@ -1404,9 +2097,10 @@ async function moveEntryToTrash(id) {
   }
 }
 
-async function restoreEntryById(id) {
+async function restoreEntryById(id, optVaultUuid = '') {
+  const vu = optVaultUuid || activeTargetVaultUuid();
   try {
-    const res = await api.patchEntryMeta(id, { trashed: false });
+    const res = await api.patchEntryMeta(id, { trashed: false, ...(vu ? { vaultUuid: vu } : {}) });
     updateLatency(res.elapsedUs);
     await loadEntries(true);
     void ensureAuditLoaded(true);
@@ -1416,12 +2110,13 @@ async function restoreEntryById(id) {
   }
 }
 
-async function duplicateEntryById(id) {
+async function duplicateEntryById(id, optVaultUuid = '') {
+  const vu = optVaultUuid || activeTargetVaultUuid();
   try {
-    const res = await api.duplicateEntry(id);
+    const res = await api.duplicateEntry(id, vu);
     updateLatency(res.elapsedUs);
     await loadEntries(false);
-    if (res.id) await selectEntry(res.id);
+    if (res.id) await selectEntry(res.id, res.vaultUuid || vu);
     void ensureAuditLoaded(true);
     showToast('Item duplicated cleanly inside encrypted vault.', 'success');
   } catch (err) {
@@ -1433,12 +2128,30 @@ function promptDeletePermanent(entry) {
   if (!entry) return;
   pendingDeleteMode = 'permanent';
   pendingDeleteId = entry.id;
+  pendingDeleteTarget = { id: entry.id, vaultUuid: entry.vaultUuid || activeTargetVaultUuid() };
   els.deleteEntryName.textContent = entry.title || 'this item';
   showDialogError(els.deleteError, '');
   els.deleteDialog.showModal();
 }
 
+function guardUnsavedEditor(proceedFn) {
+  if (!getState().composerOpen || !editorCtrl?.isDirty?.()) {
+    proceedFn?.();
+    return;
+  }
+  pendingUnsavedAction = proceedFn;
+  els.unsavedDialog?.showModal();
+}
+
 async function openInPlaceEditor(mode = 'edit', sourceEntry = null, initialType = 'login') {
+  if (getState().composerOpen && editorCtrl?.isDirty?.()) {
+    guardUnsavedEditor(() => {
+      editorCtrl?.markClean?.();
+      editorCtrl = null;
+      void openInPlaceEditor(mode, sourceEntry, initialType);
+    });
+    return;
+  }
   const { activeNav } = getState();
   if (activeNav === 'watchtower' || activeNav === 'totp') {
     setState({ activeNav: 'all' });
@@ -1449,11 +2162,13 @@ async function openInPlaceEditor(mode = 'edit', sourceEntry = null, initialType 
 
   let prefill = null;
   if (mode === 'edit' && sourceEntry) {
+    const vu = sourceEntry.vaultUuid || activeTargetVaultUuid();
     try {
-      const secrets = await api.revealField(sourceEntry.id, 'all-edit');
+      const secrets = await api.revealField(sourceEntry.id, 'all-edit', vu);
       updateLatency(secrets.elapsedUs);
       prefill = {
         ...sourceEntry,
+        vaultUuid: vu,
         password: secrets.password || '',
         notes: secrets.notes || '',
         totpSpec: secrets.totpSpec || '',
@@ -1467,7 +2182,10 @@ async function openInPlaceEditor(mode = 'edit', sourceEntry = null, initialType 
     const folder = activeNav.startsWith('folder:') ? activeNav.slice(7) : getState().lastUsedFolder || '';
     const collection = activeNav.startsWith('col:') ? activeNav.slice(4) : '';
     const tags = activeNav.startsWith('tag:') ? [activeNav.slice(4)] : [];
+    const unlockedV = (getState().vaults || []).find((v) => v.uuid === getState().activeVaultUuid && v.unlocked) ||
+                      (getState().vaults || []).find((v) => v.unlocked);
     prefill = {
+      vaultUuid: unlockedV?.uuid || activeTargetVaultUuid(),
       itemType: initialType,
       folder,
       collection,
@@ -1479,13 +2197,14 @@ async function openInPlaceEditor(mode = 'edit', sourceEntry = null, initialType 
   setState({ composerOpen: true, composerMode: mode });
   setWorkspacePaneMode('editor');
 
-  renderInPlaceEditor({
+  editorCtrl = renderInPlaceEditor({
     container: els.editorCard,
     mode,
     entry: prefill,
     initialType,
-    onSave: async (data) => await saveInPlaceEditor({ ...data, revision: prefill.revision }),
-    onCancel: cancelInPlaceEdit,
+    availableEntries: getState().entries,
+    onSave: async (data) => await saveInPlaceEditor({ ...data, revision: prefill.revision, vaultUuid: data.vaultUuid || prefill.vaultUuid }),
+    onCancel: () => guardUnsavedEditor(cancelInPlaceEdit),
     onGenerate: async ({ mode: gm, length, words }) => {
       const res = await api.generateSecret({
         mode: gm || 'password',
@@ -1507,9 +2226,11 @@ async function openInPlaceEditor(mode = 'edit', sourceEntry = null, initialType 
 async function saveInPlaceEditor(data) {
   if (!data.title) throw new Error('Title is required');
   if (data.folder) setState({ lastUsedFolder: data.folder });
+  const vu = data.vaultUuid || activeTargetVaultUuid();
 
   if (data.mode === 'edit' && data.id) {
     const res = await api.updateEntry(data.id, {
+      vaultUuid: vu || undefined,
       revision: data.revision,
       title: data.title,
       username: data.username,
@@ -1531,13 +2252,14 @@ async function saveInPlaceEditor(data) {
     updateLatency(res.elapsedUs);
     setState({ composerOpen: false });
     await loadEntries(true);
-    await selectEntry(data.id);
+    await selectEntry(data.id, res.vaultUuid || vu);
     void ensureAuditLoaded(true);
     showToast('Item updated in encrypted vault.', 'success');
     return;
   }
 
   const res = await api.createEntry({
+    vaultUuid: vu || undefined,
     title: data.title,
     username: data.username,
     url: data.url,
@@ -1556,12 +2278,14 @@ async function saveInPlaceEditor(data) {
   updateLatency(res.elapsedUs);
   setState({ composerOpen: false });
   await loadEntries(false);
-  if (res.id) await selectEntry(res.id);
+  if (res.id) await selectEntry(res.id, res.vaultUuid || vu);
   void ensureAuditLoaded(true);
   showToast('Item encrypted & saved to vault.', 'success');
 }
 
 function cancelInPlaceEdit() {
+  editorCtrl?.markClean?.();
+  editorCtrl = null;
   setState({ composerOpen: false });
   const cur = getState().inspectedEntry;
   renderInspector(cur);
@@ -1569,10 +2293,11 @@ function cancelInPlaceEdit() {
 
 async function quickReplacePassword(entry, btn) {
   if (!entry) return;
+  const vu = entry.vaultUuid || activeTargetVaultUuid();
   if (btn) btn.disabled = true;
   try {
     // Audit summaries contain fewer fields than the inspector. Use a complete snapshot.
-    if (!entry.revision) entry = (await api.inspectEntry(entry.id)).entry;
+    if (!entry.revision) entry = (await api.inspectEntry(entry.id, vu)).entry;
     const gen = await api.generateSecret({
       mode: 'password',
       length: 24,
@@ -1585,6 +2310,7 @@ async function quickReplacePassword(entry, btn) {
     const newPw = gen.password || '';
     if (!newPw) throw new Error('Generator returned empty secret');
     const res = await api.updateEntry(entry.id, {
+      vaultUuid: vu || undefined,
       revision: entry.revision,
       title: entry.title,
       username: entry.username || '',
@@ -1615,19 +2341,21 @@ async function loadEntries(preserveSelection = true) {
     ...e,
     itemType: inferEntryType(e),
   }));
-  setState({ entries });
+  setState({ entries, scopeSummary: res.scopeSummary || null });
+  renderScopeStatusBanner();
   updateSidebarNavigation();
   applyFilters();
   renderEntriesList();
 
-  const { activeNav, filteredEntries, selectedId, composerOpen } = getState();
+  const { activeNav, filteredEntries, selectedKey, composerOpen } = getState();
   if (activeNav === 'watchtower' || activeNav === 'totp' || composerOpen) return;
 
   if (filteredEntries.length > 0) {
-    const nextId = preserveSelection && filteredEntries.some((e) => e.id === selectedId) ? selectedId : filteredEntries[0].id;
-    await selectEntry(nextId);
+    const match = preserveSelection && selectedKey && filteredEntries.find((e) => entryKey(e) === selectedKey);
+    const target = match || filteredEntries[0];
+    await selectEntry(target);
   } else {
-    setState({ selectedId: null, inspectedEntry: null });
+    setState({ selectedId: null, selectedVaultUuid: '', selectedKey: null, inspectedEntry: null });
     renderInspector(null);
   }
 }
@@ -1639,7 +2367,10 @@ async function ensureAuditLoaded(force = false) {
     const res = await api.fetchAudit();
     updateLatency(res.elapsedUs);
     const auditMap = new Map();
-    for (const item of res.items || []) auditMap.set(item.id, item);
+    for (const item of res.items || []) {
+      auditMap.set(entryKey(item), item);
+      if (!item.vaultUuid) auditMap.set(item.id, item);
+    }
     setState({ audit: res, auditMap });
     updateSidebarNavigation();
     if (getState().activeNav !== 'watchtower' && getState().activeNav !== 'totp') {
@@ -1655,6 +2386,15 @@ async function loadWatchtower(force = true) {
   const audit = await ensureAuditLoaded(force);
   if (!audit) return;
   const { entries, watchtowerFilter } = getState();
+  const inspectTarget = (entOrId) => {
+    const obj = typeof entOrId === 'object' ? entOrId : entries.find((x) => x.id === entOrId);
+    if (obj) {
+      setState({ selectedId: obj.id, selectedVaultUuid: obj.vaultUuid || '', selectedKey: entryKey(obj) });
+    } else {
+      setState({ selectedId: entOrId, selectedKey: entryKey(entOrId, activeTargetVaultUuid()) });
+    }
+    void switchView('all');
+  };
   watchtowerRefs = renderWatchtowerView({
     container: els.watchtowerView,
     auditCache: audit,
@@ -1675,18 +2415,12 @@ async function loadWatchtower(force = true) {
             auditCache: getState().audit,
             allEntries: getState().entries,
             wtFilter: f,
-            onInspectItem: (id) => {
-              setState({ selectedId: id });
-              void switchView('all');
-            },
+            onInspectItem: inspectTarget,
             onQuickReplacePassword: (ent, btn) => void quickReplacePassword(ent, btn),
           });
         }
       },
-      onInspectItem: (id) => {
-        setState({ selectedId: id });
-        void switchView('all');
-      },
+      onInspectItem: inspectTarget,
       onQuickReplacePassword: (ent, btn) => void quickReplacePassword(ent, btn),
       onRefresh: () => void loadWatchtower(true),
     },
@@ -1714,12 +2448,17 @@ function renderCurrentTotpGrid() {
         totpFilterQuery = '';
         renderCurrentTotpGrid();
       },
-      onCopyCode: async (id, cardEl) => {
-        await copySpecificEntryField(id, 'totp', null);
+      onCopyCode: async (id, cardEl, item) => {
+        await copySpecificEntryField(id, 'totp', null, item?.vaultUuid || activeTargetVaultUuid());
         flashTotpCardCopied(cardEl);
       },
-      onInspectItem: (id) => {
-        setState({ selectedId: id });
+      onInspectItem: (itemOrId) => {
+        const obj = typeof itemOrId === 'object' ? itemOrId : getState().entries.find((e) => e.id === itemOrId);
+        if (obj) {
+          setState({ selectedId: obj.id, selectedVaultUuid: obj.vaultUuid || '', selectedKey: entryKey(obj) });
+        } else {
+          setState({ selectedId: itemOrId, selectedKey: entryKey(itemOrId, activeTargetVaultUuid()) });
+        }
         void switchView('all');
       },
     },
@@ -1876,7 +2615,7 @@ function openTransferDialog(tab = 'export') {
 async function refreshKeyslotsTable() {
   showDialogError(els.emergencyError, '');
   try {
-    const res = await api.fetchKeyslots();
+    const res = await api.fetchKeyslots(activeTargetVaultUuid());
     updateLatency(res.elapsedUs);
     const slots = res.keyslots || [];
     setState({ keyslots: slots });
@@ -1907,7 +2646,7 @@ async function refreshKeyslotsTable() {
                 textContent: 'Revoke',
                 onClick: async () => {
                   try {
-                    await api.revokeKeyslot(sl.id);
+                    await api.revokeKeyslot(sl.id, activeTargetVaultUuid());
                     await refreshKeyslotsTable();
                     showToast('Keyslot revoked.', 'info');
                   } catch (err) {
@@ -1983,8 +2722,18 @@ function renderGateScreen() {
         await refreshState();
         showToast(`Recovered via "${res.matchedSlotLabel}".`, 'success');
       },
-      onSwitchVaultGate: async (filename) => {
-        await handleSwitchVault(filename);
+      onSwitchVaultGate: async (target) => {
+        await handleSwitchVault(target);
+      },
+      onResetRegistry: async () => {
+        if (!confirm('Reset corrupted vault registry? Your vault .db files stay on disk and can be re-enrolled.')) return;
+        try {
+          await api.resetRegistry();
+          await refreshState();
+          showToast('Vault registry reset.', 'success');
+        } catch (err) {
+          showToast(err.message || 'Registry reset failed', 'error');
+        }
       },
     },
   });
@@ -1998,15 +2747,22 @@ function showGateView(which) {
   gateRefs.createCard.hidden = which !== 'create';
   gateRefs.unlockCard.hidden = which !== 'unlock';
 
-  const vaults = getState().vaults || [];
+  const { vaults = [], registryStatus, registryError } = getState();
+  if (gateRefs.registryBanner) {
+    const regBad = Boolean(registryStatus && registryStatus !== 'ok');
+    gateRefs.registryBanner.hidden = !(which === 'unlock' && regBad);
+    if (regBad) {
+      gateRefs.registryMsg.textContent = registryError || 'Vault registry is corrupt or unsafe.';
+    }
+  }
   if (which === 'unlock' && vaults.length > 1) {
     gateRefs.vaultSelectWrap.hidden = false;
     clear(gateRefs.vaultSelect);
     for (const v of vaults) {
       gateRefs.vaultSelect.appendChild(
         el('option', {
-          value: v.filename,
-          textContent: `${v.filename === 'vault.db' ? 'Personal Vault' : v.filename.replace(/\.db$/i, '')} (${v.filename})`,
+          value: v.uuid || v.filename,
+          textContent: `Locked Vault (${v.filename})`,
           selected: v.active,
         })
       );
@@ -2037,6 +2793,8 @@ async function lockVaultNow(toastMsg = 'Vault locked and agent DEK wiped.') {
     entries: [],
     filteredEntries: [],
     selectedId: null,
+    selectedVaultUuid: '',
+    selectedKey: null,
     selectedIds: new Set(),
     inspectedEntry: null,
     audit: null,
@@ -2057,6 +2815,8 @@ function handleExternalLockDetected() {
     entries: [],
     filteredEntries: [],
     selectedId: null,
+    selectedVaultUuid: '',
+    selectedKey: null,
     selectedIds: new Set(),
     inspectedEntry: null,
     audit: null,
@@ -2070,17 +2830,28 @@ function handleExternalLockDetected() {
 
 async function refreshState() {
   try {
-    const [statusRes, vaultsRes] = await Promise.all([
+    const [statusRes, vaultsRes, journalRes] = await Promise.all([
       api.fetchStatus(),
-      api.fetchVaults().catch(() => ({ vaults: [], activeVault: '' })),
+      api.fetchVaults().catch((e) => e?.data || { vaults: [], namespaces: [], collections: [], activeVault: '' }),
+      api.fetchJournal().catch(() => ({ journal: [] })),
     ]);
     updateLatency(statusRes.elapsedUs);
+    const anyUnlocked = Boolean(statusRes.unlocked) || Number(statusRes.slotsUsed || 0) > 0;
+    const regStatus = statusRes.registryStatus || vaultsRes.registryStatus || 'ok';
+    const regErr = statusRes.registryError || vaultsRes.registryError || '';
     setState({
       status: statusRes,
-      unlocked: Boolean(statusRes.unlocked),
+      unlocked: anyUnlocked,
       initialized: Boolean(statusRes.initialized),
       activeVault: statusRes.activeVault || vaultsRes.activeVault || '',
+      activeVaultUuid: statusRes.activeVaultUuid || vaultsRes.activeVaultUuid || '',
+      registryStatus: regStatus,
+      registryError: regErr,
+      namespaces: statusRes.namespaces || vaultsRes.namespaces || [],
       vaults: vaultsRes.vaults || [],
+      collections: statusRes.collections || vaultsRes.collections || [],
+      selection: statusRes.selection || vaultsRes.selection || { type: 'vault', targetId: '', activeVaultUuid: statusRes.activeVaultUuid || '' },
+      journal: journalRes.journal || [],
     });
 
     if (gateRefs) {
@@ -2088,12 +2859,12 @@ async function refreshState() {
       gateRefs.versionBadge.textContent = statusRes.activeVault || 'Lockfast C11';
     }
 
-    if (!statusRes.initialized) {
+    if (!statusRes.initialized && (vaultsRes.vaults || []).length <= 1 && !anyUnlocked && regStatus === 'ok') {
       stopIdleTimer();
       showGateView('create');
       return;
     }
-    if (!statusRes.unlocked) {
+    if (!anyUnlocked) {
       stopIdleTimer();
       showGateView('unlock');
       return;
@@ -2260,33 +3031,34 @@ function wireEvents() {
   // List arrow-key navigation
   els.entriesList.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
-    const { filteredEntries, selectedId } = getState();
+    const { filteredEntries, selectedKey } = getState();
     if (!filteredEntries.length) return;
-    const curIdx = filteredEntries.findIndex((item) => item.id === selectedId);
+    const curIdx = filteredEntries.findIndex((item) => entryKey(item) === selectedKey);
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       const next = filteredEntries[Math.min(filteredEntries.length - 1, Math.max(0, curIdx + 1))];
       if (next) {
-        void selectEntry(next.id);
-        els.entriesList.querySelector(`.entry-row[data-id="${next.id}"]`)?.focus();
+        void selectEntry(next);
+        els.entriesList.querySelector(`.entry-row[data-key="${CSS.escape(entryKey(next))}"]`)?.focus();
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       const prev = filteredEntries[Math.max(0, curIdx - 1)];
       if (prev) {
-        void selectEntry(prev.id);
-        els.entriesList.querySelector(`.entry-row[data-id="${prev.id}"]`)?.focus();
+        void selectEntry(prev);
+        els.entriesList.querySelector(`.entry-row[data-key="${CSS.escape(entryKey(prev))}"]`)?.focus();
       }
     }
   });
 
   // Delete confirmation dialog
   els.confirmDeleteBtn.addEventListener('click', async () => {
-    if (!pendingDeleteId) return;
+    const delTarget = pendingDeleteTarget || (pendingDeleteId ? { id: pendingDeleteId, vaultUuid: activeTargetVaultUuid() } : null);
+    if (!delTarget) return;
     els.confirmDeleteBtn.disabled = true;
     showDialogError(els.deleteError, '');
     try {
-      const res = await api.deleteEntry(pendingDeleteId);
+      const res = await api.deleteEntry(delTarget.id, delTarget.vaultUuid);
       updateLatency(res.elapsedUs);
       els.deleteDialog.close();
       await loadEntries(true);
@@ -2359,7 +3131,8 @@ function wireEvents() {
       const { blob, filename, exported, elapsedUs } = await api.exportVault(
         els.exportFormat.value,
         els.exportPassword.value,
-        Boolean(els.exportConsent?.checked)
+        Boolean(els.exportConsent?.checked),
+        activeTargetVaultUuid()
       );
       updateLatency(elapsedUs);
       const url = URL.createObjectURL(blob);
@@ -2388,6 +3161,8 @@ function wireEvents() {
       const fd = new FormData();
       fd.set('file', file);
       fd.set('format', els.importFormat.value);
+      const targetVu = activeTargetVaultUuid();
+      if (targetVu) fd.set('vaultUuid', targetVu);
       if (els.importPassword.value) fd.set('password', els.importPassword.value);
       const res = await api.importVault(fd);
       updateLatency(res.elapsedUs);
@@ -2428,10 +3203,12 @@ function wireEvents() {
     }
     els.ksCreateBtn.disabled = true;
     try {
+      const vu = activeTargetVaultUuid();
       const res = await api.createKeyslot({
         threshold,
         shares,
         label: els.ksLabel.value.trim(),
+        ...(vu ? { vaultUuid: vu } : {}),
       });
       updateLatency(res.elapsedUs);
       els.ksGeneratedTitle.textContent = `${res.label} (${res.threshold}-of-${res.shares})`;
@@ -2468,7 +3245,7 @@ function wireEvents() {
     showDialogError(els.emergencyError, '');
     els.rotateDekBtn.disabled = true;
     try {
-      const res = await api.rotateDek(els.rotateDekPw.value);
+      const res = await api.rotateDek(els.rotateDekPw.value, activeTargetVaultUuid());
       updateLatency(res.elapsedUs);
       els.rotateDekPw.value = '';
       els.ksGeneratedBox.hidden = true;
@@ -2491,16 +3268,137 @@ function wireEvents() {
     }
     const name = els.vaultCreateName.value.trim();
     const pw = els.vaultCreatePw.value;
+    const nsId = els.vaultCreateNs?.value || '';
     try {
-      const res = await api.createNamedVault(name, pw);
+      const res = await api.createNamedVault(name, pw, nsId ? { namespaceId: nsId } : {});
       updateLatency(res.elapsedUs);
       els.vaultCreatePw.value = '';
       els.vaultCreateConfirm.value = '';
       els.vaultCreateDialog.close();
       await refreshState();
-      showToast(`Created & unlocked vault "${res.filename}"`, 'success');
+      showToast(`Created & unlocked vault "${res.displayName || res.filename}"`, 'success');
     } catch (err) {
       showDialogError(els.vaultCreateError, err.message || 'Vault creation failed');
+    }
+  });
+
+  // Peer Vault Unlock Form
+  els.vaultUnlockForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.vaultUnlockError, '');
+    try {
+      const res = await api.unlockSpecificVault(pendingUnlockVaultUuid, els.vaultUnlockPw.value);
+      updateLatency(res.elapsedUs);
+      els.vaultUnlockPw.value = '';
+      els.vaultUnlockDialog.close();
+      await refreshState();
+      showToast('Peer vault unlocked.', 'success');
+    } catch (err) {
+      showDialogError(els.vaultUnlockError, err.message || 'Unlock failed');
+    }
+  });
+
+  // Collection Create / Edit / Delete
+  els.collectionForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.collectionError, '');
+    const vaultUuids = [...els.collectionVaultsList.querySelectorAll('input[type="checkbox"]:checked')].map((cb) => cb.value);
+    if (vaultUuids.length === 0) {
+      showDialogError(els.collectionError, 'Select at least one vault for this collection.');
+      return;
+    }
+    try {
+      const res = await api.saveCollection({
+        id: els.collectionEditId.value || undefined,
+        name: els.collectionEditName.value.trim(),
+        vaultUuids,
+      });
+      els.collectionDialog.close();
+      await handleSelectScope('collection', res.id);
+      showToast('Collection saved.', 'success');
+    } catch (err) {
+      showDialogError(els.collectionError, err.message || 'Failed saving collection');
+    }
+  });
+
+  els.collectionDeleteBtn.addEventListener('click', async () => {
+    const cid = els.collectionEditId.value;
+    if (!cid) return;
+    try {
+      await api.deleteCollection(cid);
+      els.collectionDialog.close();
+      await refreshState();
+      showToast('Collection removed.', 'info');
+    } catch (err) {
+      showDialogError(els.collectionError, err.message || 'Failed deleting collection');
+    }
+  });
+
+  // Cross-vault Item Transfer
+  els.transferItemForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.xferItemError, '');
+    const dstU = els.xferItemDst.value;
+    const kind = els.xferItemKind.value;
+    if (!dstU || pendingTransferItems.length === 0) return;
+    const bySrc = new Map();
+    for (const it of pendingTransferItems) {
+      if (it.vaultUuid === dstU) continue;
+      if (!bySrc.has(it.vaultUuid)) bySrc.set(it.vaultUuid, []);
+      bySrc.get(it.vaultUuid).push(it.id);
+    }
+    if (bySrc.size === 0) {
+      showDialogError(els.xferItemError, 'Destination vault must differ from source vault.');
+      return;
+    }
+    els.xferItemSubmit.disabled = true;
+    try {
+      let totalDone = 0;
+      for (const [srcU, itemIds] of bySrc) {
+        const res = await api.transferEntries({ kind, srcVaultUuid: srcU, dstVaultUuid: dstU, itemIds });
+        totalDone += Number(res.completedItems || itemIds.length);
+      }
+      els.transferItemDialog.close();
+      setState({ selectedIds: new Set() });
+      await loadEntries(true);
+      void ensureAuditLoaded(true);
+      showToast(`${kind === 'move' ? 'Moved' : 'Copied'} ${totalDone} item(s).`, 'success');
+    } catch (err) {
+      showDialogError(els.xferItemError, err.message || 'Transfer failed');
+    } finally {
+      els.xferItemSubmit.disabled = false;
+    }
+  });
+
+  // Vault Manager forms
+  els.vmNewVaultBtn.addEventListener('click', () => {
+    els.vaultManageDialog.close();
+    openCreateVaultDialog();
+  });
+  els.vmEnrollForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.vaultManageError, '');
+    try {
+      await api.enrollVault(els.vmEnrollPath.value.trim(), els.vmEnrollNs.value);
+      els.vmEnrollPath.value = '';
+      await renderVaultManagerLists();
+      await refreshState();
+      showToast('Enrolled existing vault into registry.', 'success');
+    } catch (err) {
+      showDialogError(els.vaultManageError, err.message || 'Enroll failed');
+    }
+  });
+  els.vmNsForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showDialogError(els.vaultManageError, '');
+    try {
+      await api.createNamespace(els.vmNsName.value.trim(), els.vmNsKind.value);
+      els.vmNsName.value = '';
+      await renderVaultManagerLists();
+      await refreshState();
+      showToast('Namespace created.', 'success');
+    } catch (err) {
+      showDialogError(els.vaultManageError, err.message || 'Namespace creation failed');
     }
   });
 
@@ -2538,7 +3436,7 @@ function wireEvents() {
     }
     els.masterSaveBtn.disabled = true;
     try {
-      const res = await api.changeMasterPassword(els.curMasterPw.value, els.newMasterPw.value);
+      const res = await api.changeMasterPassword(els.curMasterPw.value, els.newMasterPw.value, activeTargetVaultUuid());
       updateLatency(res.elapsedUs);
       els.curMasterPw.value = '';
       els.newMasterPw.value = '';
@@ -2593,7 +3491,7 @@ function wireEvents() {
     if (e.key === '/' || (mod && e.key.toLowerCase() === 'f')) {
       e.preventDefault();
       els.searchQuery.focus();
-    } else if (e.key === '?') {
+    } else if (e.key === '?' || (mod && e.key === '/')) {
       e.preventDefault();
       els.helpDialog.showModal();
     } else if (e.key === 'a' && !mod && !getState().composerOpen) {
@@ -2605,14 +3503,75 @@ function wireEvents() {
     } else if (e.key === 'f' && !mod && getState().inspectedEntry && !getState().composerOpen) {
       e.preventDefault();
       const ent = getState().inspectedEntry;
-      void toggleFavoriteForId(ent.id, !ent.favorite);
-    } else if (e.key === 'c' && !mod && getState().inspectedEntry && !getState().composerOpen) {
+      void toggleFavoriteForId(ent.id, !ent.favorite, ent.vaultUuid);
+    } else if ((e.key === 'y' || e.key === 'c') && !mod && getState().inspectedEntry && !getState().composerOpen) {
       e.preventDefault();
-      void copySpecificEntryField(getState().inspectedEntry.id, 'password', null);
+      const ent = getState().inspectedEntry;
+      void copySpecificEntryField(ent.id, 'password', null, ent.vaultUuid);
+    } else if (e.key === 'u' && !mod && getState().inspectedEntry && !getState().composerOpen) {
+      e.preventDefault();
+      const ent = getState().inspectedEntry;
+      if (ent.username) void copyRawText(ent.username, null, 'Username');
+    } else if (e.key === 't' && !mod && getState().inspectedEntry && !getState().composerOpen) {
+      e.preventDefault();
+      const ent = getState().inspectedEntry;
+      if (ent.hasTotp) void copySpecificEntryField(ent.id, 'totp', null, ent.vaultUuid);
+    } else if (e.key === 'r' && !mod && getState().inspectedEntry && !getState().composerOpen) {
+      e.preventDefault();
+      void toggleRevealPassword();
+    } else if (e.key === 'v' && !mod && !e.shiftKey && getState().inspectedEntry && !getState().composerOpen) {
+      e.preventDefault();
+      void openLargeTypeModal();
+    } else if (e.key === 'd' && !mod && getState().inspectedEntry && !getState().composerOpen) {
+      e.preventDefault();
+      const ent = getState().inspectedEntry;
+      if (Number(ent.trashedAt || 0) > 0) promptDeletePermanent(ent);
+      else void moveEntryToTrash(ent.id, ent.vaultUuid);
+    } else if (e.key === 'p' && !mod && !getState().composerOpen) {
+      e.preventDefault();
+      openGeneratorDialog();
+    } else if ((e.key === 'j' || e.key === 'k' || e.key === 'g' || e.key === 'G') && !mod && !getState().composerOpen) {
+      const list = getState().filteredEntries;
+      if (!list || list.length === 0) return;
+      e.preventDefault();
+      const curK = getState().selectedKey;
+      const curIdx = list.findIndex((item) => entryKey(item) === curK);
+      let nextIdx = 0;
+      if (e.key === 'j') nextIdx = curIdx < 0 ? 0 : Math.min(list.length - 1, curIdx + 1);
+      else if (e.key === 'k') nextIdx = curIdx <= 0 ? 0 : curIdx - 1;
+      else if (e.key === 'G') nextIdx = list.length - 1;
+      void selectEntry(list[nextIdx]);
+    } else if (e.key === 'T' && !mod && e.shiftKey) {
+      e.preventDefault();
+      const cur = getState().theme;
+      const next = cur === 'dark' ? 'light' : cur === 'light' ? 'auto' : 'dark';
+      applyThemePreference(next);
+      void persistVaultPrefs({ theme: next });
     } else if (e.key === 'L' && !mod && e.shiftKey) {
       e.preventDefault();
       void lockVaultNow();
     }
+  });
+
+  window.addEventListener('beforeunload', (e) => {
+    if (getState().composerOpen && editorCtrl?.isDirty?.()) {
+      e.preventDefault();
+    }
+  });
+
+  const closeUnsavedKeep = () => {
+    pendingUnsavedAction = null;
+    els.unsavedDialog?.close();
+  };
+  els.unsavedKeepBtn?.addEventListener('click', closeUnsavedKeep);
+  els.unsavedStayBtn?.addEventListener('click', closeUnsavedKeep);
+  els.unsavedDiscardBtn?.addEventListener('click', () => {
+    const fn = pendingUnsavedAction;
+    pendingUnsavedAction = null;
+    editorCtrl?.markClean?.();
+    editorCtrl = null;
+    els.unsavedDialog?.close();
+    fn?.();
   });
 }
 
@@ -2632,13 +3591,18 @@ async function bootstrap() {
     dialog: els.paletteDialog,
     getEntries: () => getState().entries,
     getAuditMap: () => getState().auditMap,
-    getTotpMap: () => new Map((getState().totpItems || []).map((t) => [t.id, t])),
+    getTotpMap: () => new Map((getState().totpItems || []).map((t) => [entryKey(t), t])),
     isUnlocked: () => getState().unlocked,
-    onSelectEntry: (id) => {
-      setState({ selectedId: id });
+    onSelectEntry: (entOrId) => {
+      const obj = typeof entOrId === 'object' ? entOrId : getSelectedEntryRecord();
+      if (obj) {
+        setState({ selectedId: obj.id, selectedVaultUuid: obj.vaultUuid || '', selectedKey: entryKey(obj) });
+      } else {
+        setState({ selectedId: entOrId });
+      }
       void switchView('all');
     },
-    onCopyEntryField: (id, field) => void copySpecificEntryField(id, field, null),
+    onCopyEntryField: (id, field, ent) => void copySpecificEntryField(id, field, null, ent?.vaultUuid),
     onAction: (action) => {
       if (action === 'toggle-theme') {
         const cur = getState().theme;

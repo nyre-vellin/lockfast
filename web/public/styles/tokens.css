@@ -75,6 +75,12 @@
     --accent-ink: light-dark(#0456B8, #93C5FD);
     --accent-text: #FFFFFF;
 
+    /* Density & Layout Tokens */
+    --density-row-py: 9px;
+    --density-row-px: 12px;
+    --density-card-pad: 1rem;
+    --density-gap: 0.85rem;
+
     --danger: light-dark(#B91C1C, #F87171);
     --danger-soft: light-dark(#FEF2F2, #2D1418);
     --warning: light-dark(#B45309, #FBBF24);
@@ -153,6 +159,45 @@
   :root[data-theme="dark"] {
     color-scheme: dark;
   }
+
+  :root[data-density="compact"] {
+    --density-row-py: 5px;
+    --density-row-px: 10px;
+    --density-card-pad: 0.72rem;
+    --density-gap: 0.6rem;
+  }
+
+  @media (prefers-contrast: more) {
+    :root {
+      --border-subtle: light-dark(#64748B, #64748B);
+      --border-strong: light-dark(#1E293B, #E2E8F0);
+      --text-secondary: light-dark(#1E293B, #E2E8F0);
+      --accent: light-dark(#00449E, #93C5FD);
+      --accent-ink: light-dark(#003780, #BFDBFE);
+    }
+  }
+
+  @media (forced-colors: active) {
+    :root {
+      --bg-sidebar: Canvas;
+      --bg-list: Canvas;
+      --bg-canvas: Canvas;
+      --bg-card: Canvas;
+      --bg-hover: Highlight;
+      --border-subtle: ButtonBorder;
+      --border-strong: CanvasText;
+      --text-primary: CanvasText;
+      --text-secondary: GrayText;
+      --accent: Highlight;
+      --accent-hover: Highlight;
+      --accent-soft: Highlight;
+      --accent-ink: HighlightText;
+      --accent-text: HighlightText;
+      --danger: CanvasText;
+      --warning: CanvasText;
+      --success: CanvasText;
+    }
+  }
 }
 
 @layer base {
@@ -166,6 +211,20 @@
     color: var(--text);
     line-height: 1.45;
     min-block-size: 100dvb;
+  }
+
+  h1,
+  h2,
+  h3,
+  th {
+    text-wrap: balance;
+  }
+
+  p,
+  blockquote,
+  .notes-display,
+  .notes-md {
+    text-wrap: pretty;
   }
 
   code,

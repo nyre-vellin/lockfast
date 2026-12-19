@@ -287,6 +287,25 @@ export function renderLockScreen({ container, handlers }) {
     )
   );
 
+  const registryBanner = el(
+    'div',
+    { id: 'gate-registry-banner', className: 'warn-box stack', hidden: true },
+    el('strong', { id: 'gate-registry-title', textContent: 'Vault registry requires attention' }),
+    el('p', { id: 'gate-registry-msg', className: 'muted', textContent: '' }),
+    el(
+      'button',
+      {
+        type: 'button',
+        id: 'gate-registry-reset-btn',
+        className: 'btn btn-danger btn-sm',
+        textContent: 'Reset Corrupted Registry',
+        onClick: async () => {
+          await handlers.onResetRegistry?.();
+        },
+      }
+    )
+  );
+
   const agentBadge = el('span', { id: 'unlock-agent-badge', className: 'gate-chip', textContent: 'Agent: —' });
   const versionBadge = el('span', { id: 'unlock-version-badge', className: 'gate-chip muted', textContent: 'Lockfast C11' });
 
@@ -294,6 +313,7 @@ export function renderLockScreen({ container, handlers }) {
     'section',
     { id: 'unlock-card', className: 'gate-card gate-card-unlock', hidden: true, 'aria-labelledby': 'unlock-heading' },
     buildBrandBanner('XChaCha20-Poly1305 · Argon2id · Safe Local Bridge'),
+    registryBanner,
     vaultSelectWrap,
     el('h2', { id: 'unlock-heading', className: 'gate-heading', textContent: 'Unlock Vault' }),
     unlockSubtitle,
@@ -351,6 +371,9 @@ export function renderLockScreen({ container, handlers }) {
     masterPassword,
     unlockError,
     unlockSubtitle,
+    registryBanner,
+    registryTitle: registryBanner.querySelector('#gate-registry-title'),
+    registryMsg: registryBanner.querySelector('#gate-registry-msg'),
     agentBadge,
     versionBadge,
     recoverPanel,

@@ -1321,7 +1321,14 @@ void model_query_parse(const char *raw_query, ModelQuery *out) {
             }
             if (*p == '"') p++;
         } else {
-            while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') {
+            bool in_q = false;
+            while (*p != '\0') {
+                if (*p == '"') {
+                    in_q = !in_q;
+                    p++;
+                    continue;
+                }
+                if (!in_q && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) break;
                 if (tl + 1U < sizeof(tok)) tok[tl++] = *p;
                 p++;
             }

@@ -6,6 +6,7 @@
 #include "db.h"
 #include "json_mini.h"
 #include "model.h"
+#include "registry.h"
 #include "runtime.h"
 #include "sandbox.h"
 #include "service.h"
@@ -1318,8 +1319,29 @@ typedef enum {
     CMD_EXPORT,
     CMD_IMPORT,
     CMD_AGENT,
-    CMD_EMERGENCY
+    CMD_EMERGENCY,
+    CMD_VAULT,
+    CMD_NAMESPACE,
+    CMD_COLLECTION,
+    CMD_COPY,
+    CMD_MOVE
 } CliCommand;
+
+typedef enum {
+    P4_NONE = 0,
+    P4_VAULT_LIST,
+    P4_VAULT_ENROLL,
+    P4_VAULT_CREATE,
+    P4_VAULT_RENAME,
+    P4_VAULT_REMOVE,
+    P4_NS_LIST,
+    P4_NS_CREATE,
+    P4_NS_RENAME,
+    P4_NS_DELETE,
+    P4_COLL_LIST,
+    P4_COLL_SAVE,
+    P4_COLL_DELETE
+} P4SubCmd;
 
 typedef enum {
     AGENT_SUB_STATUS = 0,
@@ -1352,7 +1374,9 @@ typedef enum {
 
 typedef struct {
     CliCommand      cmd;
+    P4SubCmd        p4_sub;
     const char     *vault_override;
+    const char     *registry_override;
     bool            show_help;
     bool            show_version;
     bool            reveal;
@@ -1361,7 +1385,14 @@ typedef struct {
     bool            no_sandbox;
     int             gen_len;
     const char     *target;
+    const char     *extra_arg;
     const char     *item_action;
+    const char     *opt_to_vault;
+    const char     *opt_namespace;
+    const char     *opt_kind;
+    const char     *opt_vaults;
+    const char     *opt_reassign;
+    bool            opt_delete_file;
     const char     *opt_title;
     const char     *opt_user;
     const char     *opt_url;
@@ -2013,9 +2044,15 @@ static void print_usage(const char *prog) {
     printf("  %s emergency revoke <id> [--rotate-dek]\n", prog);
     printf("                                     Revoke keyslot (and optionally rotate vault DEK / re-encrypt all entries)\n");
     printf("  %s emergency recover             Recover vault access from emergency shares and reset master password\n", prog);
+    printf("  %s vault <list|enroll|create|rename|remove> ...\n", prog);
+    printf("  %s namespace <list|create|rename|delete> ...\n", prog);
+    printf("  %s collection <list|save|delete> ...\n", prog);
+    printf("  %s copy|move <id|uuid> --to-vault <path|uuid> [--json]\n", prog);
     printf("  %s agent [status|lock|stop]        Query, lock, or stop lockfast-agent\n\n", prog);
     printf("Options:\n");
     printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/lockfast/vault.db)\n");
+    printf("  --registry <path>    Path to multi-vault registry JSON\n");
+    printf("  --to-vault <target>  Destination vault path or UUID for 'copy' / 'move'\n");
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
     printf("  --reveal             Reveal/include secret values on stdout instead of clipboard\n");
@@ -2089,6 +2126,30 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
                 return false;
             }
             out_opts->vault_override = v;
+        } else if (strcmp(arg, "--registry") == 0 || strncmp(arg, "--registry=", 11) == 0) {
+            const char *rv = parse_str_flag_val(argc, argv, &i, "--registry", 11U);
+            if (!rv || rv[0] == '\0') {
+                fprintf(stderr, "Option --registry requires a non-empty path.\n");
+                return false;
+            }
+            out_opts->registry_override = rv;
+        } else if (strcmp(arg, "--to-vault") == 0 || strncmp(arg, "--to-vault=", 11) == 0) {
+            out_opts->opt_to_vault = parse_str_flag_val(argc, argv, &i, "--to-vault", 11U);
+            if (!out_opts->opt_to_vault || out_opts->opt_to_vault[0] == '\0') return false;
+        } else if (strcmp(arg, "--namespace") == 0 || strncmp(arg, "--namespace=", 12) == 0) {
+            out_opts->opt_namespace = parse_str_flag_val(argc, argv, &i, "--namespace", 12U);
+            if (!out_opts->opt_namespace) return false;
+        } else if (strcmp(arg, "--kind") == 0 || strncmp(arg, "--kind=", 7) == 0) {
+            out_opts->opt_kind = parse_str_flag_val(argc, argv, &i, "--kind", 7U);
+            if (!out_opts->opt_kind) return false;
+        } else if (strcmp(arg, "--vaults") == 0 || strncmp(arg, "--vaults=", 9) == 0) {
+            out_opts->opt_vaults = parse_str_flag_val(argc, argv, &i, "--vaults", 9U);
+            if (!out_opts->opt_vaults) return false;
+        } else if (strcmp(arg, "--reassign") == 0 || strncmp(arg, "--reassign=", 11) == 0) {
+            out_opts->opt_reassign = parse_str_flag_val(argc, argv, &i, "--reassign", 11U);
+            if (!out_opts->opt_reassign) return false;
+        } else if (strcmp(arg, "--delete-file") == 0) {
+            out_opts->opt_delete_file = true;
         } else if (strcmp(arg, "--timeout") == 0 || strncmp(arg, "--timeout=", 10) == 0) {
             const char *tv = parse_str_flag_val(argc, argv, &i, "--timeout", 10U);
             int val = 0;
@@ -2400,6 +2461,81 @@ static bool parse_cli_args(int argc, char **argv, CliOptions *out_opts) {
             fprintf(stderr, "Usage: lockfast agent [status|lock|stop]\n");
             return false;
         }
+    } else if (strcmp(sub, "vault") == 0) {
+        out_opts->cmd = CMD_VAULT;
+        if (pos_count < 2U) {
+            fprintf(stderr, "Usage: lockfast vault <list|enroll|create|rename|remove> ...\n");
+            return false;
+        }
+        const char *vsub = pos[1];
+        if (strcmp(vsub, "list") == 0 && pos_count == 2U) {
+            out_opts->p4_sub = P4_VAULT_LIST;
+        } else if (strcmp(vsub, "enroll") == 0 && pos_count == 3U) {
+            out_opts->p4_sub = P4_VAULT_ENROLL;
+            out_opts->target = pos[2];
+        } else if (strcmp(vsub, "create") == 0 && pos_count == 3U) {
+            out_opts->p4_sub = P4_VAULT_CREATE;
+            out_opts->target = pos[2];
+        } else if (strcmp(vsub, "rename") == 0 && pos_count == 4U) {
+            out_opts->p4_sub = P4_VAULT_RENAME;
+            out_opts->target = pos[2];
+            out_opts->extra_arg = pos[3];
+        } else if (strcmp(vsub, "remove") == 0 && pos_count == 3U) {
+            out_opts->p4_sub = P4_VAULT_REMOVE;
+            out_opts->target = pos[2];
+        } else {
+            fprintf(stderr, "Usage: lockfast vault <list|enroll|create|rename|remove> ...\n");
+            return false;
+        }
+    } else if (strcmp(sub, "namespace") == 0) {
+        out_opts->cmd = CMD_NAMESPACE;
+        if (pos_count < 2U) {
+            fprintf(stderr, "Usage: lockfast namespace <list|create|rename|delete> ...\n");
+            return false;
+        }
+        const char *nsub = pos[1];
+        if (strcmp(nsub, "list") == 0 && pos_count == 2U) {
+            out_opts->p4_sub = P4_NS_LIST;
+        } else if (strcmp(nsub, "create") == 0 && pos_count == 3U) {
+            out_opts->p4_sub = P4_NS_CREATE;
+            out_opts->target = pos[2];
+        } else if (strcmp(nsub, "rename") == 0 && pos_count == 4U) {
+            out_opts->p4_sub = P4_NS_RENAME;
+            out_opts->target = pos[2];
+            out_opts->extra_arg = pos[3];
+        } else if (strcmp(nsub, "delete") == 0 && pos_count == 3U) {
+            out_opts->p4_sub = P4_NS_DELETE;
+            out_opts->target = pos[2];
+        } else {
+            fprintf(stderr, "Usage: lockfast namespace <list|create|rename|delete> ...\n");
+            return false;
+        }
+    } else if (strcmp(sub, "collection") == 0) {
+        out_opts->cmd = CMD_COLLECTION;
+        if (pos_count < 2U) {
+            fprintf(stderr, "Usage: lockfast collection <list|save|delete> ...\n");
+            return false;
+        }
+        const char *csub = pos[1];
+        if (strcmp(csub, "list") == 0 && pos_count == 2U) {
+            out_opts->p4_sub = P4_COLL_LIST;
+        } else if (strcmp(csub, "save") == 0 && pos_count == 3U && out_opts->opt_vaults) {
+            out_opts->p4_sub = P4_COLL_SAVE;
+            out_opts->target = pos[2];
+        } else if (strcmp(csub, "delete") == 0 && pos_count == 3U) {
+            out_opts->p4_sub = P4_COLL_DELETE;
+            out_opts->target = pos[2];
+        } else {
+            fprintf(stderr, "Usage: lockfast collection <list|save|delete> ...\n");
+            return false;
+        }
+    } else if (strcmp(sub, "copy") == 0 || strcmp(sub, "move") == 0) {
+        out_opts->cmd = (strcmp(sub, "copy") == 0) ? CMD_COPY : CMD_MOVE;
+        if (pos_count != 2U || !out_opts->opt_to_vault || out_opts->opt_to_vault[0] == '\0') {
+            fprintf(stderr, "Usage: lockfast %s <id|uuid> --to-vault <path|uuid> [--json]\n", sub);
+            return false;
+        }
+        out_opts->target = pos[1];
     } else {
         fprintf(stderr, "Unknown subcommand: %s\n", sub);
         return false;
@@ -2713,6 +2849,648 @@ static int run_cmd_agent(const CliOptions *opts) {
     }
     printf("lockfast-agent stopped.\n");
     return 0;
+}
+
+static bool unlock_existing_vault(LockfastSession *session,
+                                  char *pass1,
+                                  char *opt_keep_pw,
+                                  int *out_exit_code);
+
+static bool cli_resolve_registry_path(const CliOptions *opts, char *out_path, size_t cap) {
+    if (opts && opts->registry_override && opts->registry_override[0] != '\0') {
+        int n = snprintf(out_path, cap, "%s", opts->registry_override);
+        return n > 0 && (size_t)n < cap;
+    }
+    const char *env_reg = getenv("LOCKFAST_REGISTRY");
+    if (env_reg && env_reg[0] != '\0') {
+        int n = snprintf(out_path, cap, "%s", env_reg);
+        return n > 0 && (size_t)n < cap;
+    }
+    return registry_default_path(out_path, cap);
+}
+
+static bool cli_write_vault_display_name(LockfastSession *sess,
+                                         const char *uuid_str,
+                                         const char *display_name) {
+    if (!sess || !sess->unlocked || !sess->db || !display_name || display_name[0] == '\0') return false;
+    if (!model_validate_single_line(display_name, "Vault name", REGISTRY_NAME_MAX - 1U, false, NULL, 0U)) {
+        return false;
+    }
+    char *existing = NULL;
+    bool present = false;
+    (void)db_ext_get_vault_meta(sess->db, sess->dek, &existing, &present);
+
+    BjBuf patch = {0};
+    bool ok = bj_buf_cstr(&patch, "{\"displayName\":") &&
+              bj_buf_json_str(&patch, display_name) &&
+              bj_buf_ch(&patch, '}');
+    char *merged = NULL;
+    if (ok) {
+        merged = bjson_merge_objects((present && existing && existing[0] == '{') ? existing : "{}", patch.data);
+    }
+    bj_buf_free(&patch);
+    if (existing) {
+        crypto_wipe(existing, strlen(existing));
+        lockfast_secret_free(existing);
+    }
+    if (!merged) return false;
+
+    uint8_t u16[16];
+    const uint8_t *use_u = NULL;
+    if (uuid_str && model_uuid_parse(uuid_str, u16)) {
+        use_u = u16;
+    }
+    bool saved = db_ext_set_vault_meta_with_uuid(sess->db, sess->dek, use_u, DB_EXT_SCHEMA_V4, merged);
+    crypto_wipe(u16, sizeof(u16));
+    crypto_wipe(merged, strlen(merged));
+    free(merged);
+    return saved;
+}
+
+static const RegistryVault *cli_find_vault_by_id_or_path(const RegistryState *reg, const char *id_or_path) {
+    if (!reg || !id_or_path || id_or_path[0] == '\0') return NULL;
+    const RegistryVault *by_u = registry_find_vault_by_uuid(reg, id_or_path);
+    if (by_u) return by_u;
+    char canon[REGISTRY_PATH_MAX];
+    if (registry_canonical_path(id_or_path, canon, sizeof(canon), NULL, 0U)) {
+        const RegistryVault *by_c = registry_find_vault_by_path(reg, canon);
+        if (by_c) return by_c;
+    }
+    return registry_find_vault_by_path(reg, id_or_path);
+}
+
+static int run_cmd_p4_registry(const CliOptions *opts) {
+    char reg_path[REGISTRY_PATH_MAX];
+    if (!cli_resolve_registry_path(opts, reg_path, sizeof(reg_path))) {
+        return cli_print_service_err(opts->json_out, SVC_ERR, "Cannot resolve vault registry path");
+    }
+
+    char reg_dir[4096] = {0};
+    char v_dir[4096] = {0};
+    char sock_path[108];
+    char sock_dir[128] = {0};
+    bool use_agent = (!opts->no_agent && agent_default_socket_path(sock_path, sizeof(sock_path)));
+
+    char target_vault_path[REGISTRY_PATH_MAX];
+    target_vault_path[0] = '\0';
+    if (opts->p4_sub == P4_VAULT_CREATE && opts->target) {
+        if (strchr(opts->target, '/') != NULL) {
+            snprintf(target_vault_path, sizeof(target_vault_path), "%s", opts->target);
+        } else {
+            char def_vp[4096] = {0};
+            const char *base_src = reg_path;
+            if (!opts->registry_override && !getenv("LOCKFAST_REGISTRY") &&
+                db_default_vault_path(def_vp, sizeof(def_vp))) {
+                base_src = def_vp;
+            }
+            char bdir[4096];
+            if (!lockfast_sandbox_parent_dir(base_src, bdir, sizeof(bdir))) {
+                return cli_print_service_err(opts->json_out, SVC_ERR, "Cannot determine vault directory");
+            }
+            size_t tlen = strlen(opts->target);
+            bool has_ext = (tlen >= 3U && strcmp(opts->target + tlen - 3U, ".db") == 0);
+            bool safe_slug = true;
+            for (size_t i = 0U; i < tlen; i++) {
+                unsigned char c = (unsigned char)opts->target[i];
+                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')) {
+                    safe_slug = false;
+                    break;
+                }
+            }
+            int wn = 0;
+            if (safe_slug && tlen > 0U && tlen <= 60U) {
+                wn = snprintf(target_vault_path, sizeof(target_vault_path),
+                              has_ext ? "%s/%s" : "%s/%s.db", bdir, opts->target);
+            } else {
+                uint32_t rnd = randombytes_random();
+                wn = snprintf(target_vault_path, sizeof(target_vault_path),
+                              "%s/vault-%08" PRIx32 ".db", bdir, rnd);
+            }
+            if (wn <= 0 || (size_t)wn >= sizeof(target_vault_path)) {
+                return cli_print_service_err(opts->json_out, SVC_INVALID, "Vault path too long");
+            }
+        }
+    } else if (opts->p4_sub == P4_VAULT_ENROLL && opts->target) {
+        snprintf(target_vault_path, sizeof(target_vault_path), "%s", opts->target);
+    }
+
+    if (!opts->no_sandbox) {
+        (void)lockfast_sandbox_parent_dir(reg_path, reg_dir, sizeof(reg_dir));
+        if (target_vault_path[0] != '\0') {
+            (void)lockfast_sandbox_parent_dir(target_vault_path, v_dir, sizeof(v_dir));
+        } else if (opts->target && strchr(opts->target, '/') != NULL) {
+            (void)lockfast_sandbox_parent_dir(opts->target, v_dir, sizeof(v_dir));
+        }
+        const char *sdir = (use_agent && lockfast_sandbox_parent_dir(sock_path, sock_dir, sizeof(sock_dir)))
+                               ? sock_dir : NULL;
+        const char *rw[2] = {reg_dir[0] ? reg_dir : NULL,
+                             (v_dir[0] && strcmp(v_dir, reg_dir) != 0) ? v_dir : NULL};
+        if (lockfast_sandbox_apply_client_multi(rw, 2U, sdir, NULL) == SANDBOX_ERROR) {
+            return cli_print_service_err(opts->json_out, SVC_ERR, "Failed to apply Landlock sandbox");
+        }
+    }
+
+    RegistryState reg;
+    memset(&reg, 0, sizeof(reg));
+    bool created_reg = false;
+    char err_buf[256] = {0};
+    RegistryStatus rst = registry_load_or_init(reg_path, &reg, &created_reg, err_buf, sizeof(err_buf));
+    if (rst != REGISTRY_STATUS_OK) {
+        return cli_print_service_err(opts->json_out, SVC_ERR,
+                                     err_buf[0] ? err_buf : "Vault registry is corrupt or unreadable");
+    }
+
+    int rc = 0;
+    if (opts->p4_sub == P4_VAULT_LIST) {
+        if (opts->json_out) {
+            fputs("{\"ok\":true,\"vaults\":[", stdout);
+            for (size_t i = 0U; i < reg.vault_count; i++) {
+                if (i > 0U) putchar(',');
+                const char *bn = strrchr(reg.vaults[i].path, '/');
+                bn = bn ? (bn + 1) : reg.vaults[i].path;
+                fputs("{\"uuid\":", stdout);
+                bj_fprint_json_str(stdout, reg.vaults[i].uuid);
+                fputs(",\"namespaceId\":", stdout);
+                bj_fprint_json_str(stdout, reg.vaults[i].namespace_id);
+                fputs(",\"filename\":", stdout);
+                bj_fprint_json_str(stdout, bn);
+                fputs(",\"path\":", stdout);
+                bj_fprint_json_str(stdout, reg.vaults[i].path);
+                printf(",\"enrolledAt\":%" PRId64 "}", reg.vaults[i].enrolled_at);
+            }
+            fputs("]}\n", stdout);
+            fflush(stdout);
+        } else {
+            printf("Enrolled vaults (%zu):\n", reg.vault_count);
+            for (size_t i = 0U; i < reg.vault_count; i++) {
+                printf("  %s  ns=%s  path=%s\n",
+                       reg.vaults[i].uuid, reg.vaults[i].namespace_id, reg.vaults[i].path);
+            }
+        }
+    } else if (opts->p4_sub == P4_VAULT_CREATE) {
+        struct stat st_chk;
+        if (lstat(target_vault_path, &st_chk) == 0) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, "Target vault file already exists");
+            goto done;
+        }
+        char *pw1 = sodium_malloc(MAX_PASS_LEN);
+        char *pw2 = sodium_malloc(MAX_PASS_LEN);
+        if (!pw1 || !pw2) {
+            free_secret(pw2);
+            free_secret(pw1);
+            rc = cli_print_service_err(opts->json_out, SVC_ERR, "Out of locked memory");
+            goto done;
+        }
+        memset(pw1, 0, MAX_PASS_LEN);
+        memset(pw2, 0, MAX_PASS_LEN);
+        bool fatal = false;
+        if (!prompt_new_master_password(pw1, pw2, MAX_PASS_LEN, &fatal)) {
+            free_secret(pw2);
+            free_secret(pw1);
+            rc = cli_print_service_err(opts->json_out, SVC_ERR, "Aborted creating vault");
+            goto done;
+        }
+        free_secret(pw2);
+
+        LockfastSession sess;
+        session_init(&sess, g_idle_timeout_sec);
+        bool init_f = false;
+        if (!session_open(&sess, target_vault_path, &init_f) || init_f || !session_create(&sess, pw1)) {
+            free_secret(pw1);
+            session_lock(&sess);
+            rc = cli_print_service_err(opts->json_out, SVC_ERR, "Failed initializing vault database");
+            goto done;
+        }
+        free_secret(pw1);
+
+        char assigned_u[REGISTRY_UUID_CAP] = {0};
+        bool added = false;
+        if (!registry_enroll_vault(&reg, target_vault_path, NULL, opts->opt_namespace,
+                                   assigned_u, &added, err_buf, sizeof(err_buf)) ||
+            !registry_save(reg_path, &reg, err_buf, sizeof(err_buf))) {
+            session_lock(&sess);
+            (void)unlink(target_vault_path);
+            rc = cli_print_service_err(opts->json_out, SVC_ERR, err_buf[0] ? err_buf : "Enroll failed");
+            goto done;
+        }
+        const char *bn_end = NULL;
+        char dname[REGISTRY_NAME_MAX] = {0};
+        snprintf(dname, sizeof(dname), "%s", opts->target);
+        bn_end = strrchr(dname, '/');
+        if (bn_end) {
+            snprintf(dname, sizeof(dname), "%s", bn_end + 1);
+        }
+        size_t dl = strlen(dname);
+        if (dl > 3U && strcmp(dname + dl - 3U, ".db") == 0) dname[dl - 3U] = '\0';
+        (void)cli_write_vault_display_name(&sess, assigned_u, dname);
+        if (use_agent) {
+            (void)session_cache_in_agent(&sess, target_vault_path, sock_path);
+        }
+        session_lock(&sess);
+
+        if (opts->json_out) {
+            fputs("{\"ok\":true,\"uuid\":", stdout);
+            bj_fprint_json_str(stdout, assigned_u);
+            fputs(",\"path\":", stdout);
+            bj_fprint_json_str(stdout, target_vault_path);
+            fputs(",\"displayName\":", stdout);
+            bj_fprint_json_str(stdout, dname);
+            fputs("}\n", stdout);
+        } else {
+            printf("Created and enrolled vault %s (%s)\n", assigned_u, target_vault_path);
+        }
+    } else if (opts->p4_sub == P4_VAULT_ENROLL) {
+        char canon[REGISTRY_PATH_MAX];
+        if (!registry_canonical_path(target_vault_path, canon, sizeof(canon), err_buf, sizeof(err_buf))) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+            goto done;
+        }
+        sqlite3 *chk = NULL;
+        bool init_f = false;
+        char existing_u[REGISTRY_UUID_CAP] = {0};
+        if (!db_open(canon, &chk) || !db_is_initialized(chk, &init_f) || !init_f) {
+            if (chk) db_close(chk);
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, "Target is not an initialized Lockfast vault");
+            goto done;
+        }
+        uint8_t u16[16];
+        bool has_u = false;
+        if (db_ext_get_schema_version(chk, NULL, u16, &has_u) && has_u) {
+            model_uuid_format(u16, existing_u);
+        }
+        crypto_wipe(u16, sizeof(u16));
+        db_close(chk);
+
+        char assigned_u[REGISTRY_UUID_CAP] = {0};
+        bool added = false;
+        if (!registry_enroll_vault(&reg, canon, existing_u[0] ? existing_u : NULL, opts->opt_namespace,
+                                   assigned_u, &added, err_buf, sizeof(err_buf)) ||
+            !registry_save(reg_path, &reg, err_buf, sizeof(err_buf))) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+            goto done;
+        }
+        if (opts->json_out) {
+            fputs("{\"ok\":true,\"uuid\":", stdout);
+            bj_fprint_json_str(stdout, assigned_u);
+            printf(",\"added\":%s}\n", added ? "true" : "false");
+        } else {
+            printf("Enrolled vault %s (%s)\n", assigned_u, canon);
+        }
+    } else if (opts->p4_sub == P4_VAULT_RENAME) {
+        const RegistryVault *rv = cli_find_vault_by_id_or_path(&reg, opts->target);
+        if (!rv) {
+            rc = cli_print_service_err(opts->json_out, SVC_NOT_FOUND, "Vault not found in registry");
+            goto done;
+        }
+        LockfastSession sess;
+        session_init(&sess, g_idle_timeout_sec);
+        bool init_f = false;
+        if (!session_open(&sess, rv->path, &init_f) || !init_f) {
+            session_lock(&sess);
+            rc = cli_print_service_err(opts->json_out, SVC_LOCKED, "Vault is not initialized");
+            goto done;
+        }
+        bool unlocked = (use_agent && session_unlock_via_agent(&sess, rv->path, sock_path));
+        if (!unlocked) {
+            char *pw = sodium_malloc(MAX_PASS_LEN);
+            if (!pw) {
+                session_lock(&sess);
+                rc = cli_print_service_err(opts->json_out, SVC_ERR, "Out of locked memory");
+                goto done;
+            }
+            memset(pw, 0, MAX_PASS_LEN);
+            int uerr = (int)SVC_LOCKED;
+            unlocked = unlock_existing_vault(&sess, pw, NULL, &uerr);
+            free_secret(pw);
+        }
+        if (!unlocked) {
+            session_lock(&sess);
+            rc = cli_print_service_err(opts->json_out, SVC_LOCKED, "Failed unlocking vault");
+            goto done;
+        }
+        bool wrote = cli_write_vault_display_name(&sess, rv->uuid, opts->extra_arg);
+        session_lock(&sess);
+        if (!wrote) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, "Invalid vault display name or write error");
+            goto done;
+        }
+        if (opts->json_out) {
+            fputs("{\"ok\":true,\"uuid\":", stdout);
+            bj_fprint_json_str(stdout, rv->uuid);
+            fputs(",\"displayName\":", stdout);
+            bj_fprint_json_str(stdout, opts->extra_arg);
+            fputs("}\n", stdout);
+        } else {
+            printf("Renamed vault %s\n", rv->uuid);
+        }
+    } else if (opts->p4_sub == P4_VAULT_REMOVE) {
+        const RegistryVault *rv = cli_find_vault_by_id_or_path(&reg, opts->target);
+        if (!rv) {
+            rc = cli_print_service_err(opts->json_out, SVC_NOT_FOUND, "Vault not found in registry");
+            goto done;
+        }
+        for (size_t j = 0U; j < reg.journal_count; j++) {
+            if (strcmp(reg.journal[j].src_vault_uuid, rv->uuid) == 0 ||
+                strcmp(reg.journal[j].dst_vault_uuid, rv->uuid) == 0) {
+                rc = cli_print_service_err(opts->json_out, SVC_CONFLICT, "Vault has pending transfer journal");
+                goto done;
+            }
+        }
+        char del_path[REGISTRY_PATH_MAX];
+        snprintf(del_path, sizeof(del_path), "%s", rv->path);
+        char del_u[REGISTRY_UUID_CAP];
+        snprintf(del_u, sizeof(del_u), "%s", rv->uuid);
+        if (opts->opt_delete_file && !opts->opt_yes) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, "--delete-file requires --yes");
+            goto done;
+        }
+        if (!registry_remove_vault(&reg, del_u, err_buf, sizeof(err_buf)) ||
+            !registry_save(reg_path, &reg, err_buf, sizeof(err_buf))) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+            goto done;
+        }
+        if (opts->opt_delete_file) {
+            struct stat lst;
+            if (lstat(del_path, &lst) == 0 && S_ISREG(lst.st_mode)) (void)unlink(del_path);
+        }
+        if (opts->json_out) puts("{\"ok\":true}");
+        else printf("Removed vault %s from registry.\n", del_u);
+    } else if (opts->p4_sub == P4_NS_LIST) {
+        if (opts->json_out) {
+            fputs("{\"ok\":true,\"namespaces\":[", stdout);
+            for (size_t i = 0U; i < reg.namespace_count; i++) {
+                if (i > 0U) putchar(',');
+                fputs("{\"id\":", stdout);
+                bj_fprint_json_str(stdout, reg.namespaces[i].id);
+                fputs(",\"name\":", stdout);
+                bj_fprint_json_str(stdout, reg.namespaces[i].name);
+                fputs(",\"kind\":", stdout);
+                bj_fprint_json_str(stdout, reg.namespaces[i].kind);
+                printf(",\"createdAt\":%" PRId64 "}", reg.namespaces[i].created_at);
+            }
+            fputs("]}\n", stdout);
+        } else {
+            for (size_t i = 0U; i < reg.namespace_count; i++) {
+                printf("  %s  [%s] %s\n", reg.namespaces[i].id, reg.namespaces[i].kind, reg.namespaces[i].name);
+            }
+        }
+    } else if (opts->p4_sub == P4_NS_CREATE) {
+        char out_id[REGISTRY_UUID_CAP] = {0};
+        if (!registry_create_namespace(&reg, opts->target, opts->opt_kind ? opts->opt_kind : "local",
+                                       out_id, err_buf, sizeof(err_buf)) ||
+            !registry_save(reg_path, &reg, err_buf, sizeof(err_buf))) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+            goto done;
+        }
+        if (opts->json_out) {
+            fputs("{\"ok\":true,\"id\":", stdout);
+            bj_fprint_json_str(stdout, out_id);
+            fputs("}\n", stdout);
+        } else {
+            printf("Created namespace %s\n", out_id);
+        }
+    } else if (opts->p4_sub == P4_NS_RENAME) {
+        if (!registry_rename_namespace(&reg, opts->target, opts->extra_arg, opts->opt_kind,
+                                       err_buf, sizeof(err_buf)) ||
+            !registry_save(reg_path, &reg, err_buf, sizeof(err_buf))) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+            goto done;
+        }
+        if (opts->json_out) puts("{\"ok\":true}");
+        else printf("Renamed namespace %s\n", opts->target);
+    } else if (opts->p4_sub == P4_NS_DELETE) {
+        if (!registry_delete_namespace(&reg, opts->target, opts->opt_reassign, err_buf, sizeof(err_buf)) ||
+            !registry_save(reg_path, &reg, err_buf, sizeof(err_buf))) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+            goto done;
+        }
+        if (opts->json_out) puts("{\"ok\":true}");
+        else printf("Deleted namespace %s\n", opts->target);
+    } else if (opts->p4_sub == P4_COLL_LIST) {
+        if (opts->json_out) {
+            fputs("{\"ok\":true,\"collections\":[", stdout);
+            for (size_t i = 0U; i < reg.collection_count; i++) {
+                if (i > 0U) putchar(',');
+                fputs("{\"id\":", stdout);
+                bj_fprint_json_str(stdout, reg.collections[i].id);
+                fputs(",\"name\":", stdout);
+                bj_fprint_json_str(stdout, reg.collections[i].name);
+                fputs(",\"vaultUuids\":[", stdout);
+                for (size_t k = 0U; k < reg.collections[i].vault_count; k++) {
+                    if (k > 0U) putchar(',');
+                    bj_fprint_json_str(stdout, reg.collections[i].vault_uuids[k]);
+                }
+                fputs("]}", stdout);
+            }
+            fputs("]}\n", stdout);
+        } else {
+            for (size_t i = 0U; i < reg.collection_count; i++) {
+                printf("  %s  %s (%zu vaults)\n", reg.collections[i].id, reg.collections[i].name, reg.collections[i].vault_count);
+            }
+        }
+    } else if (opts->p4_sub == P4_COLL_SAVE) {
+        char vuuids[REGISTRY_MAX_COLL_VAULTS][REGISTRY_UUID_CAP];
+        const char *vptrs[REGISTRY_MAX_COLL_VAULTS];
+        size_t vcnt = 0U;
+        const char *p = opts->opt_vaults;
+        while (*p != '\0' && vcnt < REGISTRY_MAX_COLL_VAULTS) {
+            while (*p == ',' || *p == ' ') p++;
+            if (*p == '\0') break;
+            char tok[REGISTRY_PATH_MAX];
+            size_t t = 0U;
+            while (*p != '\0' && *p != ',' && t + 1U < sizeof(tok)) tok[t++] = *p++;
+            tok[t] = '\0';
+            const RegistryVault *rv = cli_find_vault_by_id_or_path(&reg, tok);
+            const char *resolved_uuid = rv ? rv->uuid : tok;
+            size_t ulen = strlen(resolved_uuid);
+            if (ulen == 0U || ulen >= REGISTRY_UUID_CAP) {
+                rc = cli_print_service_err(opts->json_out, SVC_INVALID, "Invalid vault UUID in --vaults");
+                goto done;
+            }
+            memcpy(vuuids[vcnt], resolved_uuid, ulen + 1U);
+            vptrs[vcnt] = vuuids[vcnt];
+            vcnt++;
+        }
+        char out_id[REGISTRY_UUID_CAP] = {0};
+        if (!registry_upsert_collection(&reg, opts->em_label, opts->target, "folder",
+                                        vptrs, vcnt, out_id, err_buf, sizeof(err_buf)) ||
+            !registry_save(reg_path, &reg, err_buf, sizeof(err_buf))) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+            goto done;
+        }
+        if (opts->json_out) {
+            fputs("{\"ok\":true,\"id\":", stdout);
+            bj_fprint_json_str(stdout, out_id);
+            fputs("}\n", stdout);
+        } else {
+            printf("Saved collection %s\n", out_id);
+        }
+    } else if (opts->p4_sub == P4_COLL_DELETE) {
+        if (!registry_delete_collection(&reg, opts->target, err_buf, sizeof(err_buf)) ||
+            !registry_save(reg_path, &reg, err_buf, sizeof(err_buf))) {
+            rc = cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+            goto done;
+        }
+        if (opts->json_out) puts("{\"ok\":true}");
+        else printf("Deleted collection %s\n", opts->target);
+    }
+
+done:
+    registry_free(&reg);
+    return rc;
+}
+
+static int run_cmd_p4_transfer(const CliOptions *opts) {
+    char reg_path[REGISTRY_PATH_MAX];
+    if (!cli_resolve_registry_path(opts, reg_path, sizeof(reg_path))) {
+        return cli_print_service_err(opts->json_out, SVC_ERR, "Cannot resolve vault registry path");
+    }
+
+    char def_vp[REGISTRY_PATH_MAX];
+    const char *raw_src = opts->vault_override;
+    if (!raw_src) {
+        if (!db_default_vault_path(def_vp, sizeof(def_vp))) {
+            return cli_print_service_err(opts->json_out, SVC_ERR, "Cannot resolve default vault");
+        }
+        raw_src = def_vp;
+    }
+
+    RegistryState reg;
+    memset(&reg, 0, sizeof(reg));
+    bool created_reg = false;
+    char err_buf[256] = {0};
+    if (registry_load_or_init(reg_path, &reg, &created_reg, err_buf, sizeof(err_buf)) != REGISTRY_STATUS_OK) {
+        return cli_print_service_err(opts->json_out, SVC_ERR, err_buf);
+    }
+
+    const RegistryVault *dst_rv = cli_find_vault_by_id_or_path(&reg, opts->opt_to_vault);
+    const char *raw_dst = dst_rv ? dst_rv->path : opts->opt_to_vault;
+    size_t src_len = strlen(raw_src);
+    size_t dst_len = raw_dst ? strlen(raw_dst) : 0U;
+    if (src_len == 0U || src_len >= REGISTRY_PATH_MAX || dst_len == 0U || dst_len >= REGISTRY_PATH_MAX) {
+        registry_free(&reg);
+        return cli_print_service_err(opts->json_out, SVC_INVALID, "Invalid source or destination vault path");
+    }
+    char src_path[REGISTRY_PATH_MAX];
+    char dst_path[REGISTRY_PATH_MAX];
+    memcpy(src_path, raw_src, src_len + 1U);
+    memcpy(dst_path, raw_dst, dst_len + 1U);
+
+    char sock_path[108];
+    bool use_agent = (!opts->no_agent && agent_default_socket_path(sock_path, sizeof(sock_path)));
+
+    if (!opts->no_sandbox) {
+        char d1[4096] = {0}, d2[4096] = {0}, d3[4096] = {0}, sdir[128] = {0};
+        (void)lockfast_sandbox_parent_dir(src_path, d1, sizeof(d1));
+        (void)lockfast_sandbox_parent_dir(dst_path, d2, sizeof(d2));
+        (void)lockfast_sandbox_parent_dir(reg_path, d3, sizeof(d3));
+        const char *sd = (use_agent && lockfast_sandbox_parent_dir(sock_path, sdir, sizeof(sdir))) ? sdir : NULL;
+        const char *rw[3] = {d1[0] ? d1 : NULL, d2[0] ? d2 : NULL, d3[0] ? d3 : NULL};
+        if (lockfast_sandbox_apply_client_multi(rw, 3U, sd, NULL) == SANDBOX_ERROR) {
+            registry_free(&reg);
+            return cli_print_service_err(opts->json_out, SVC_ERR, "Failed applying Landlock sandbox");
+        }
+    }
+
+    char canon_src[REGISTRY_PATH_MAX], canon_dst[REGISTRY_PATH_MAX];
+    if (!registry_canonical_path(src_path, canon_src, sizeof(canon_src), err_buf, sizeof(err_buf)) ||
+        !registry_canonical_path(dst_path, canon_dst, sizeof(canon_dst), err_buf, sizeof(err_buf))) {
+        registry_free(&reg);
+        return cli_print_service_err(opts->json_out, SVC_INVALID, err_buf);
+    }
+    if (strcmp(canon_src, canon_dst) == 0) {
+        registry_free(&reg);
+        return cli_print_service_err(opts->json_out, SVC_INVALID, "Source and destination vaults must differ");
+    }
+
+    LockfastSession src_s, dst_s;
+    session_init(&src_s, g_idle_timeout_sec);
+    session_init(&dst_s, g_idle_timeout_sec);
+    bool s_init = false, d_init = false;
+    if (!session_open(&src_s, canon_src, &s_init) || !s_init ||
+        !session_open(&dst_s, canon_dst, &d_init) || !d_init) {
+        session_lock(&src_s);
+        session_lock(&dst_s);
+        registry_free(&reg);
+        return cli_print_service_err(opts->json_out, SVC_LOCKED, "Both source and destination vaults must exist and be initialized");
+    }
+
+    int rc = 0;
+    if (!(use_agent && session_unlock_via_agent(&src_s, canon_src, sock_path))) {
+        char *pw = sodium_malloc(MAX_PASS_LEN);
+        if (!pw) { rc = (int)SVC_ERR; goto out; }
+        memset(pw, 0, MAX_PASS_LEN);
+        fprintf(cli_prompt_out(), "Source vault (%s)\n", canon_src);
+        bool ok = unlock_existing_vault(&src_s, pw, NULL, &rc);
+        free_secret(pw);
+        if (!ok) { rc = (int)SVC_LOCKED; goto out; }
+    }
+    if (!(use_agent && session_unlock_via_agent(&dst_s, canon_dst, sock_path))) {
+        char *pw = sodium_malloc(MAX_PASS_LEN);
+        if (!pw) { rc = (int)SVC_ERR; goto out; }
+        memset(pw, 0, MAX_PASS_LEN);
+        fprintf(cli_prompt_out(), "Destination vault (%s)\n", canon_dst);
+        bool ok = unlock_existing_vault(&dst_s, pw, NULL, &rc);
+        free_secret(pw);
+        if (!ok) { rc = (int)SVC_LOCKED; goto out; }
+    }
+
+    char src_u[REGISTRY_UUID_CAP] = {0}, dst_u[REGISTRY_UUID_CAP] = {0};
+    bool added = false;
+    if (!registry_enroll_vault(&reg, canon_src, NULL, NULL, src_u, &added, err_buf, sizeof(err_buf)) ||
+        !registry_enroll_vault(&reg, canon_dst, NULL, NULL, dst_u, &added, err_buf, sizeof(err_buf))) {
+        rc = cli_print_service_err(opts->json_out, SVC_ERR, err_buf);
+        goto out;
+    }
+
+    int64_t item_id = 0;
+    ServiceStatus sst = SVC_OK;
+    if (!service_resolve_item_id(&src_s, opts->target, &item_id, &sst, err_buf, sizeof(err_buf))) {
+        rc = cli_print_service_err(opts->json_out, sst, err_buf);
+        goto out;
+    }
+    ServiceItemDetail det;
+    memset(&det, 0, sizeof(det));
+    if (!service_get_item(&src_s, item_id, &det, &sst, err_buf, sizeof(err_buf))) {
+        rc = cli_print_service_err(opts->json_out, sst, err_buf);
+        goto out;
+    }
+    const int64_t ids_arr[1] = {item_id};
+    char uuid_copy[REGISTRY_UUID_CAP];
+    snprintf(uuid_copy, sizeof(uuid_copy), "%s", det.uuid_hex);
+    const char *uuid_ptrs[1] = {uuid_copy};
+    service_detail_free(&det);
+
+    char op_id[REGISTRY_UUID_CAP] = {0};
+    if (!registry_journal_begin(&reg, (opts->cmd == CMD_MOVE) ? "move" : "copy",
+                                src_u, dst_u, ids_arr, uuid_ptrs, 1U,
+                                op_id, err_buf, sizeof(err_buf)) ||
+        !registry_save(reg_path, &reg, err_buf, sizeof(err_buf))) {
+        rc = cli_print_service_err(opts->json_out, SVC_ERR, err_buf);
+        goto out;
+    }
+
+    RegistryTransferResult xres;
+    if (!registry_execute_transfer(&reg, reg_path, op_id, &src_s, &dst_s, 0,
+                                   &xres, &sst, err_buf, sizeof(err_buf))) {
+        rc = cli_print_service_err(opts->json_out, sst, err_buf);
+        goto out;
+    }
+    if (opts->json_out) {
+        fputs("{\"ok\":true,\"opId\":", stdout);
+        bj_fprint_json_str(stdout, xres.op_id);
+        printf(",\"completedItems\":%zu,\"copiedItems\":%zu,\"deletedSourceItems\":%zu}\n",
+               xres.completed_items, xres.copied_items, xres.deleted_source_items);
+    } else {
+        printf("%s item %s successfully.\n", (opts->cmd == CMD_MOVE) ? "Moved" : "Copied", uuid_copy);
+    }
+
+out:
+    session_lock(&src_s);
+    session_lock(&dst_s);
+    registry_free(&reg);
+    return rc;
 }
 
 static int run_cmd_schema(void) {
@@ -3630,6 +4408,18 @@ int main(int argc, char **argv) {
         cleanup_signal_pipe();
         clipboard_reap_cleaner(false);
         return agent_rc;
+    }
+    if (opts.cmd == CMD_VAULT || opts.cmd == CMD_NAMESPACE || opts.cmd == CMD_COLLECTION) {
+        int p4_rc = run_cmd_p4_registry(&opts);
+        cleanup_signal_pipe();
+        clipboard_reap_cleaner(false);
+        return p4_rc;
+    }
+    if (opts.cmd == CMD_COPY || opts.cmd == CMD_MOVE) {
+        int x_rc = run_cmd_p4_transfer(&opts);
+        cleanup_signal_pipe();
+        clipboard_reap_cleaner(false);
+        return x_rc;
     }
 
     char default_vault_path[4096];

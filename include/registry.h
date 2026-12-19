@@ -84,6 +84,8 @@ typedef struct {
 } RegistryJournalOp;
 
 typedef struct {
+    bool               has_fingerprint;
+    uint8_t            fingerprint[32]; /* Optimistic concurrency token for the persisted JSON. */
     int                version;
     RegistryNamespace  namespaces[REGISTRY_MAX_NAMESPACES];
     size_t             namespace_count;
@@ -119,7 +121,7 @@ RegistryStatus registry_load_or_init(const char *path,
                                      bool *out_created,
                                      char *err_buf,
                                      size_t err_cap);
-bool registry_save(const char *path, const RegistryState *state, char *err_buf, size_t err_cap);
+bool registry_save(const char *path, RegistryState *state, char *err_buf, size_t err_cap);
 bool registry_reset_corrupt(const char *path, RegistryState *out, char *err_buf, size_t err_cap);
 
 const RegistryNamespace *registry_find_namespace(const RegistryState *s, const char *id_or_name);

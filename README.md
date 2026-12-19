@@ -372,3 +372,21 @@ bun web/server.ts --port 8094 --proxy-port 8093
 ## License
 
 Released under the [MIT License](LICENSE).
+
+## Multi-vault management and collections
+
+P4 adds explicit vault enrollment, local namespaces, collections and All Vaults search. The browser vault manager creates, renames, locks, unlocks and removes enrolled vaults. Unlocking a vault uses its own password. A collection groups vault UUIDs and searches only available unlocked vaults. Unenrolled database files are excluded.
+
+The CLI supports registry workflows with structured output:
+
+```sh
+lockfast vault list --json
+lockfast namespace list --json
+lockfast collection list --json
+lockfast copy ITEM_UUID --to-vault DESTINATION_VAULT_UUID --json
+lockfast move ITEM_UUID --to-vault DESTINATION_VAULT_UUID --json
+```
+
+Use --vault to select the source vault and --registry to select a nondefault registry. Passwords are prompted or obtained from an authorized local agent session. Interrupted transfers appear in the browser transfer journal and can be resumed after both vaults are unlocked. If either copy changed, recovery preserves the source and reports a conflict.
+
+The registry contains local plaintext paths, namespace/collection names and journal identifiers under 0600 permissions. Vault display metadata and item secrets remain encrypted. Set LOCKFAST_MAX_OPEN_VAULTS to bound web-worker sessions. Passive lists/searches do not evict unlocked sessions. Cross-vault bulk metadata actions commit separately per vault.

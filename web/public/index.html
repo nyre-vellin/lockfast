@@ -127,7 +127,6 @@
 
   <!-- Centralized Live Announcers for Screen Readers -->
   <a class="skip-link" href="#workspace-main">Skip to vault workspace</a>
-  <div id="live-announcer" class="visually-hidden" aria-live="polite"></div>
   <div id="sr-live" class="visually-hidden" aria-live="polite" aria-atomic="true"></div>
   <div id="sr-live-assertive" class="visually-hidden" aria-live="assertive" aria-atomic="true"></div>
 
@@ -235,6 +234,7 @@
         <main id="workspace-main" class="workspace-main">
           <!-- Column 2: Item List Pane (visible for list views) -->
           <section id="list-pane" class="list-pane" aria-label="Vault items">
+            <div id="scope-status-banner" class="scope-status-banner" hidden></div>
             <div id="list-header-slot" class="list-header-slot"></div>
             <div id="bulk-action-slot" class="bulk-action-slot" hidden></div>
 
@@ -292,6 +292,7 @@
         <span><i class="swatch swatch-letter"></i> Letters</span>
         <span><i class="swatch swatch-digit"></i> Numbers</span>
         <span><i class="swatch swatch-sym"></i> Symbols</span>
+        <span><i class="swatch swatch-space"></i> Spaces</span>
       </div>
       <div class="modal-footer">
         <button type="button" class="btn btn-primary" data-close-dialog="large-type-dialog" autofocus>Done</button>
@@ -587,7 +588,11 @@
       <div class="stack">
         <div class="field">
           <label for="vault-create-name">Vault Name</label>
-          <input id="vault-create-name" type="text" maxlength="57" required placeholder="e.g. work, shared, personal" pattern="[A-Za-z0-9][A-Za-z0-9._-]*" autocomplete="off">
+          <input id="vault-create-name" type="text" maxlength="95" required placeholder="e.g. Work Secrets, Shared Ops, personal" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="vault-create-ns">Account Namespace</label>
+          <select id="vault-create-ns"></select>
         </div>
         <div class="field">
           <label for="vault-create-pw">Master Password (min 8 chars)</label>
@@ -604,6 +609,124 @@
         <button type="submit" id="vault-create-submit" class="btn btn-primary">Create &amp; Switch Vault</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- Unlock Specific Peer Vault Dialog -->
+  <dialog id="vault-unlock-dialog" class="modal modal-sm" closedby="any" aria-labelledby="vault-unlock-title">
+    <form id="vault-unlock-form" class="modal-body">
+      <div class="modal-header">
+        <h1 id="vault-unlock-title">Unlock Vault</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="vault-unlock-dialog">Close</button>
+      </div>
+      <p id="vault-unlock-sub" class="muted"></p>
+      <div class="stack">
+        <div class="field">
+          <label for="vault-unlock-pw">Master Password</label>
+          <input id="vault-unlock-pw" type="password" required autocomplete="current-password">
+        </div>
+        <p id="vault-unlock-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-dialog="vault-unlock-dialog">Cancel</button>
+        <button type="submit" id="vault-unlock-submit" class="btn btn-primary">Unlock Vault</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Collection Editor Dialog -->
+  <dialog id="collection-dialog" class="modal modal-sm" closedby="any" aria-labelledby="collection-dialog-title">
+    <form id="collection-form" class="modal-body">
+      <div class="modal-header">
+        <h1 id="collection-dialog-title">Vault Collection</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="collection-dialog">Close</button>
+      </div>
+      <div class="stack">
+        <input id="collection-edit-id" type="hidden">
+        <div class="field">
+          <label for="collection-edit-name">Collection Name</label>
+          <input id="collection-edit-name" type="text" maxlength="95" required placeholder="e.g. Engineering, Personal + Travel">
+        </div>
+        <div class="field">
+          <label>Included Vaults</label>
+          <div id="collection-vaults-list" class="coll-vault-checks stack"></div>
+        </div>
+        <p id="collection-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" id="collection-delete-btn" class="btn btn-danger" hidden>Delete Collection</button>
+        <button type="button" class="btn btn-ghost" data-close-dialog="collection-dialog">Cancel</button>
+        <button type="submit" id="collection-save-btn" class="btn btn-primary">Save Collection</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Cross-Vault Item Copy/Move Dialog -->
+  <dialog id="transfer-item-dialog" class="modal modal-sm" closedby="any" aria-labelledby="xfer-item-title">
+    <form id="transfer-item-form" class="modal-body">
+      <div class="modal-header">
+        <h1 id="xfer-item-title">Copy or Move Item</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="transfer-item-dialog">Close</button>
+      </div>
+      <p id="xfer-item-summary" class="muted"></p>
+      <div class="stack">
+        <div class="field">
+          <label for="xfer-item-kind">Operation</label>
+          <select id="xfer-item-kind">
+            <option value="copy">Copy (keep original in source vault)</option>
+            <option value="move">Move (re-encrypt into destination, remove source)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="xfer-item-dst">Destination Vault (must be unlocked)</label>
+          <select id="xfer-item-dst" required></select>
+        </div>
+        <p id="xfer-item-error" class="form-error" role="alert" hidden></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-ghost" data-close-dialog="transfer-item-dialog">Cancel</button>
+        <button type="submit" id="xfer-item-submit" class="btn btn-primary">Transfer</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Manage Vaults, Namespaces & Journal Dialog -->
+  <dialog id="vault-manage-dialog" class="modal" closedby="any" aria-labelledby="vault-manage-title">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h1 id="vault-manage-title">Vault Registry, Accounts &amp; Journal</h1>
+        <button type="button" class="btn btn-ghost btn-sm" data-close-dialog="vault-manage-dialog">Close</button>
+      </div>
+      <p id="vault-manage-error" class="form-error" role="alert" hidden></p>
+      <section class="subcard stack">
+        <div class="card-header-row">
+          <h2>Enrolled Vaults</h2>
+          <button type="button" id="vm-new-vault-btn" class="btn btn-primary btn-xs">+ New Vault</button>
+        </div>
+        <div id="vm-vaults-list" class="stack"></div>
+        <form id="vm-enroll-form" class="input-with-actions">
+          <input id="vm-enroll-path" type="text" placeholder="/path/to/existing.db">
+          <select id="vm-enroll-ns"></select>
+          <button type="submit" class="btn btn-secondary btn-sm">Enroll File</button>
+        </form>
+      </section>
+      <section class="subcard stack">
+        <h2>Accounts / Namespaces</h2>
+        <div id="vm-ns-list" class="stack"></div>
+        <form id="vm-ns-form" class="input-with-actions">
+          <input id="vm-ns-name" type="text" maxlength="95" placeholder="New account/namespace name" required>
+          <select id="vm-ns-kind">
+            <option value="local">Local</option>
+            <option value="work">Work</option>
+            <option value="enterprise">Enterprise</option>
+          </select>
+          <button type="submit" class="btn btn-secondary btn-sm">Add Account</button>
+        </form>
+      </section>
+      <section id="vm-journal-sec" class="subcard stack" hidden>
+        <h2>Pending Transfer Journal</h2>
+        <div id="vm-journal-list" class="stack"></div>
+      </section>
+    </div>
   </dialog>
 
   <!-- Settings & Master Password Dialog -->
@@ -689,6 +812,21 @@
     </div>
   </dialog>
 
+  <!-- Unsaved Editor Changes Guard Dialog -->
+  <dialog id="unsaved-dialog" class="modal modal-sm" aria-labelledby="unsaved-dialog-title">
+    <div class="modal-body">
+      <div class="modal-header">
+        <h1 id="unsaved-dialog-title">Unsaved Changes</h1>
+        <button type="button" class="btn btn-ghost btn-sm" id="unsaved-keep-btn">Keep Editing</button>
+      </div>
+      <p class="muted">You have unsaved edits in the active item form. Leaving now will discard your unencrypted draft changes.</p>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-subtle" id="unsaved-stay-btn" autofocus>Keep Editing</button>
+        <button type="button" class="btn btn-danger" id="unsaved-discard-btn">Discard Changes</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- Keyboard Shortcuts Dialog -->
   <dialog id="help-dialog" class="modal modal-sm" closedby="any" aria-labelledby="help-dialog-title">
     <div class="modal-body">
@@ -699,13 +837,16 @@
       <ul class="shortcut-list">
         <li><span>Quick Access &amp; Actions</span><span><kbd>Ctrl+K</kbd></span></li>
         <li><span>Quick Access: Open / Copy Password / Copy 2FA</span><span><kbd>↵</kbd> / <kbd>⇧↵</kbd> / <kbd>⌥↵</kbd></span></li>
+        <li><span>Switch Vault Scope / Show Shortcuts</span><span><kbd>v</kbd> / <kbd>?</kbd></span></li>
         <li><span>Focus search</span><span><kbd>/</kbd></span></li>
         <li><span>Next / previous item</span><span><kbd>j</kbd> / <kbd>k</kbd></span></li>
         <li><span>First / last item</span><span><kbd>g</kbd> / <kbd>G</kbd></span></li>
         <li><span>Copy password / username / TOTP</span><span><kbd>y</kbd> / <kbd>u</kbd> / <kbd>t</kbd></span></li>
         <li><span>Reveal password / Large Type</span><span><kbd>r</kbd> / <kbd>v</kbd></span></li>
+        <li><span>Toggle favorite</span><span><kbd>f</kbd></span></li>
         <li><span>New item / Edit / Delete</span><span><kbd>a</kbd> / <kbd>e</kbd> / <kbd>d</kbd></span></li>
         <li><span>Password generator</span><span><kbd>p</kbd></span></li>
+        <li><span>Toggle light / dark theme</span><span><kbd>T</kbd></span></li>
         <li><span>Lock vault &amp; wipe DEK</span><span><kbd>L</kbd></span></li>
         <li><span>Clear search / close modal</span><span><kbd>Esc</kbd></span></li>
       </ul>

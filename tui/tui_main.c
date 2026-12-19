@@ -7,6 +7,7 @@
 #include "db.h"
 #include "json_mini.h"
 #include "model.h"
+#include "registry.h"
 #include "runtime.h"
 #include "sandbox.h"
 #include "service.h"
@@ -39,6 +40,7 @@
 
 typedef struct {
     const char *vault_override;
+    const char *registry_override;
     int         timeout_sec;
     bool        no_agent;
     bool        no_sandbox;
@@ -67,7 +69,9 @@ typedef enum {
     MODAL_NONE = 0,
     MODAL_ADD,
     MODAL_EDIT,
-    MODAL_DELETE
+    MODAL_DELETE,
+    MODAL_VAULTS,
+    MODAL_HELP
 } ModalMode;
 
 typedef enum {
@@ -153,6 +157,13 @@ typedef struct {
 
     bool          force_clear;
     bool          relock_requested;
+    bool          switch_pending;
+    RegistryState reg;
+    char          reg_path[REGISTRY_PATH_MAX];
+    bool          reg_loaded;
+    size_t        vault_sel;
+    char          switch_path[REGISTRY_PATH_MAX];
+    int           theme_mode; /* 0 = Standard, 1 = High Contrast, 2 = Monochrome */
     char          toast[TUI_TOAST_CAP];
     bool          toast_is_error;
 
@@ -166,6 +177,7 @@ static void print_usage(const char *prog) {
     printf("  %s [OPTIONS]                       Launch interactive vault TUI\n\n", prog);
     printf("Options:\n");
     printf("  --vault <path>       Path to vault database (default: $XDG_DATA_HOME/lockfast/vault.db)\n");
+    printf("  --registry <path>    Path to multi-vault registry JSON\n");
     printf("  --timeout <seconds>  Idle auto-lock timeout in seconds (0 disables, default: %d)\n",
            DEFAULT_IDLE_TIMEOUT_SEC);
     printf("  --no-agent           Disable lockfast-agent key caching (or set LOCKFAST_NO_AGENT=1)\n");
@@ -213,6 +225,18 @@ static bool parse_tui_args(int argc, char **argv, TuiOptions *out_opts) {
                 return false;
             }
             out_opts->vault_override = arg + 8;
+        } else if (strcmp(arg, "--registry") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "Option --registry requires a non-empty path.\n");
+                return false;
+            }
+            out_opts->registry_override = argv[++i];
+        } else if (strncmp(arg, "--registry=", 11) == 0) {
+            if (arg[11] == '\0') {
+                fprintf(stderr, "Option --registry= requires a non-empty path.\n");
+                return false;
+            }
+            out_opts->registry_override = arg + 11;
         } else if (strcmp(arg, "--timeout") == 0) {
             int val = 0;
             if (i + 1 >= argc || !vault_parse_nonneg_int(argv[i + 1], MAX_IDLE_TIMEOUT_SEC, &val)) {
@@ -562,10 +586,23 @@ static void draw_top_bar(TuiApp *app, const char *status_tag) {
     }
 
     fb_move_to(fb, 1, 1);
-    fb_append_str(fb, "\x1b[1;7m");
+    if (app->theme_mode == 1) {
+        fb_append_str(fb, "\x1b[1;97;44m");
+    } else if (app->theme_mode == 2) {
+        fb_append_str(fb, "\x1b[7m");
+    } else {
+        fb_append_str(fb, "\x1b[1;7m");
+    }
 
-    char left[64];
-    int n = snprintf(left, sizeof(left), " lockfast-tui | %s | ", status_tag);
+    char left[112];
+    const char *tbadge = (app->theme_mode == 1) ? "[HC] " : ((app->theme_mode == 2) ? "[MONO] " : "");
+    int n;
+    if (app->reg_loaded && app->reg.vault_count > 1U) {
+        n = snprintf(left, sizeof(left), " lockfast-tui | %s[%zu vaults] %s | ",
+                     tbadge, app->reg.vault_count, status_tag);
+    } else {
+        n = snprintf(left, sizeof(left), " lockfast-tui | %s%s | ", tbadge, status_tag);
+    }
     size_t left_len = (n > 0) ? (size_t)n : 0U;
 
     if ((int)left_len >= cols) {
@@ -1352,11 +1389,11 @@ static bool draw_browser_screen(TuiApp *app) {
             fb_clear_eol(fb);
         } else {
             const char *hints = app->filter_focused
-                ? " [Filter] Type query (type:/tag:/status:)  Backspace: del  Enter/Esc: nav"
+                ? " [Filter] Query (vault:/type:/tag:/status:) Backspace: del Enter/Esc: nav"
                 : (app->has_inspected
-                    ? " j/k: nav r: reveal y: pw u: user t: totp e: edit A: arch F: fav X: trash q: quit"
-                    : " j/k: nav /: search Enter: view a: add e: edit A: arch X: trash F: fav p: gen L: lock q: quit");
-            fb_append_str(fb, "\x1b[7m");
+                    ? " j/k:nav r:rev y/u/t:copy e:edit A/F/X:state v:vaults T:theme ?:help q:quit"
+                    : " j/k:nav /:filter Enter:open a:add p:gen v:vaults T:theme L:lock ?:help q:quit");
+            fb_append_str(fb, app->theme_mode == 1 ? "\x1b[1;97;44m" : "\x1b[7m");
             fb_append_col(fb, hints, (size_t)cols);
             fb_append_str(fb, "\x1b[0m");
         }
@@ -1662,6 +1699,191 @@ static void draw_delete_modal(TuiApp *app) {
     }
 
     (void)fb_end_and_flush(fb);
+}
+
+static void draw_vaults_modal(TuiApp *app) {
+    FrameBuf *fb = &app->fb;
+    int rows = app->term.rows;
+    int cols = app->term.cols;
+
+    fb_begin_frame(fb);
+    if (app->force_clear) {
+        fb_append_str(fb, "\x1b[2J");
+        app->force_clear = false;
+    } else {
+        for (int r = 1; r <= rows; r++) {
+            fb_move_to(fb, r, 1);
+            fb_clear_eol(fb);
+        }
+    }
+
+    draw_top_bar(app, "Switch Enrolled Vault");
+    if (rows < 6 || cols < 24) {
+        (void)fb_end_and_flush(fb);
+        return;
+    }
+
+    size_t vcount = app->reg_loaded ? app->reg.vault_count : 0U;
+    int box_w = (cols > 6) ? (cols - 4) : cols;
+    if (box_w > 78) box_w = 78;
+    int list_rows = (int)vcount;
+    if (list_rows < 1) list_rows = 1;
+    if (list_rows > rows - 6) list_rows = rows - 6;
+    int start_row = 2 + ((rows - 4 > list_rows + 3) ? (rows - 4 - (list_rows + 3)) / 2 : 0);
+    int start_col = (cols > box_w) ? (1 + (cols - box_w) / 2) : 1;
+    int inner_w = (box_w > 2) ? (box_w - 2) : 0;
+    const char *vbar = app->use_utf8 ? "\xE2\x94\x82" : "|";
+
+    int r = start_row;
+    if (r < rows) draw_modal_border_line(fb, r++, start_col, box_w, app->use_utf8, true);
+    if (r < rows && inner_w > 0) {
+        fb_move_to(fb, r++, start_col);
+        fb_append_str(fb, "\x1b[36m");
+        fb_append_str(fb, vbar);
+        fb_append_str(fb, "\x1b[0m\x1b[1m");
+        fb_append_col(fb, " Enrolled Vaults (Enter: switch, Esc: close)", (size_t)inner_w);
+        fb_append_str(fb, "\x1b[0m\x1b[36m");
+        fb_append_str(fb, vbar);
+        fb_append_str(fb, "\x1b[0m");
+    }
+
+    for (int lr = 0; lr < list_rows && r < rows; lr++) {
+        fb_move_to(fb, r++, start_col);
+        fb_append_str(fb, "\x1b[36m");
+        fb_append_str(fb, vbar);
+        fb_append_str(fb, "\x1b[0m");
+        if (vcount == 0U) {
+            fb_append_col(fb, " (No enrolled vaults in registry)", (size_t)inner_w);
+        } else {
+            size_t vi = (size_t)lr;
+            const RegistryVault *rv = &app->reg.vaults[vi];
+            const char *bn = strrchr(rv->path, '/');
+            bn = bn ? (bn + 1) : rv->path;
+            bool is_cur = (strcmp(rv->path, app->vault_path) == 0);
+            bool is_sel = (vi == app->vault_sel);
+            char line_buf[256];
+            snprintf(line_buf, sizeof(line_buf), "%s%s [%s]",
+                     is_cur ? "* " : "  ", bn, rv->uuid);
+            if (is_sel) fb_append_str(fb, "\x1b[1;7m");
+            fb_append_col(fb, line_buf, (size_t)inner_w);
+            if (is_sel) fb_append_str(fb, "\x1b[0m");
+        }
+        fb_append_str(fb, "\x1b[36m");
+        fb_append_str(fb, vbar);
+        fb_append_str(fb, "\x1b[0m");
+    }
+    if (r < rows) draw_modal_border_line(fb, r++, start_col, box_w, app->use_utf8, false);
+    if (rows >= 2) {
+        fb_move_to(fb, rows, 1);
+        fb_append_str(fb, "\x1b[7m");
+        fb_append_col(fb, " j/k: select  Enter: switch vault  Esc/v: cancel", (size_t)cols);
+        fb_append_str(fb, "\x1b[0m");
+    }
+    (void)fb_end_and_flush(fb);
+}
+
+static void handle_vaults_key(TuiApp *app, const TermKey *key) {
+    size_t vcount = app->reg_loaded ? app->reg.vault_count : 0U;
+    if (key->kind == KEY_ESC || (key->kind == KEY_CHAR && key->utf8_len == 1U && key->utf8[0] == 'v')) {
+        app->modal = MODAL_NONE;
+        app->force_clear = true;
+        return;
+    }
+    if (key->kind == KEY_UP || (key->kind == KEY_CHAR && key->utf8_len == 1U && key->utf8[0] == 'k')) {
+        if (app->vault_sel > 0U) app->vault_sel--;
+        return;
+    }
+    if (key->kind == KEY_DOWN || (key->kind == KEY_CHAR && key->utf8_len == 1U && key->utf8[0] == 'j')) {
+        if (vcount > 0U && app->vault_sel + 1U < vcount) app->vault_sel++;
+        return;
+    }
+    if (key->kind == KEY_ENTER && vcount > 0U && app->vault_sel < vcount) {
+        const RegistryVault *rv = &app->reg.vaults[app->vault_sel];
+        if (strcmp(rv->path, app->vault_path) == 0) {
+            app->modal = MODAL_NONE;
+            app->force_clear = true;
+            return;
+        }
+        snprintf(app->switch_path, sizeof(app->switch_path), "%s", rv->path);
+        (void)registry_set_selection(&app->reg, "vault", rv->uuid, rv->uuid, NULL, 0U);
+        (void)registry_save(app->reg_path, &app->reg, NULL, 0U);
+        app_close_inspected(app);
+        session_lock(&app->session);
+        app->modal = MODAL_NONE;
+        app->switch_pending = true;
+        app->relock_requested = true;
+        app->force_clear = true;
+        return;
+    }
+}
+
+static void draw_help_modal(TuiApp *app) {
+    FrameBuf *fb = &app->fb;
+    int rows = app->term.rows;
+    int cols = app->term.cols;
+
+    fb_begin_frame(fb);
+    if (app->force_clear) {
+        fb_append_str(fb, "\x1b[2J");
+        app->force_clear = false;
+    }
+    draw_top_bar(app, "Shortcuts");
+
+    int box_w = (cols >= 66) ? 62 : (cols - 4);
+    if (box_w < 30) box_w = cols;
+    int start_col = (cols > box_w) ? ((cols - box_w) / 2 + 1) : 1;
+    static const char *const lines[] = {
+        " j / k / Up / Down    Next / previous vault entry",
+        " g / G                Jump to first / last entry",
+        " /   or   Esc         Focus query bar / clear filter",
+        " r                    Toggle reveal secret / fields",
+        " y / u / t            Copy password / username / TOTP",
+        " a / e / d            Add item / Edit item / Delete",
+        " A / F / X            Archive / Favorite / Trash toggle",
+        " p                    Quick generate strong password",
+        " v                    Open Enrolled Vaults switcher",
+        " T                    Cycle palette (Std / High-Contrast / Mono)",
+        " L / q                Lock vault & wipe DEK / Quit",
+        " ? / Esc              Close help dialog"
+    };
+    size_t nlines = sizeof(lines) / sizeof(lines[0]);
+    int box_h = (int)nlines + 4;
+    int start_row = (rows > box_h + 2) ? ((rows - box_h) / 2 + 1) : 2;
+    int inner_w = (box_w > 2) ? (box_w - 2) : 0;
+    const char *vbar = app->use_utf8 ? "\xE2\x94\x82" : "|";
+    const char *b_sgr = (app->theme_mode == 1) ? "\x1b[1;96m" : ((app->theme_mode == 2) ? "\x1b[1m" : "\x1b[36m");
+
+    int r = start_row;
+    if (r < rows) draw_modal_border_line(fb, r++, start_col, box_w, app->use_utf8, true);
+    if (r < rows && inner_w > 0) {
+        fb_move_to(fb, r++, start_col);
+        fb_append_str(fb, b_sgr); fb_append_str(fb, vbar); fb_append_str(fb, "\x1b[0m\x1b[1m");
+        fb_append_col(fb, " Lockfast TUI Keyboard Reference", (size_t)inner_w);
+        fb_append_str(fb, "\x1b[0m"); fb_append_str(fb, b_sgr); fb_append_str(fb, vbar); fb_append_str(fb, "\x1b[0m");
+    }
+    for (size_t i = 0U; i < nlines && r < rows; i++) {
+        fb_move_to(fb, r++, start_col);
+        fb_append_str(fb, b_sgr); fb_append_str(fb, vbar); fb_append_str(fb, "\x1b[0m");
+        fb_append_col(fb, lines[i], (size_t)inner_w);
+        fb_append_str(fb, b_sgr); fb_append_str(fb, vbar); fb_append_str(fb, "\x1b[0m");
+    }
+    if (r < rows) draw_modal_border_line(fb, r++, start_col, box_w, app->use_utf8, false);
+    if (rows >= 2) {
+        fb_move_to(fb, rows, 1);
+        fb_append_str(fb, "\x1b[7m");
+        fb_append_col(fb, " Help Overlay | Press Esc or ? to return", (size_t)cols);
+        fb_append_str(fb, "\x1b[0m");
+    }
+    (void)fb_end_and_flush(fb);
+}
+
+static void handle_help_key(TuiApp *app, const TermKey *key) {
+    if (key->kind == KEY_ESC || key->kind == KEY_ENTER ||
+        (key->kind == KEY_CHAR && key->utf8_len == 1U &&
+         (key->utf8[0] == '?' || key->utf8[0] == 'q'))) {
+        app->modal = MODAL_NONE;
+        app->force_clear = true;
+    }
 }
 
 static bool verify_session_or_expire(TuiApp *app) {
@@ -2467,6 +2689,32 @@ static void handle_nav_key(TuiApp *app, const TermKey *key) {
         case 'X':
             action_toggle_lifecycle(app, (char)key->utf8[0]);
             return;
+        case 'v':
+            if (app->reg_loaded && app->reg.vault_count > 0U) {
+                app->vault_sel = 0U;
+                for (size_t vi = 0U; vi < app->reg.vault_count; vi++) {
+                    if (strcmp(app->reg.vaults[vi].path, app->vault_path) == 0) {
+                        app->vault_sel = vi;
+                        break;
+                    }
+                }
+                app->modal = MODAL_VAULTS;
+                app->force_clear = true;
+            } else {
+                app_set_toast(app, true, "Vault registry unavailable or empty");
+            }
+            return;
+        case '?':
+            app->modal = MODAL_HELP;
+            app->force_clear = true;
+            return;
+        case 'T':
+            app->theme_mode = (app->theme_mode + 1) % 3;
+            app->force_clear = true;
+            app_set_toast(app, false,
+                          (app->theme_mode == 1) ? "Theme: High Contrast"
+                          : ((app->theme_mode == 2) ? "Theme: Monochrome" : "Theme: Standard Dark"));
+            return;
         case 'L':
             action_manual_lock(app);
             return;
@@ -2487,6 +2735,10 @@ static void run_browser_loop(TuiApp *app) {
             draw_entry_modal(app);
         } else if (app->modal == MODAL_DELETE) {
             draw_delete_modal(app);
+        } else if (app->modal == MODAL_VAULTS) {
+            draw_vaults_modal(app);
+        } else if (app->modal == MODAL_HELP) {
+            draw_help_modal(app);
         } else {
             live_totp = draw_browser_screen(app);
         }
@@ -2540,6 +2792,10 @@ static void run_browser_loop(TuiApp *app) {
                 handle_form_key(app, &key);
             } else if (app->modal == MODAL_DELETE) {
                 handle_delete_key(app, &key);
+            } else if (app->modal == MODAL_VAULTS) {
+                handle_vaults_key(app, &key);
+            } else if (app->modal == MODAL_HELP) {
+                handle_help_key(app, &key);
             } else if (app->filter_focused) {
                 handle_filter_key(app, &key);
             } else {
@@ -2572,6 +2828,10 @@ static void app_cleanup(TuiApp *app) {
     crypto_wipe(app->toast, sizeof(app->toast));
 
     fb_free(&app->fb);
+    if (app->reg_loaded) {
+        registry_free(&app->reg);
+        app->reg_loaded = false;
+    }
     session_lock(&app->session);
     lockfast_signals_cleanup();
     clipboard_reap_cleaner(false);
@@ -2635,6 +2895,33 @@ int main(int argc, char **argv) {
     }
     app.vault_path = vault_path;
 
+    bool resolved_reg = false;
+    if (opts.registry_override && opts.registry_override[0] != '\0') {
+        snprintf(app.reg_path, sizeof(app.reg_path), "%s", opts.registry_override);
+        resolved_reg = true;
+    } else if (getenv("LOCKFAST_REGISTRY") && getenv("LOCKFAST_REGISTRY")[0] != '\0') {
+        snprintf(app.reg_path, sizeof(app.reg_path), "%s", getenv("LOCKFAST_REGISTRY"));
+        resolved_reg = true;
+    } else {
+        resolved_reg = registry_default_path(app.reg_path, sizeof(app.reg_path));
+    }
+    if (resolved_reg) {
+        bool reg_created = false;
+        if (registry_load_or_init(app.reg_path, &app.reg, &reg_created, NULL, 0U) == REGISTRY_STATUS_OK) {
+            app.reg_loaded = true;
+            char canon_vp[REGISTRY_PATH_MAX];
+            const char *en_p = registry_canonical_path(vault_path, canon_vp, sizeof(canon_vp), NULL, 0U)
+                                   ? canon_vp : vault_path;
+            if (!registry_find_vault_by_path(&app.reg, en_p)) {
+                char out_u[REGISTRY_UUID_CAP] = {0};
+                bool added = false;
+                if (registry_enroll_vault(&app.reg, en_p, NULL, NULL, out_u, &added, NULL, 0U)) {
+                    (void)registry_save(app.reg_path, &app.reg, NULL, 0U);
+                }
+            }
+        }
+    }
+
     bool initialized = false;
     if (!session_open(&app.session, vault_path, &initialized)) {
         fprintf(stderr, "Fatal: failed to open vault '%s'.\n", vault_path);
@@ -2643,14 +2930,20 @@ int main(int argc, char **argv) {
     }
 
     if (!opts.no_sandbox) {
-        char vault_dir[4096];
-        char sock_dir[128];
+        char vault_dir[4096] = {0};
+        char reg_dir[4096] = {0};
+        char sock_dir[128] = {0};
         const char *vdir = lockfast_sandbox_parent_dir(vault_path, vault_dir, sizeof(vault_dir))
                                ? vault_dir : NULL;
+        const char *rdir = (app.reg_loaded &&
+                            lockfast_sandbox_parent_dir(app.reg_path, reg_dir, sizeof(reg_dir)) &&
+                            (!vdir || strcmp(reg_dir, vdir) != 0))
+                               ? reg_dir : NULL;
         const char *sdir = (app.use_agent &&
                             lockfast_sandbox_parent_dir(app.agent_sock, sock_dir, sizeof(sock_dir)))
                                ? sock_dir : NULL;
-        if (lockfast_sandbox_apply_client(vdir, sdir, NULL, NULL) == SANDBOX_ERROR) {
+        const char *rw[2] = {vdir, rdir};
+        if (lockfast_sandbox_apply_client_multi(rw, 2U, sdir, NULL) == SANDBOX_ERROR) {
             fprintf(stderr, "Fatal: failed to apply Landlock sandbox.\n");
             app_cleanup(&app);
             return 1;
@@ -2713,7 +3006,13 @@ int main(int argc, char **argv) {
             break;
         }
 
-        allow_agent_unlock = false;
+        if (app.switch_pending && app.switch_path[0] != '\0') {
+            app.vault_path = app.switch_path;
+            app.switch_pending = false;
+            allow_agent_unlock = app.use_agent;
+        } else {
+            allow_agent_unlock = false;
+        }
         app.relock_requested = false;
         session_init(&app.session, app.timeout_sec);
         if (!session_open(&app.session, app.vault_path, &cur_initialized)) {

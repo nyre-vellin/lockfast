@@ -1,6 +1,6 @@
 # Lockfast progress and audit record
 
-Last updated: 2026-12-19. Current phase: P1, P2, and P3 complete; P4 queued (see PROGRESS_REPORT.md). P0 audit complete. The user authorized the full roadmap.
+Last updated: 2026-12-19. Current phase: P1–P4 implemented and verified (see PROGRESS_REPORT.md). P0 audit complete. The user authorized the full roadmap.
 
 ## Initial audit record
 
@@ -139,6 +139,30 @@ The user approved the full roadmap with “so implement all and get me summary w
   - CLI & Web conformance (`make test-cli`, `bun test tests/test_web_api.test.js`, `python3 tests/test_web_workflows.py`): `test_cli_conformance.py` PASS (schema parity vs `web/shared/schema.json`, exit codes `0..5`, `--reveal` redaction, UTF-8 byte-limit rejection, optimistic revision conflict, CLI <-> Web cross-client mutations, `migrate --json` backup + v4 upgrade); `test_web_api.test.js` 2 pass / 0 fail (9 assertions); `test_web_workflows.py` PASS (zero-temp-file `import-buf`/`export-buf`, WS `4401` / cookie expiry, `413` limits, server idle lock vs passive endpoints, `agentAllowed=false` isolation, 23-category/11-field CRUD, `sshKey` `sec:<uuid>` reveal, UTF-8 rejection, `/api/migrate` backup & v4 status).
   - 12-target Clang ASan+UBSan libFuzzer smoke campaign (`make fuzz && make fuzz-smoke FUZZ_TIME=5`): zero crashes, leaks, or UB across all 12 targets (`fuzz_totp`: 181,166; `fuzz_tui`: 127,451; `fuzz_bw_json`: 62,430; `fuzz_csv`: 38,991; `fuzz_lockfast_backup`: 118,268; `fuzz_bw_enc`: 103,291; `fuzz_proton`: 54,442; `fuzz_pgp`: 182,232; `fuzz_sss`: 214,157; `fuzz_bridge_json`: 174,956; `fuzz_1pux`: 30,561; `fuzz_ext_blobs`: 50,699 runs). `git diff --check` passed cleanly.
 
+## P4 review and completion — 2026-12-19
+
+The user requested review/completion of the existing P4 working tree and a GitHub push. The starting branch was gemini at 2e8b88d, tracking origin/gemini, with 34 modified P4 implementation/test/UI files. Those changes are included in this milestone along with the fixes below.
+
+- Reviewed the enrolled UUID registry, namespaces, encrypted vault display metadata, persisted All Vaults/collection selection, independent unlock slots, vault-scoped item identities, CLI/TUI commands, UI management flows, aggregated search/audit/OTP and cross-vault copy/move.
+- Fixed move recovery that trusted a persisted VERIFIED marker or merely decryptable destination. Recovery now compares all base fields, passkeys, creation time and full extension blobs with the current source, holds both databases against writers through comparison/source commit, resolves identities by UUID only and refuses changed/missing destination data. Wrong vault sessions and active outer transactions are rejected. Source link cleanup and deletion share the same transaction. Read-only destination errors propagate a failure status.
+- Added process-level registry write locking and persisted-content fingerprints. A stale CLI/web snapshot cannot overwrite another client's registry mutation. Enrollment adopts an existing database's UUID and rejects mismatches.
+- Long-lived web workers detect external registry changes, fence stale commands and refresh state. Fresh commands discard unpersisted in-memory registry mutations after failures. The HTTP generation changes when registry state changes.
+- Fixed passive vault enumeration and scope search evicting sessions while result rows retained pointers into the slot array. Passive operations now respect capacity without eviction, while explicit unlock retains the bounded LRU policy.
+- Rebuilt generated browser bundles and added CLI conformance to CI.
+
+### P4 validation
+
+- Release CLI/TUI/agent/bridge builds, make web-ui-check, make web-check, and git diff --check passed. Initial bundles were stale and were rebuilt. Some checks launched during linking hit a transient executable permission/startup error; sequential checks after the build passed.
+- make test passed all eight native suites with ASan/UBSan/leak checks, including P4 registry/collection/crash-journal coverage and allocation-fault tests.
+- A targeted sanitizer driver rebuilt from the final source passed additional registry lost-update, wrong-session, changed-source, changed-destination, missing-destination, read-only destination and resumed-move regressions.
+- tests/test_cli_conformance.py passed, including namespace/vault/collection management, copy/move and CLI/web interoperability.
+- bun test tests/test_web_api.test.js passed three tests and 16 assertions.
+- tests/test_web_workflows.py passed, including >=3 independently keyed vaults across local namespaces, overlapping collection scope, locked-vault non-disclosure, scoped bulk actions, interrupted/resumed transfer, restart persistence, external CLI registry fencing and repeated searches at a two-slot limit.
+
+### P4 boundaries
+
+Registry namespace/collection names, file paths, UUIDs and transfer identifiers/state are local plaintext metadata protected by user ownership and 0600 permissions. Vault display metadata and item secrets remain encrypted. The journal contains no item payload or encryption key. This minimal-metadata design replaces the initial proposed encrypted journal and its privacy limitation is explicit in ARCHITECTURE.md. Cross-file transfer commits are recoverable steps. Multi-vault bulk metadata commits are per-vault and do not provide a distributed transaction. Browser visual/accessibility acceptance remains in P5.
+
 ## Outstanding work
 
-**P1, P2, and P3 are complete and verified** (summarized in `PROGRESS_REPORT.md`). Execution is ready to advance to **P4 (Multi-vault and collections)** (`F02`–`F04`, `F15`, `F16`, `F21`: explicit enrolled vault registry/UUID identity, independent per-vault unlock state, All Vaults & persisted collections, cross-vault search & journaled copy/move, bounded unlocked-slot eviction policy), followed by P5–P12 in `MASTER_PLAN.md`. Full 1Password 8 parity remains pending P4–P12.
+P5–P12 remain on the approved roadmap, including UI/accessibility acceptance, immutable item history/documents, calibrated security assistance, browser/OS integrations, encrypted account sync, sharing and enterprise features. Existing residual risks in SECURITY.md remain tracked. This P4 milestone does not establish full 1Password parity.

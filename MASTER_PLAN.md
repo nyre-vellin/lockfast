@@ -133,4 +133,4 @@ For every completed phase, record revision, changed surfaces, exact checks, fail
 
 ## Current execution
 
-Implementation is authorized for the full roadmap. **P1, P2, and P3 changes and acceptance gates are complete and verified** in the working tree (`PROGRESS.md` and `PROGRESS_REPORT.md` record exact build, test, fuzz, differential crypto, SBOM, and residual-risk details). Execution is ready to advance to **P4 (Multi-vault and collections)** and continue sequentially through P12.
+P1–P4 are implemented and verified. The P4 review completed transfer conflict checks, concurrent registry persistence, stale-worker fencing and bounded passive enumeration. PROGRESS.md records the exact checks and the metadata-journal/per-vault bulk-commit boundaries. P5–P12 remain on the approved roadmap.

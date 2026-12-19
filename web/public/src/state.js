@@ -55,6 +55,23 @@ export function saveCollapsedSections(collapsed) {
   } catch {}
 }
 
+export function loadCollapsedTags() {
+  try {
+    const raw = localStorage.getItem('lockfast-collapsed-tags');
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+export function saveCollapsedTags(collapsed) {
+  try {
+    localStorage.setItem('lockfast-collapsed-tags', JSON.stringify([...collapsed]));
+  } catch {}
+}
+
 /**
  * Zero-plaintext security rule: migrate any legacy client-side favorite IDs once
  * into the encrypted vault (`entry_ext`) and immediately erase legacy metadata keys.
@@ -112,12 +129,29 @@ export function saveSortDir(dir) {
   } catch {}
 }
 
+export function entryKey(entryOrId, vaultUuid = '') {
+  if (entryOrId && typeof entryOrId === 'object') {
+    const vu = entryOrId.vaultUuid || vaultUuid || '';
+    return vu ? `${vu}:${entryOrId.id}` : String(entryOrId.id);
+  }
+  return vaultUuid ? `${vaultUuid}:${entryOrId}` : String(entryOrId);
+}
+
 const initialState = {
   status: null,
   unlocked: false,
   initialized: false,
   activeVault: '',
+  activeVaultUuid: '',
+  registryStatus: 'ok',
+  registryError: '',
+  namespaces: [],
   vaults: [],
+  collections: [],
+  selection: { type: 'vault', targetId: '', activeVaultUuid: '' },
+  activeNamespaceId: 'all',
+  scopeSummary: null,
+  journal: [],
   prefs: {},
 
   entries: [],
@@ -126,6 +160,8 @@ const initialState = {
   auditMap: new Map(),
 
   selectedId: null,
+  selectedVaultUuid: '',
+  selectedKey: null,
   selectedIds: new Set(),
   inspectedEntry: null,
   composerOpen: false,
@@ -142,6 +178,7 @@ const initialState = {
 
   keyslots: [],
   collapsedSections: loadCollapsedSections(),
+  collapsedTags: loadCollapsedTags(),
   lastUsedFolder: '',
 
   theme: loadStoredTheme(),

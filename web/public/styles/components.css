@@ -81,17 +81,27 @@
     transition:
       background-color var(--ease-fast),
       border-color var(--ease-fast),
-      color var(--ease-fast),
-      transform var(--ease-fast);
+      color var(--ease-fast);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .btn,
+    .btn-icon {
+      transition:
+        background-color var(--ease-fast),
+        border-color var(--ease-fast),
+        color var(--ease-fast),
+        transform var(--ease-fast);
+    }
+
+    .btn:active:not(:disabled) {
+      transform: translateY(0.5px);
+    }
   }
 
   .btn:hover:not(:disabled),
   .btn-icon:hover:not(:disabled) {
     background: var(--surface-hover);
-  }
-
-  .btn:active:not(:disabled) {
-    transform: translateY(0.5px);
   }
 
   .btn:disabled,
@@ -309,7 +319,9 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 0.14rem;
+    min-inline-size: 24px;
+    min-block-size: 24px;
+    padding: 0.14rem 0.28rem;
     border: none;
     border-radius: 999px;
     background: transparent;
@@ -518,8 +530,13 @@
     color: var(--accent-ink);
     font-weight: 600;
     cursor: pointer;
-    padding: 0.25rem 0.4rem;
+    min-inline-size: 24px;
+    min-block-size: 24px;
+    padding: 0.25rem 0.45rem;
     border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
   }
 
   .btn-text {
@@ -1299,7 +1316,12 @@
   .toast-progress-fill {
     block-size: 100%;
     background: var(--accent);
-    transition: width 1s linear;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .toast-progress-fill {
+      transition: width 1s linear;
+    }
   }
 
   .toast.success {
@@ -1397,16 +1419,31 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
+@media (forced-colors: active) {
+  :focus-visible,
+  .topbar-search:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+
   .btn,
-  .strength-bar,
-  .copy-tip,
-  dialog.modal[open],
+  .btn-icon,
+  .nav-item,
+  .entry-row,
+  dialog.modal,
+  .popover-menu[popover],
   .toast,
-  .toast-progress-fill,
-  .palette-row {
-    transition: none !important;
-    animation: none !important;
+  .status-chip {
+    border-color: ButtonBorder;
+  }
+
+  .btn-primary,
+  .nav-item.active,
+  .entry-row.active {
+    background: Highlight;
+    color: HighlightText;
+    border-color: Highlight;
+    forced-color-adjust: none;
   }
 }
 

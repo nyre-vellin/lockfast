@@ -459,10 +459,26 @@ interface PersistentWorker {
 
 let worker: PersistentWorker | null = null;
 let vaultGeneration = crypto.randomUUID();
+let lastRegistryRevision: string | null = null;
 let pendingCommands = 0;
 class VaultContextChanged extends Error {}
-const contextTransitions = new Set(["lock", "vaults-switch", "vaults-create", "create", "unlock",
-                                    "emergency-recover", "emergency-rotate-dek", "change-master"]);
+const contextTransitions = new Set([
+  "lock",
+  "vaults-switch",
+  "vaults-create",
+  "create",
+  "unlock",
+  "vaults-unlock",
+  "vaults-lock",
+  "vaults-remove",
+  "scope-select",
+  "registry-reset",
+  "collections-delete",
+  "namespaces-delete",
+  "emergency-recover",
+  "emergency-rotate-dek",
+  "change-master",
+]);
 let bridgeQueue: Promise<unknown> = Promise.resolve();
 
 function spawnWorker(): PersistentWorker {
@@ -558,6 +574,16 @@ const EXEMPT_LOCK_FENCE_CMDS = new Set([
   "create",
   "vaults-list",
   "vaults-create",
+  "vaults-unlock",
+  "vaults-switch",
+  "vaults-lock",
+  "vaults-rename",
+  "vaults-remove",
+  "scope-select",
+  "namespaces-list",
+  "collections-list",
+  "journal-list",
+  "registry-reset",
   "emergency-recover",
 ]);
 
@@ -630,6 +656,15 @@ function runBridge(
       await w.proc.stdin.flush();
       const rawLine = await readWorkerLine(w, timeoutMs, maxOutputBytes);
       const result = JSON.parse(rawLine) as BridgeResult;
+      if (result.contextChanged) {
+        killWorker();
+        throw new VaultContextChanged();
+      }
+      if (cmd === "status" && typeof result.registryRevision === "string") {
+        if (lastRegistryRevision !== null && lastRegistryRevision !== result.registryRevision)
+          vaultGeneration = crypto.randomUUID();
+        lastRegistryRevision = result.registryRevision;
+      }
       // Even a failed switch may already have closed the previous SQLite session.
       if (contextTransitions.has(cmd)) vaultGeneration = crypto.randomUUID();
       if (cmd === "status") {
@@ -638,6 +673,7 @@ function runBridge(
       }
       return result;
     } catch (err) {
+      if (err instanceof VaultContextChanged) throw err;
       killWorker();
       if (lastKnownUnlocked) {
         lastKnownUnlocked = false;
@@ -653,12 +689,22 @@ function runBridge(
   return task;
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function extractVaultArgs(raw: unknown): { ok: true; args: string[]; vaultUuid?: string } | { ok: false; error: string } {
+  if (raw == null || raw === "") return { ok: true, args: [] };
+  const s = String(raw).trim().toLowerCase();
+  if (!UUID_RE.test(s)) return { ok: false, error: "Invalid vaultUuid" };
+  return { ok: true, args: [`--vault=${s}`], vaultUuid: s };
+}
+
 function bridgeErrorStatus(errMsg: string | undefined): number {
   const msg = (errMsg || "").toLowerCase();
   if (msg.includes("item changed")) return 409;
-  if (msg.includes("locked") || msg.includes("not initialized")) return 423;
-  if (msg.includes("not found")) return 404;
+  if (msg.includes("locked") || msg.includes("not initialized") || msg.includes("must be unlocked")) return 423;
+  if (msg.includes("not found") || msg.includes("not enrolled")) return 404;
   if (msg.includes("wrong master password") || msg.includes("incorrect")) return 401;
+  if (msg.includes("corrupt") || msg.includes("unsafe")) return 422;
   return 400;
 }
 
@@ -680,7 +726,7 @@ function broadcastWs(payload: Record<string, unknown>) {
 
 function updateKnownStateFromStatus(res: BridgeResult, reason?: string) {
   if (!res || !res.ok) return;
-  const u = Boolean(res.unlocked);
+  const u = Boolean(res.unlocked) || Number(res.slotsUsed || 0) > 0;
   const v = typeof res.activeVault === "string" ? res.activeVault : null;
   const changed = (lastKnownUnlocked !== null && u !== lastKnownUnlocked) ||
                   (lastKnownVault !== null && v !== null && v !== lastKnownVault);
@@ -905,7 +951,12 @@ serverRef = Bun.serve({
 
       const expectedContext = req.headers.get("x-lockfast-context") || "";
       const discovery =
-        (url.pathname === "/api/status" || url.pathname === "/api/vaults" || url.pathname === "/api/schema") &&
+        (url.pathname === "/api/status" ||
+          url.pathname === "/api/vaults" ||
+          url.pathname === "/api/schema" ||
+          url.pathname === "/api/namespaces" ||
+          url.pathname === "/api/collections" ||
+          url.pathname === "/api/journal") &&
         req.method === "GET";
       if (!discovery && expectedContext !== vaultGeneration) throw new VaultContextChanged();
 
@@ -917,6 +968,13 @@ serverRef = Bun.serve({
         url.pathname !== "/api/schema" &&
         url.pathname !== "/api/vaults" &&
         url.pathname !== "/api/vaults/switch" &&
+        url.pathname !== "/api/vaults/unlock" &&
+        url.pathname !== "/api/vaults/lock" &&
+        url.pathname !== "/api/scope" &&
+        url.pathname !== "/api/namespaces" &&
+        url.pathname !== "/api/collections" &&
+        url.pathname !== "/api/journal" &&
+        url.pathname !== "/api/registry/reset" &&
         url.pathname !== "/api/emergency/recover" &&
         url.pathname !== "/api/settings" &&
         url.pathname !== "/api/generate" &&
@@ -930,11 +988,15 @@ serverRef = Bun.serve({
       if (
         !passiveGet &&
         url.pathname !== "/api/lock" &&
+        url.pathname !== "/api/vaults/lock" &&
         url.pathname !== "/api/settings" &&
         url.pathname !== "/api/schema" &&
         url.pathname !== "/api/generate" &&
         url.pathname !== "/api/clipboard/clear" &&
-        url.pathname !== "/api/vaults"
+        !(url.pathname === "/api/vaults" && req.method === "GET") &&
+        !(url.pathname === "/api/namespaces" && req.method === "GET") &&
+        !(url.pathname === "/api/collections" && req.method === "GET") &&
+        !(url.pathname === "/api/journal" && req.method === "GET")
       ) {
         lastUserActivityAt = Date.now();
       }
@@ -954,10 +1016,12 @@ serverRef = Bun.serve({
       if (url.pathname === "/api/migrate" && req.method === "POST") {
         const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
-        const body = parsed.data as { password?: unknown };
+        const body = parsed.data as { password?: unknown; vaultUuid?: unknown };
         const pw = validateField(body.password, "Master password", FIELD_LIMITS.password, true);
         if (!pw.ok) return jsonResponse({ error: pw.error }, 400);
-        const res = await callBridge("migrate-v4", [], [pw.value], 120000);
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const res = await callBridge("migrate-v4", vArg.args, [pw.value], 120000);
         if (!res.ok) {
           return jsonResponse({ error: res.error || "Vault migration failed" }, bridgeErrorStatus(res.error));
         }
@@ -974,7 +1038,7 @@ serverRef = Bun.serve({
         await enforceServerIdleLock();
         const res = await callBridge("status");
         if (!res.ok) return jsonResponse({ error: res.error || "Status failed" }, 500);
-        lastKnownUnlocked = Boolean(res.unlocked);
+        lastKnownUnlocked = Boolean(res.unlocked) || Number(res.slotsUsed || 0) > 0;
         if (typeof res.activeVault === "string") lastKnownVault = res.activeVault;
         return jsonResponse({ ...res, autoLockOnExit });
       }
@@ -989,21 +1053,159 @@ serverRef = Bun.serve({
         return jsonResponse({ autoLockOnExit });
       }
 
+      if (url.pathname === "/api/registry/reset" && req.method === "POST") {
+        const res = await callBridge("registry-reset");
+        if (!res.ok) {
+          return jsonResponse({ error: res.error || "Failed resetting registry" }, bridgeErrorStatus(res.error));
+        }
+        lastKnownUnlocked = Boolean(res.unlocked) || Number(res.slotsUsed || 0) > 0;
+        if (typeof res.activeVault === "string") lastKnownVault = res.activeVault;
+        broadcastWs({ type: "status", reason: "registry-reset", unlocked: lastKnownUnlocked, activeVault: lastKnownVault });
+        return jsonResponse({ ...res, context: vaultGeneration, autoLockOnExit });
+      }
+
+      if (url.pathname === "/api/namespaces" && req.method === "GET") {
+        const res = await callBridge("namespaces-list");
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed listing namespaces" }, bridgeErrorStatus(res.error));
+        return jsonResponse(res);
+      }
+
+      if (url.pathname === "/api/namespaces" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { name?: unknown; kind?: unknown };
+        const name = validateField(body.name, "Namespace name", 95, true);
+        if (!name.ok) return jsonResponse({ error: name.error }, 400);
+        const kind = String(body.kind || "local").trim();
+        if (!["local", "work", "enterprise"].includes(kind)) {
+          return jsonResponse({ error: "Invalid namespace kind" }, 400);
+        }
+        const res = await callBridge("namespaces-create", [name.value.trim(), kind]);
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed creating namespace" }, bridgeErrorStatus(res.error));
+        return jsonResponse(res, 201);
+      }
+
+      const nsMatch = url.pathname.match(/^\/api\/namespaces\/([0-9a-fA-F-]{8,64})$/);
+      if (nsMatch) {
+        if (req.method === "PUT") {
+          const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+          if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+          const body = parsed.data as { name?: unknown; kind?: unknown };
+          const name = validateField(body.name, "Namespace name", 95, true);
+          if (!name.ok) return jsonResponse({ error: name.error }, 400);
+          const args = [nsMatch[1], name.value.trim()];
+          if (body.kind !== undefined) {
+            const k = String(body.kind).trim();
+            if (!["local", "work", "enterprise"].includes(k)) {
+              return jsonResponse({ error: "Invalid namespace kind" }, 400);
+            }
+            args.push(k);
+          }
+          const res = await callBridge("namespaces-rename", args);
+          if (!res.ok) return jsonResponse({ error: res.error || "Failed renaming namespace" }, bridgeErrorStatus(res.error));
+          return jsonResponse(res);
+        }
+        if (req.method === "DELETE") {
+          const reassignTo = url.searchParams.get("reassignTo") || "";
+          const args = reassignTo ? [nsMatch[1], reassignTo] : [nsMatch[1]];
+          const res = await callBridge("namespaces-delete", args);
+          if (!res.ok) return jsonResponse({ error: res.error || "Failed deleting namespace" }, bridgeErrorStatus(res.error));
+          return jsonResponse({ ...res, context: vaultGeneration });
+        }
+      }
+
+      if (url.pathname === "/api/collections" && req.method === "GET") {
+        const res = await callBridge("collections-list");
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed listing collections" }, bridgeErrorStatus(res.error));
+        return jsonResponse(res);
+      }
+
+      if (url.pathname === "/api/collections" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { id?: unknown; name?: unknown; icon?: unknown; vaultUuids?: unknown };
+        const name = validateField(body.name, "Collection name", 95, true);
+        if (!name.ok) return jsonResponse({ error: name.error }, 400);
+        const cid = body.id ? validateField(body.id, "Collection ID", 64, false) : { ok: true as const, value: "" };
+        if (!cid.ok) return jsonResponse({ error: cid.error }, 400);
+        const icon = body.icon ? validateField(body.icon, "Icon", 31, false) : { ok: true as const, value: "" };
+        if (!icon.ok) return jsonResponse({ error: icon.error }, 400);
+        const vaultUuids = Array.isArray(body.vaultUuids)
+          ? body.vaultUuids.map((v) => String(v || "").trim().toLowerCase()).filter((v) => UUID_RE.test(v))
+          : [];
+        if (vaultUuids.length === 0 || vaultUuids.length > 64) {
+          return jsonResponse({ error: "Select 1..64 enrolled vaults for a collection" }, 400);
+        }
+        const payload = JSON.stringify({
+          id: cid.value.trim(),
+          name: name.value.trim(),
+          icon: icon.value.trim(),
+          vaultUuids,
+        });
+        const res = await callBridge("collections-save", [], [payload]);
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed saving collection" }, bridgeErrorStatus(res.error));
+        return jsonResponse(res, cid.value.trim() ? 200 : 201);
+      }
+
+      const collMatch = url.pathname.match(/^\/api\/collections\/([0-9a-fA-F-]{8,64})$/);
+      if (collMatch && req.method === "DELETE") {
+        const res = await callBridge("collections-delete", [collMatch[1]]);
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed deleting collection" }, bridgeErrorStatus(res.error));
+        return jsonResponse({ ...res, context: vaultGeneration });
+      }
+
+      if (url.pathname === "/api/scope" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { type?: unknown; targetId?: unknown; activeVaultUuid?: unknown };
+        const stype = String(body.type || "").trim();
+        if (!["vault", "collection", "all"].includes(stype)) {
+          return jsonResponse({ error: "Scope type must be vault, collection, or all" }, 400);
+        }
+        const targetId = String(body.targetId || "").trim();
+        const activeVaultUuid = String(body.activeVaultUuid || "").trim();
+        if (targetId && !UUID_RE.test(targetId)) return jsonResponse({ error: "Invalid targetId" }, 400);
+        if (activeVaultUuid && !UUID_RE.test(activeVaultUuid)) return jsonResponse({ error: "Invalid activeVaultUuid" }, 400);
+        const res = await callBridge("scope-select", [stype, targetId, activeVaultUuid]);
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed setting scope" }, bridgeErrorStatus(res.error));
+        lastKnownUnlocked = Boolean(res.unlocked) || Number(res.slotsUsed || 0) > 0;
+        if (typeof res.activeVault === "string") lastKnownVault = res.activeVault;
+        syncIdleConfigFromBridgeResult(res);
+        broadcastWs({ type: "status", reason: "scope-changed", unlocked: lastKnownUnlocked, activeVault: lastKnownVault });
+        return jsonResponse({ ...res, context: vaultGeneration, autoLockOnExit });
+      }
+
       if (url.pathname === "/api/vaults" && req.method === "GET") {
         const res = await callBridge("vaults-list");
-        if (!res.ok) return jsonResponse({ error: res.error || "Failed to list vaults" }, 500);
+        if (!res.ok) {
+          const st = res.registryStatus === "corrupt" || res.registryStatus === "unsafe" ? 422 : 500;
+          return jsonResponse({ error: res.error || "Failed to list vaults", ...res }, st);
+        }
         return jsonResponse(res);
       }
 
       if (url.pathname === "/api/vaults" && req.method === "POST") {
         const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
-        const body = parsed.data as { name?: unknown; password?: unknown };
-        const name = validateField(body.name, "Vault name", 60, true);
+        const body = parsed.data as {
+          name?: unknown;
+          password?: unknown;
+          namespaceId?: unknown;
+          icon?: unknown;
+          color?: unknown;
+        };
+        const name = validateField(body.name, "Vault name", 95, true);
         const pw = validateField(body.password, "Master password", FIELD_LIMITS.password, true);
         if (!name.ok) return jsonResponse({ error: name.error }, 400);
         if (!pw.ok) return jsonResponse({ error: pw.error }, 400);
-        const res = await callBridge("vaults-create", [name.value.trim()], [pw.value]);
+        const nsId = String(body.namespaceId || "").trim();
+        if (nsId && !UUID_RE.test(nsId)) return jsonResponse({ error: "Invalid namespaceId" }, 400);
+        const icon = validateField(body.icon, "Icon", 31, false);
+        const color = validateField(body.color, "Color", 31, false);
+        if (!icon.ok) return jsonResponse({ error: icon.error }, 400);
+        if (!color.ok) return jsonResponse({ error: color.error }, 400);
+        const args = nsId ? [name.value.trim(), nsId] : [name.value.trim()];
+        const res = await callBridge("vaults-create", args, [pw.value, icon.value.trim(), color.value.trim()]);
         if (!res.ok) {
           return jsonResponse({ error: res.error || "Failed to create vault" }, bridgeErrorStatus(res.error));
         }
@@ -1011,34 +1213,172 @@ serverRef = Bun.serve({
         lastUserActivityAt = Date.now();
         if (typeof res.filename === "string") lastKnownVault = res.filename;
         broadcastWs({ type: "status", reason: "vault-switched", unlocked: true, activeVault: res.filename });
+        return jsonResponse({ ...res, context: vaultGeneration }, 201);
+      }
+
+      if (url.pathname === "/api/vaults/enroll" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { path?: unknown; namespaceId?: unknown };
+        const vpath = validateField(body.path, "Vault file path", 1023, true);
+        if (!vpath.ok) return jsonResponse({ error: vpath.error }, 400);
+        const nsId = String(body.namespaceId || "").trim();
+        if (nsId && !UUID_RE.test(nsId)) return jsonResponse({ error: "Invalid namespaceId" }, 400);
+        const args = nsId ? [vpath.value.trim(), nsId] : [vpath.value.trim()];
+        const res = await callBridge("vaults-enroll", args);
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed enrolling vault" }, bridgeErrorStatus(res.error));
         return jsonResponse(res, 201);
       }
 
       if (url.pathname === "/api/vaults/switch" && req.method === "POST") {
         const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
-        const body = parsed.data as { filename?: unknown };
-        const fname = validateField(body.filename, "Vault filename", 64, true);
-        if (!fname.ok) return jsonResponse({ error: fname.error }, 400);
-        const res = await callBridge("vaults-switch", [fname.value.trim()]);
+        const body = parsed.data as { filename?: unknown; vaultUuid?: unknown };
+        let target = "";
+        if (body.vaultUuid != null && String(body.vaultUuid).trim() !== "") {
+          const u = String(body.vaultUuid).trim().toLowerCase();
+          if (!UUID_RE.test(u)) return jsonResponse({ error: "Invalid vaultUuid" }, 400);
+          target = u;
+        } else {
+          const fname = validateField(body.filename, "Vault filename", 64, true);
+          if (!fname.ok) return jsonResponse({ error: fname.error }, 400);
+          target = fname.value.trim();
+        }
+        const res = await callBridge("vaults-switch", [target]);
         if (!res.ok) {
           return jsonResponse({ error: res.error || "Failed to switch vault" }, bridgeErrorStatus(res.error));
         }
-        lastKnownUnlocked = Boolean(res.unlocked);
-        if (lastKnownUnlocked) lastUserActivityAt = Date.now();
+        lastKnownUnlocked = Boolean(res.unlocked) || Number(res.slotsUsed || 0) > 0;
+        if (res.unlocked) lastUserActivityAt = Date.now();
         syncIdleConfigFromBridgeResult(res);
         if (typeof res.activeVault === "string") lastKnownVault = res.activeVault;
         broadcastWs({
           type: "status",
           reason: "vault-switched",
-          unlocked: Boolean(res.unlocked),
+          unlocked: lastKnownUnlocked,
           activeVault: res.activeVault,
         });
-        return jsonResponse({ ...res, autoLockOnExit });
+        return jsonResponse({ ...res, context: vaultGeneration, autoLockOnExit });
+      }
+
+      if (url.pathname === "/api/vaults/unlock" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { vaultUuid?: unknown; password?: unknown };
+        const pw = validateField(body.password, "Master password", FIELD_LIMITS.password, true);
+        if (!pw.ok) return jsonResponse({ error: pw.error }, 400);
+        const vArg = extractVaultArgs(body.vaultUuid);
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const res = vArg.vaultUuid
+          ? await callBridge("vaults-unlock", [vArg.vaultUuid], [pw.value])
+          : await callBridge("unlock", [], [pw.value]);
+        if (!res.ok) {
+          return jsonResponse({ error: res.error || "Unlock failed" }, bridgeErrorStatus(res.error));
+        }
+        lastKnownUnlocked = true;
+        lastUserActivityAt = Date.now();
+        broadcastWs({ type: "status", reason: "vault-unlocked", unlocked: true, activeVault: lastKnownVault });
+        return jsonResponse({ ...res, context: vaultGeneration });
+      }
+
+      if (url.pathname === "/api/vaults/lock" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { vaultUuid?: unknown };
+        const vArg = extractVaultArgs(body.vaultUuid);
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const res = await callBridge("vaults-lock", vArg.vaultUuid ? [vArg.vaultUuid] : []);
+        if (!res.ok) return jsonResponse({ error: res.error || "Lock failed" }, bridgeErrorStatus(res.error));
+        lastKnownUnlocked = Boolean(res.unlocked) || Number(res.slotsUsed || 0) > 0;
+        broadcastWs({ type: "status", reason: "vault-locked", unlocked: lastKnownUnlocked, activeVault: res.activeVault });
+        return jsonResponse({ ...res, context: vaultGeneration, autoLockOnExit });
+      }
+
+      if (url.pathname === "/api/vaults/rename" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { vaultUuid?: unknown; displayName?: unknown; icon?: unknown; color?: unknown };
+        const vArg = extractVaultArgs(body.vaultUuid);
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const dname = validateField(body.displayName, "Vault display name", 95, true);
+        if (!dname.ok) return jsonResponse({ error: dname.error }, 400);
+        const icon = validateField(body.icon, "Icon", 31, false);
+        const color = validateField(body.color, "Color", 31, false);
+        if (!icon.ok) return jsonResponse({ error: icon.error }, 400);
+        if (!color.ok) return jsonResponse({ error: color.error }, 400);
+        const res = await callBridge("vaults-rename", vArg.args, [dname.value.trim(), icon.value.trim(), color.value.trim()]);
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed renaming vault" }, bridgeErrorStatus(res.error));
+        return jsonResponse(res);
+      }
+
+      if (url.pathname === "/api/vaults/assign-namespace" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as { vaultUuid?: unknown; namespaceId?: unknown };
+        const vUuid = String(body.vaultUuid || "").trim().toLowerCase();
+        const nsId = String(body.namespaceId || "").trim().toLowerCase();
+        if (!UUID_RE.test(vUuid) || !UUID_RE.test(nsId)) {
+          return jsonResponse({ error: "Valid vaultUuid and namespaceId required" }, 400);
+        }
+        const res = await callBridge("vaults-assign-namespace", [vUuid, nsId]);
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed assigning namespace" }, bridgeErrorStatus(res.error));
+        return jsonResponse(res);
+      }
+
+      const vaultDeleteMatch = url.pathname.match(/^\/api\/vaults\/([0-9a-fA-F-]{36})$/);
+      if (vaultDeleteMatch && req.method === "DELETE") {
+        let deleteFile = url.searchParams.get("deleteFile") === "1";
+        if (!deleteFile && req.headers.get("content-type")?.includes("application/json")) {
+          const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+          if (parsed.ok && parsed.data.deleteFile === true) deleteFile = true;
+        }
+        const args = deleteFile ? [vaultDeleteMatch[1].toLowerCase(), "delete-file"] : [vaultDeleteMatch[1].toLowerCase()];
+        const res = await callBridge("vaults-remove", args);
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed removing vault" }, bridgeErrorStatus(res.error));
+        lastKnownUnlocked = Boolean(res.unlocked) || Number(res.slotsUsed || 0) > 0;
+        if (typeof res.activeVault === "string") lastKnownVault = res.activeVault;
+        broadcastWs({ type: "status", reason: "vault-removed", unlocked: lastKnownUnlocked, activeVault: lastKnownVault });
+        return jsonResponse({ ...res, context: vaultGeneration, autoLockOnExit });
+      }
+
+      if (url.pathname === "/api/journal" && req.method === "GET") {
+        const res = await callBridge("journal-list");
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed reading transfer journal" }, bridgeErrorStatus(res.error));
+        return jsonResponse(res);
+      }
+
+      const journalResumeMatch = url.pathname.match(/^\/api\/journal\/([0-9a-fA-F-]{36})\/resume$/);
+      if (journalResumeMatch && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const rawStep = parsed.data.faultStopStep;
+        let stepArg = "0";
+        if (rawStep !== undefined && Number(rawStep) > 0) {
+          if (process.env.LOCKFAST_ALLOW_FAULT_INJECTION !== "1") {
+            return jsonResponse({ error: "Fault injection disabled" }, 403);
+          }
+          const n = Math.max(0, Math.min(3, Math.floor(Number(rawStep))));
+          stepArg = String(n);
+        }
+        const res = await callBridge("journal-resume", [journalResumeMatch[1].toLowerCase(), stepArg]);
+        if (!res.ok) {
+          const code = res.interruptedByFault ? 500 : bridgeErrorStatus(res.error);
+          return jsonResponse(res, code);
+        }
+        return jsonResponse(res);
+      }
+
+      const journalDelMatch = url.pathname.match(/^\/api\/journal\/([0-9a-fA-F-]{36})$/);
+      if (journalDelMatch && req.method === "DELETE") {
+        const res = await callBridge("journal-discard", [journalDelMatch[1].toLowerCase()]);
+        if (!res.ok) return jsonResponse({ error: res.error || "Failed discarding journal" }, bridgeErrorStatus(res.error));
+        return jsonResponse(res);
       }
 
       if (url.pathname === "/api/prefs" && req.method === "GET") {
-        const res = await callBridge("prefs-get");
+        const vArg = extractVaultArgs(url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const res = await callBridge("prefs-get", vArg.args);
         if (!res.ok) return jsonResponse({ error: res.error || "Failed reading preferences" }, bridgeErrorStatus(res.error));
         return jsonResponse(res);
       }
@@ -1046,15 +1386,19 @@ serverRef = Bun.serve({
       if (url.pathname === "/api/prefs" && req.method === "POST") {
         const parsed = await readBoundedJson(req, 32768);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
-        const body = parsed.data;
-        const json = JSON.stringify(body);
+        const body = parsed.data as Record<string, unknown>;
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const cleanPrefs: Record<string, unknown> = { ...body };
+        delete cleanPrefs.vaultUuid;
+        const json = JSON.stringify(cleanPrefs);
         if (Buffer.byteLength(json, "utf8") > 32768) {
           return jsonResponse({ error: "Preferences payload too large" }, 413);
         }
-        const res = await callBridge("prefs-set", [], [json]);
+        const res = await callBridge("prefs-set", vArg.args, [json]);
         if (!res.ok) return jsonResponse({ error: res.error || "Failed saving preferences" }, bridgeErrorStatus(res.error));
-        if (ENV_IDLE_LOCK_SEC === null && typeof body.lockTimeoutSec === "number" && Number.isFinite(body.lockTimeoutSec)) {
-          configuredIdleLockSec = Math.max(0, Math.min(86400, Math.floor(body.lockTimeoutSec)));
+        if (ENV_IDLE_LOCK_SEC === null && typeof cleanPrefs.lockTimeoutSec === "number" && Number.isFinite(cleanPrefs.lockTimeoutSec)) {
+          configuredIdleLockSec = Math.max(0, Math.min(86400, Math.floor(cleanPrefs.lockTimeoutSec)));
         }
         return jsonResponse({ ok: true, elapsedUs: res.elapsedUs || 0 });
       }
@@ -1065,11 +1409,13 @@ serverRef = Bun.serve({
       ) {
         const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
-        const body = parsed.data as { password?: unknown };
+        const body = parsed.data as { password?: unknown; vaultUuid?: unknown };
         const pw = validateField(body.password, "Master password", FIELD_LIMITS.password, true);
         if (!pw.ok) return jsonResponse({ error: pw.error }, 400);
+        const vArg = extractVaultArgs(body.vaultUuid);
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const cmd = url.pathname === "/api/create" ? "create" : "unlock";
-        const authRes = await callBridge(cmd, [], [pw.value]);
+        const authRes = await callBridge(cmd, vArg.args, [pw.value]);
         if (!authRes.ok) {
           return jsonResponse(
             { error: authRes.error || "Operation failed" },
@@ -1078,7 +1424,7 @@ serverRef = Bun.serve({
         }
         lastKnownUnlocked = true;
         lastUserActivityAt = Date.now();
-        return jsonResponse({ ok: true, elapsedUs: authRes.elapsedUs || 0 });
+        return jsonResponse({ ok: true, vaultUuid: authRes.vaultUuid || undefined, elapsedUs: authRes.elapsedUs || 0 });
       }
 
       if (url.pathname === "/api/lock" && req.method === "POST") {
@@ -1099,22 +1445,34 @@ serverRef = Bun.serve({
         const q = url.searchParams.get("q") || "";
         const qCheck = validateField(q, "Search query", 255, false);
         if (!qCheck.ok) return jsonResponse({ error: qCheck.error }, 400);
+        const vArg = extractVaultArgs(url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const trimQ = qCheck.value.trim();
-        const args = url.searchParams.get("passive") === "1" ? [trimQ, "passive"] : trimQ ? [trimQ] : [];
+        const passive = url.searchParams.get("passive") === "1";
+        const args = [...vArg.args];
+        if (passive) args.push(trimQ, "passive");
+        else if (trimQ) args.push(trimQ);
         const res = await callBridge("list", args);
         if (!res.ok) {
           return jsonResponse(
-            { error: res.error || "Failed to list entries" },
+            { error: res.error || "Failed to list entries", scope: res.scope, scopeSummary: res.scopeSummary },
             bridgeErrorStatus(res.error)
           );
         }
-        return jsonResponse({ entries: res.entries || [], elapsedUs: res.elapsedUs || 0 });
+        return jsonResponse({
+          entries: res.entries || [],
+          scope: res.scope,
+          scopeSummary: res.scopeSummary,
+          elapsedUs: res.elapsedUs || 0,
+        });
       }
 
       if (url.pathname === "/api/entries" && req.method === "POST") {
         const parsed = await readBoundedJson(req, MAX_ENTRY_JSON);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
         const body = parsed.data;
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const title = validateField(body.title, "Title", FIELD_LIMITS.title, true);
         const username = validateField(body.username, "Username", FIELD_LIMITS.username);
         const entryUrl = validateField(body.url, "URL", FIELD_LIMITS.url);
@@ -1132,7 +1490,7 @@ serverRef = Bun.serve({
         const ext = buildEntryExtPayloads(body, false, notesRaw.value);
         if (!ext.ok) return jsonResponse({ error: ext.error }, 400);
 
-        const res = await callBridge("add", [], [
+        const res = await callBridge("add", vArg.args, [
           title.value,
           username.value,
           entryUrl.value,
@@ -1150,33 +1508,111 @@ serverRef = Bun.serve({
             bridgeErrorStatus(res.error)
           );
         }
-        return jsonResponse({ id: res.id, revision: res.revision || undefined, elapsedUs: res.elapsedUs || 0 }, 201);
+        return jsonResponse(
+          {
+            id: res.id,
+            vaultUuid: res.vaultUuid || vArg.vaultUuid || undefined,
+            revision: res.revision || undefined,
+            elapsedUs: res.elapsedUs || 0,
+          },
+          201
+        );
+      }
+
+      if (url.pathname === "/api/entries/transfer" && req.method === "POST") {
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const body = parsed.data as {
+          kind?: unknown;
+          srcVaultUuid?: unknown;
+          dstVaultUuid?: unknown;
+          itemIds?: unknown;
+          faultStopStep?: unknown;
+        };
+        const kind = String(body.kind || "").trim();
+        if (kind !== "copy" && kind !== "move") {
+          return jsonResponse({ error: "Transfer kind must be 'copy' or 'move'" }, 400);
+        }
+        const srcU = String(body.srcVaultUuid || "").trim().toLowerCase();
+        const dstU = String(body.dstVaultUuid || "").trim().toLowerCase();
+        if (!UUID_RE.test(srcU) || !UUID_RE.test(dstU) || srcU === dstU) {
+          return jsonResponse({ error: "Valid distinct srcVaultUuid and dstVaultUuid required" }, 400);
+        }
+        const itemIds = Array.isArray(body.itemIds)
+          ? body.itemIds.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0)
+          : [];
+        if (itemIds.length === 0 || itemIds.length > 256) {
+          return jsonResponse({ error: "Provide 1..256 valid item IDs" }, 400);
+        }
+        let stepArg = "0";
+        if (body.faultStopStep !== undefined && Number(body.faultStopStep) > 0) {
+          if (process.env.LOCKFAST_ALLOW_FAULT_INJECTION !== "1") {
+            return jsonResponse({ error: "Fault injection disabled" }, 403);
+          }
+          stepArg = String(Math.max(0, Math.min(3, Math.floor(Number(body.faultStopStep)))));
+        }
+        const res = await callBridge("items-transfer", [kind, srcU, dstU, stepArg], [itemIds.join(",")], 120000);
+        if (!res.ok) {
+          return jsonResponse(res, res.interruptedByFault ? 500 : bridgeErrorStatus(res.error));
+        }
+        return jsonResponse(res);
       }
 
       if (url.pathname === "/api/entries/bulk" && req.method === "POST") {
-        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        const parsed = await readBoundedJson(req, 65536);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
         const body = parsed.data as {
           action?: unknown;
           ids?: unknown;
+          targets?: unknown;
+          vaultUuid?: unknown;
           folder?: unknown;
         };
         const action = String(body.action || "").trim();
         if (!["trash", "restore", "delete", "archive", "unarchive", "favorite", "unfavorite", "move"].includes(action)) {
           return jsonResponse({ error: "Unsupported bulk action" }, 400);
         }
+        const folderCheck = validateField(body.folder, "Folder", FIELD_LIMITS.folder);
+        if (!folderCheck.ok) return jsonResponse({ error: folderCheck.error }, 400);
+
+        if (Array.isArray(body.targets)) {
+          const cleanTargets: Array<{ vaultUuid: string; id: number }> = [];
+          for (const rawT of body.targets) {
+            if (!rawT || typeof rawT !== "object") {
+              return jsonResponse({ error: "Invalid bulk target" }, 400);
+            }
+            const t = rawT as { vaultUuid?: unknown; id?: unknown };
+            const vu = String(t.vaultUuid || "").trim().toLowerCase();
+            const eid = Number(t.id);
+            if (!UUID_RE.test(vu) || !Number.isInteger(eid) || eid <= 0) {
+              return jsonResponse({ error: "Each bulk target requires valid vaultUuid and positive integer id" }, 400);
+            }
+            cleanTargets.push({ vaultUuid: vu, id: eid });
+          }
+          if (cleanTargets.length === 0 || cleanTargets.length > 256) {
+            return jsonResponse({ error: "Provide 1..256 bulk targets" }, 400);
+          }
+          const lines = [JSON.stringify(cleanTargets)];
+          if (action === "move") lines.push(folderCheck.value);
+          const res = await callBridge("bulk-multi", [action], lines);
+          if (!res.ok) {
+            return jsonResponse({ error: res.error || "Bulk action failed" }, bridgeErrorStatus(res.error));
+          }
+          return jsonResponse({ ok: true, affected: Number(res.affected || 0), elapsedUs: res.elapsedUs || 0 });
+        }
+
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const ids = Array.isArray(body.ids)
           ? body.ids.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0)
           : [];
         if (ids.length === 0 || ids.length > 500) {
           return jsonResponse({ error: "Provide 1..500 valid entry IDs" }, 400);
         }
-        const folderCheck = validateField(body.folder, "Folder", FIELD_LIMITS.folder);
-        if (!folderCheck.ok) return jsonResponse({ error: folderCheck.error }, 400);
 
         const lines = [ids.join(",")];
         if (action === "move") lines.push(folderCheck.value);
-        const res = await callBridge("bulk", [action], lines);
+        const res = await callBridge("bulk", [...vArg.args, action], lines);
         if (!res.ok) {
           return jsonResponse({ error: res.error || "Bulk action failed" }, bridgeErrorStatus(res.error));
         }
@@ -1184,7 +1620,11 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/trash/empty" && req.method === "POST") {
-        const res = await callBridge("empty-trash");
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
+        const vArg = extractVaultArgs(parsed.data.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const res = await callBridge("empty-trash", vArg.args);
         if (!res.ok) {
           return jsonResponse({ error: res.error || "Failed to empty trash" }, bridgeErrorStatus(res.error));
         }
@@ -1205,7 +1645,9 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/audit" && req.method === "GET") {
-        const res = await callBridge("audit");
+        const vArg = extractVaultArgs(url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const res = await callBridge("audit", vArg.args);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Watchtower audit failed" },
@@ -1216,7 +1658,9 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/totp-all" && req.method === "GET") {
-        const res = await callBridge("totp-all");
+        const vArg = extractVaultArgs(url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const res = await callBridge("totp-all", vArg.args);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to load TOTP codes" },
@@ -1305,7 +1749,10 @@ serverRef = Bun.serve({
         const body = parsed.data as {
           currentPassword?: unknown;
           newPassword?: unknown;
+          vaultUuid?: unknown;
         };
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const curPw = validateField(
           body.currentPassword,
           "Current password",
@@ -1326,7 +1773,7 @@ serverRef = Bun.serve({
             400
           );
         }
-        const res = await callBridge("change-master", [], [curPw.value, newPw.value]);
+        const res = await callBridge("change-master", vArg.args, [curPw.value, newPw.value]);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to change master password" },
@@ -1337,7 +1784,9 @@ serverRef = Bun.serve({
       }
 
       if (url.pathname === "/api/keyslots" && req.method === "GET") {
-        const res = await callBridge("keyslots");
+        const vArg = extractVaultArgs(url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const res = await callBridge("keyslots", vArg.args);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to read keyslots" },
@@ -1354,7 +1803,10 @@ serverRef = Bun.serve({
           threshold?: unknown;
           shares?: unknown;
           label?: unknown;
+          vaultUuid?: unknown;
         };
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const threshold = Number(body.threshold ?? 2);
         const shares = Number(body.shares ?? 3);
         const label = validateField(body.label, "Label", FIELD_LIMITS.label, false);
@@ -1372,7 +1824,7 @@ serverRef = Bun.serve({
         }
         const res = await callBridge(
           "emergency-setup",
-          [String(threshold), String(shares)],
+          [...vArg.args, String(threshold), String(shares)],
           [label.value.trim()]
         );
         if (!res.ok) {
@@ -1386,7 +1838,9 @@ serverRef = Bun.serve({
 
       const keyslotMatch = url.pathname.match(/^\/api\/keyslots\/(\d+)$/);
       if (keyslotMatch && req.method === "DELETE") {
-        const res = await callBridge("emergency-revoke", [keyslotMatch[1]]);
+        const vArg = extractVaultArgs(url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const res = await callBridge("emergency-revoke", [...vArg.args, keyslotMatch[1]]);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to revoke keyslot" },
@@ -1399,10 +1853,12 @@ serverRef = Bun.serve({
       if (url.pathname === "/api/emergency/rotate-dek" && req.method === "POST") {
         const parsed = await readBoundedJson(req, MAX_AUTH_JSON);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
-        const body = parsed.data as { password?: unknown };
+        const body = parsed.data as { password?: unknown; vaultUuid?: unknown };
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const pw = validateField(body.password, "Current master password", FIELD_LIMITS.password, true);
         if (!pw.ok) return jsonResponse({ error: pw.error }, 400);
-        const res = await callBridge("emergency-rotate-dek", [], [pw.value]);
+        const res = await callBridge("emergency-rotate-dek", vArg.args, [pw.value]);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to rotate vault DEK" },
@@ -1418,7 +1874,10 @@ serverRef = Bun.serve({
         const body = parsed.data as {
           shares?: unknown;
           newPassword?: unknown;
+          vaultUuid?: unknown;
         };
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const rawShares = Array.isArray(body.shares) ? body.shares : [];
         if (rawShares.length < 1 || rawShares.length > 16) {
           return jsonResponse({ error: "Provide 1 recovery key or 2..16 Shamir shares" }, 400);
@@ -1439,7 +1898,7 @@ serverRef = Bun.serve({
         if (newPw.value.length < 8) {
           return jsonResponse({ error: "New master password must be at least 8 characters" }, 400);
         }
-        const res = await callBridge("emergency-recover", [], [
+        const res = await callBridge("emergency-recover", vArg.args, [
           String(cleanShares.length),
           ...cleanShares,
           newPw.value,
@@ -1455,6 +1914,8 @@ serverRef = Bun.serve({
       if (url.pathname === "/api/import" && req.method === "POST") {
         const form = await req.formData().catch(() => null);
         if (!form) return jsonResponse({ error: "Expected multipart form data" }, 400);
+        const vArg = extractVaultArgs(form.get("vaultUuid") ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const file = form.get("file");
         if (!(file instanceof File)) {
           return jsonResponse({ error: "Missing file upload" }, 400);
@@ -1490,7 +1951,7 @@ serverRef = Bun.serve({
           buf = null;
           const res = await runBridge(
             "import-buf",
-            [formatRaw, safeName, String(b64.length)],
+            [...vArg.args, formatRaw, safeName, String(b64.length)],
             pwCheck.value ? [pwCheck.value] : [],
             120000,
             expectedContext,
@@ -1518,7 +1979,10 @@ serverRef = Bun.serve({
           format?: unknown;
           password?: unknown;
           confirmPlaintextExport?: unknown;
+          vaultUuid?: unknown;
         };
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const format = String(body.format || "lockfast").trim();
         const fmtDef = EXPORT_FORMATS[format];
         if (!fmtDef) {
@@ -1544,7 +2008,7 @@ serverRef = Bun.serve({
 
         const res = await callBridge(
           "export-buf",
-          [format],
+          [...vArg.args, format],
           pwCheck.value ? [pwCheck.value] : [],
           120000
         );
@@ -1571,7 +2035,9 @@ serverRef = Bun.serve({
       if (idMatch) {
         const entryId = idMatch[1];
         if (req.method === "GET") {
-          const res = await callBridge("inspect", [entryId]);
+          const vArg = extractVaultArgs(url.searchParams.get("vaultUuid"));
+          if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+          const res = await callBridge("inspect", [...vArg.args, entryId]);
           if (!res.ok) {
             return jsonResponse(
               { error: res.error || "Entry not found" },
@@ -1585,6 +2051,8 @@ serverRef = Bun.serve({
           const parsed = await readBoundedJson(req, MAX_ENTRY_JSON);
           if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
           const body = parsed.data;
+          const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+          if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
           const title = validateField(body.title, "Title", FIELD_LIMITS.title, true);
           const username = validateField(body.username, "Username", FIELD_LIMITS.username);
           const entryUrl = validateField(body.url, "URL", FIELD_LIMITS.url);
@@ -1637,18 +2105,25 @@ serverRef = Bun.serve({
           const revision = body.revision;
           if (typeof revision !== "string" || !/^(?:[0-9A-F]{48}){1,2}$/.test(revision))
             return jsonResponse({ error: "An inspected item revision is required" }, 428);
-          const res = await callBridge("update", [entryId, revision], bridgeLines);
+          const res = await callBridge("update", [...vArg.args, entryId, revision], bridgeLines);
           if (!res.ok) {
             return jsonResponse(
               { error: res.error || "Failed to update entry" },
               bridgeErrorStatus(res.error)
             );
           }
-          return jsonResponse({ ok: true, revision: res.revision || undefined, elapsedUs: res.elapsedUs || 0 });
+          return jsonResponse({
+            ok: true,
+            vaultUuid: res.vaultUuid || vArg.vaultUuid || undefined,
+            revision: res.revision || undefined,
+            elapsedUs: res.elapsedUs || 0,
+          });
         }
 
         if (req.method === "DELETE") {
-          const res = await callBridge("delete", [entryId]);
+          const vArg = extractVaultArgs(url.searchParams.get("vaultUuid"));
+          if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+          const res = await callBridge("delete", [...vArg.args, entryId]);
           if (!res.ok) {
             return jsonResponse(
               { error: res.error || "Failed to delete entry" },
@@ -1661,11 +2136,18 @@ serverRef = Bun.serve({
 
       const dupMatch = url.pathname.match(/^\/api\/entries\/(\d+)\/duplicate$/);
       if (dupMatch && req.method === "POST") {
-        const res = await callBridge("duplicate", [dupMatch[1]]);
+        const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
+        const bodyVault = parsed.ok ? parsed.data.vaultUuid : undefined;
+        const vArg = extractVaultArgs(bodyVault ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const res = await callBridge("duplicate", [...vArg.args, dupMatch[1]]);
         if (!res.ok) {
           return jsonResponse({ error: res.error || "Failed to duplicate entry" }, bridgeErrorStatus(res.error));
         }
-        return jsonResponse({ ok: true, id: res.id, elapsedUs: res.elapsedUs || 0 }, 201);
+        return jsonResponse(
+          { ok: true, id: res.id, vaultUuid: res.vaultUuid || vArg.vaultUuid || undefined, elapsedUs: res.elapsedUs || 0 },
+          201
+        );
       }
 
       const metaMatch = url.pathname.match(/^\/api\/entries\/(\d+)\/meta$/);
@@ -1673,6 +2155,8 @@ serverRef = Bun.serve({
         const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
         const body = parsed.data;
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const favMode = body.favorite === true ? "true" : body.favorite === false ? "false" : "keep";
         const archMode = body.archived === true ? "true" : body.archived === false ? "false" : "keep";
         const trashMode = body.trashed === true ? "trash" : body.trashed === false ? "restore" : "keep";
@@ -1701,7 +2185,7 @@ serverRef = Bun.serve({
         const typeMode = normMetaType ? "set" : "keep";
         const typeVal = normMetaType || "login";
 
-        const res = await callBridge("set-meta", [metaMatch[1]], [
+        const res = await callBridge("set-meta", [...vArg.args, metaMatch[1]], [
           favMode,
           archMode,
           trashMode,
@@ -1725,14 +2209,16 @@ serverRef = Bun.serve({
         const entryId = revealMatch[1];
         const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
-        const body = parsed.data as { field?: string };
+        const body = parsed.data as { field?: string; vaultUuid?: unknown };
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const rawField = String(body.field || "password");
         const allowed =
           ["password", "notes", "totpSpec", "totpUri", "all-edit"].includes(rawField) ||
           /^sec:(?:\d+:\d+|[0-9a-fA-F-]{8,64})$/.test(rawField) ||
           /^hist:\d+$/.test(rawField);
         const field = allowed ? rawField : "password";
-        const res = await callBridge("reveal", [entryId, field]);
+        const res = await callBridge("reveal", [...vArg.args, entryId, field]);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to reveal secret" },
@@ -1748,7 +2234,9 @@ serverRef = Bun.serve({
       const totpMatch = url.pathname.match(/^\/api\/entries\/(\d+)\/totp$/);
       if (totpMatch && req.method === "GET") {
         const entryId = totpMatch[1];
-        const args = url.searchParams.get("passive") === "1" ? [entryId, "passive"] : [entryId];
+        const vArg = extractVaultArgs(url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
+        const args = url.searchParams.get("passive") === "1" ? [...vArg.args, entryId, "passive"] : [...vArg.args, entryId];
         const res = await callBridge("totp", args);
         if (!res.ok) {
           return jsonResponse(
@@ -1771,14 +2259,16 @@ serverRef = Bun.serve({
         const entryId = copyMatch[1];
         const parsed = await readBoundedJson(req, MAX_SMALL_JSON);
         if (!parsed.ok) return jsonResponse({ error: parsed.error }, parsed.status);
-        const body = parsed.data as { field?: string };
+        const body = parsed.data as { field?: string; vaultUuid?: unknown };
+        const vArg = extractVaultArgs(body.vaultUuid ?? url.searchParams.get("vaultUuid"));
+        if (!vArg.ok) return jsonResponse({ error: vArg.error }, 400);
         const rawField = String(body.field || "password");
         const allowed =
           ["password", "username", "totp", "notes"].includes(rawField) ||
           /^sec:(?:\d+:\d+|[0-9a-fA-F-]{8,64})$/.test(rawField) ||
           /^hist:\d+$/.test(rawField);
         const field = allowed ? rawField : "password";
-        const res = await callBridge("copy", [entryId, field]);
+        const res = await callBridge("copy", [...vArg.args, entryId, field]);
         if (!res.ok) {
           return jsonResponse(
             { error: res.error || "Failed to copy" },

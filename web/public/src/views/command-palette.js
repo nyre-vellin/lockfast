@@ -1,6 +1,7 @@
 import { clear, el, mount } from '../dom.js';
 import { createSquircleAvatar, formatTotpCode } from '../format.js';
 import { icon } from '../icons.js';
+import { entryKey } from '../state.js';
 
 function fuzzyScore(query, target) {
   const q = (query || '').trim().toLowerCase();
@@ -122,7 +123,7 @@ export function initQuickAccess({
       entries = entries.filter((e) => e.favorite);
       effectiveQ = lowerQ.slice(4).trim();
     } else if (lowerQ.startsWith('2fa:') || activeTab === 'totp') {
-      entries = entries.filter((e) => auditMap?.get(e.id)?.hasTotp || totpMap?.has(e.id));
+      entries = entries.filter((e) => auditMap?.get(entryKey(e))?.hasTotp || totpMap?.has(entryKey(e)) || auditMap?.get(e.id)?.hasTotp || totpMap?.has(e.id));
       if (lowerQ.startsWith('2fa:')) effectiveQ = lowerQ.slice(4).trim();
     } else if (lowerQ.startsWith('tag:')) {
       const t = lowerQ.slice(4).trim();
@@ -199,8 +200,9 @@ export function initQuickAccess({
       }
 
       const entry = item.data;
-      const totp = totpMap?.get(entry.id);
-      const aud = auditMap?.get(entry.id);
+      const k = entryKey(entry);
+      const totp = totpMap?.get(k) || totpMap?.get(entry.id);
+      const aud = auditMap?.get(k) || auditMap?.get(entry.id);
       const copyActions = [];
       if (entry.username) {
         copyActions.push(
@@ -292,7 +294,7 @@ export function initQuickAccess({
     } else if (activeTab === 'totp' || input.value.trim().toLowerCase().startsWith('2fa:')) {
       onCopyEntryField(item.data.id, 'totp', item.data);
     } else {
-      onSelectEntry(item.data.id);
+      onSelectEntry(item.data);
     }
   }
 

@@ -26,7 +26,7 @@ test('browser requests bind to the inspected vault generation and reload on stal
     requests.push({ url, options });
     return responses.shift();
   };
-  const api = await import('../web/public/src/api.js');
+  const api = await import('../web/public/src/api.js?t=1');
   await api.fetchStatus();
   await api.updateEntry(1, { title: 'Synthetic', revision: 'synthetic-revision' });
   expect(requests[1].options.headers.get('X-Lockfast-Context')).toBe('generation-a');
@@ -41,7 +41,7 @@ test('passive reads append ?passive=1, logout hits /api/auth/logout, and WS 4401
     requests.push({ url, options });
     return new Response(JSON.stringify({ ok: true }));
   };
-  const api = await import('../web/public/src/api.js');
+  const api = await import('../web/public/src/api.js?t=2');
   await api.fetchTotp(7, true);
   await api.fetchEntries('bank', true);
   await api.logoutSession();
@@ -69,4 +69,53 @@ test('passive reads append ?passive=1, logout hits /api/auth/logout, and WS 4401
   expect(connectCount).toBe(1);
   listeners.close?.({ code: 4401 });
   expect(authExpiredCount).toBe(1);
+});
+
+test('P4 helpers update context in-place on scope transitions and send multi-target bulk & transfer payloads', async () => {
+  let reloaded = false;
+  globalThis.location = { reload: () => { reloaded = true; } };
+  const requests = [];
+  const responses = [
+    new Response(JSON.stringify({ context: 'gen-init', unlocked: true })),
+    new Response(JSON.stringify({ ok: true, context: 'gen-scope-col', scope: { type: 'collection', targetId: 'col-1', activeVaultUuid: '11111111-1111-4111-8111-111111111111' } })),
+    new Response(JSON.stringify({ ok: true, affected: 2 })),
+    new Response(JSON.stringify({ ok: true, copiedItems: 1, deletedSourceItems: 1 })),
+  ];
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, options });
+    return responses.shift();
+  };
+  const api = await import('../web/public/src/api.js?t=3');
+  await api.fetchStatus();
+  await api.selectScope('collection', 'col-1', '11111111-1111-4111-8111-111111111111');
+  expect(reloaded).toBe(false);
+  expect(requests[1].url).toBe('/api/scope');
+  expect(JSON.parse(requests[1].options.body)).toEqual({
+    type: 'collection',
+    targetId: 'col-1',
+    activeVaultUuid: '11111111-1111-4111-8111-111111111111',
+  });
+
+  await api.bulkEntries('favorite', [
+    { vaultUuid: '11111111-1111-4111-8111-111111111111', id: 1 },
+    { vaultUuid: '22222222-2222-4222-8222-222222222222', id: 3 },
+  ]);
+  expect(requests[2].options.headers.get('X-Lockfast-Context')).toBe('gen-scope-col');
+  expect(JSON.parse(requests[2].options.body)).toEqual({
+    action: 'favorite',
+    targets: [
+      { vaultUuid: '11111111-1111-4111-8111-111111111111', id: 1 },
+      { vaultUuid: '22222222-2222-4222-8222-222222222222', id: 3 },
+    ],
+    folder: '',
+  });
+
+  await api.transferEntries({
+    kind: 'move',
+    srcVaultUuid: '11111111-1111-4111-8111-111111111111',
+    dstVaultUuid: '22222222-2222-4222-8222-222222222222',
+    itemIds: [1],
+  });
+  expect(requests[3].url).toBe('/api/entries/transfer');
+  expect(JSON.parse(requests[3].options.body).kind).toBe('move');
 });

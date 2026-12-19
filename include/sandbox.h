@@ -18,5 +18,9 @@ SandboxResult lockfast_sandbox_apply_client(const char *vault_dir,
                                          const char *agent_sock_dir,
                                          const char *extra_ro_dir,
                                          const char *extra_rw_dir);
+SandboxResult lockfast_sandbox_apply_client_multi(const char *const *rw_dirs,
+                                               size_t rw_count,
+                                               const char *agent_sock_dir,
+                                               const char *extra_ro_dir);
 
 #endif /* SANDBOX_H */

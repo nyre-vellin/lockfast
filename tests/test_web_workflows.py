@@ -60,7 +60,7 @@ def workflows(directory):
             conn.close()
 
     with child([ROOT / "lockfast-agent", "--foreground", "--socket", env["LOCKFAST_AGENT_SOCK"]], env), \
-         child([bun, "web/server.ts", "--port", str(port)], env) as server:
+         child([bun, "web/server.ts", "--port", str(port), "--proxy-port", "0", "--idle-exit", "0", "--http-idle", "0"], env) as server:
         for _ in range(200):
             try:
                 if (directory / "agent.sock").exists():
@@ -380,7 +380,7 @@ def workflows_security_policies(directory):
             conn.close()
 
     with child([ROOT / "lockfast-agent", "--foreground", "--socket", env["LOCKFAST_AGENT_SOCK"]], env), \
-         child([bun, "web/server.ts", "--port", str(port)], env) as server:
+         child([bun, "web/server.ts", "--port", str(port), "--proxy-port", "0", "--idle-exit", "0", "--http-idle", "0"], env) as server:
         gen = ""
         for _ in range(200):
             try:
@@ -512,10 +512,211 @@ def workflows_security_policies(directory):
         st5 = json.loads(st5_raw)
         assert st5["unlocked"] is True and st5["agentAllowed"] is True and st5["cachedVaults"] == 1
 
+        # Fault injection flag MUST be rejected (403) when LOCKFAST_ALLOW_FAULT_INJECTION != 1
+        u_a = st5["activeVaultUuid"]
+        u_b = "00000000-0000-4000-8000-000000000002"
+        req("POST", "/api/entries/transfer", json.dumps({
+            "kind": "copy", "srcVaultUuid": u_a, "dstVaultUuid": u_b, "itemIds": [1], "faultStopStep": 1
+        }).encode(), headers_extra={"X-Lockfast-Token": token, "X-Lockfast-Context": st5["context"]}, expected=403)
+
+
+def workflows_multi_vault(directory):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    token = secrets.token_hex(32)
+    env = {"PATH": os.environ["PATH"], "LOCKFAST_WEB_TOKEN": token,
+           "LOCKFAST_VAULT": str(directory / "primary.db"),
+           "LOCKFAST_AGENT_SOCK": str(directory / "agent.sock"),
+           "LOCKFAST_ALLOW_FAULT_INJECTION": "1",
+           "XDG_RUNTIME_DIR": str(directory), "XDG_DATA_HOME": str(directory),
+           "TMPDIR": str(directory), "TEMP": str(directory), "TMP": str(directory)}
+    # Pre-create an unenrolled .db file in the vault directory -> MUST remain invisible
+    (directory / "unenrolled_stray.db").write_bytes(b"SQLite format 3\x00" + b"\x00" * 64)
+
+    bun = shutil.which("bun")
+    assert bun, "Bun is required"
+
+    def make_api(cur_port):
+        def api(method, path, body=None, expected=200, ctx=None):
+            conn = http.client.HTTPConnection("127.0.0.1", cur_port, timeout=30)
+            try:
+                headers = {"X-Lockfast-Token": token, "X-Requested-With": "lockfast-web",
+                           "Content-Type": "application/json"}
+                if ctx:
+                    headers["X-Lockfast-Context"] = ctx
+                conn.request(method, "/api/" + path, json.dumps(body) if body is not None else None, headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                assert resp.status == expected, (method, path, resp.status, expected, raw)
+                return json.loads(raw)
+            finally:
+                conn.close()
+        return api
+
+    def wait_server(srv, api_fn):
+        for _ in range(200):
+            try:
+                if (directory / "agent.sock").exists():
+                    return api_fn("GET", "status")
+            except ConnectionRefusedError:
+                pass
+            assert srv.poll() is None, "Server exited during startup"
+            time.sleep(0.05)
+        raise AssertionError("Server startup timed out")
+
+    with child([ROOT / "lockfast-agent", "--foreground", "--socket", env["LOCKFAST_AGENT_SOCK"]], env):
+        with child([bun, "web/server.ts", "--port", str(port), "--proxy-port", "0", "--idle-exit", "0", "--http-idle", "0"], env) as s1:
+            api = make_api(port)
+            st = wait_server(s1, api)
+            gen = st["context"]
+
+            pw1 = secrets.token_hex(12)
+            pw2 = secrets.token_hex(12)
+            pw3 = secrets.token_hex(12)
+            api("POST", "create", {"password": pw1}, ctx=gen)
+            st = api("GET", "status")
+            gen = st["context"]
+            v1_uuid = st["activeVaultUuid"]
+
+            # Create namespaces and >=3 vaults (with opaque filename check)
+            ns_work = api("POST", "namespaces", {"name": "Work Ops", "kind": "work"}, expected=201, ctx=gen)
+            ns_ent = api("POST", "namespaces", {"name": "Enterprise Org", "kind": "enterprise"}, expected=201, ctx=gen)
+
+            v2 = api("POST", "vaults", {
+                "name": "Secret Staging Ops",
+                "password": pw2,
+                "namespaceId": ns_work["id"],
+                "icon": "folder",
+                "color": "#10b981",
+            }, expected=201, ctx=gen)
+            gen = v2["context"]
+            v2_uuid = v2["uuid"]
+            assert v2["filename"].startswith("vault-") and v2["filename"].endswith(".db")
+            assert "Secret" not in v2["filename"] and "Staging" not in v2["filename"]
+
+            v3 = api("POST", "vaults", {
+                "name": "Corp Archive",
+                "password": pw3,
+                "namespaceId": ns_ent["id"],
+            }, expected=201, ctx=gen)
+            gen = v3["context"]
+            v3_uuid = v3["uuid"]
+
+            vlist = api("GET", "vaults")["vaults"]
+            assert len(vlist) == 3, vlist
+            assert all("unenrolled_stray" not in (v.get("filename") or "") for v in vlist)
+
+            # Populate entries in v1 and v2
+            e1 = api("POST", "entries", {"vaultUuid": v1_uuid, "title": "Alpha Login", "password": "AlphaPass#1", "tags": ["p4"]}, expected=201, ctx=gen)
+            e2 = api("POST", "entries", {"vaultUuid": v2_uuid, "title": "Beta Secret", "password": "BetaPass#2", "tags": ["p4"]}, expected=201, ctx=gen)
+
+            # Lock v2 specifically -> verify locked non-disclosure and vault: search excludes locked vaults
+            gen = api("POST", "vaults/lock", {"vaultUuid": v2_uuid}, ctx=gen)["context"]
+            vlist_locked = {v["uuid"]: v for v in api("GET", "vaults")["vaults"]}
+            assert vlist_locked[v2_uuid]["unlocked"] is False
+            assert vlist_locked[v2_uuid]["displayName"] is None
+            assert vlist_locked[v2_uuid]["entryCount"] == 0
+
+            gen = api("POST", "scope", {"type": "all", "activeVaultUuid": v1_uuid}, ctx=gen)["context"]
+            locked_search = api("GET", "entries?q=vault:%22Secret%20Staging%20Ops%22", ctx=gen)["entries"]
+            assert len(locked_search) == 0, locked_search
+
+            # Unlock v2 independently -> search now matches v2 only
+            gen = api("POST", "vaults/unlock", {"vaultUuid": v2_uuid, "password": pw2}, ctx=gen)["context"]
+            vlist_un = {v["uuid"]: v for v in api("GET", "vaults")["vaults"]}
+            assert vlist_un[v2_uuid]["displayName"] == "Secret Staging Ops" and vlist_un[v2_uuid]["unlocked"] is True
+
+            un_search = api("GET", "entries?q=vault:%22Secret%20Staging%20Ops%22", ctx=gen)["entries"]
+            assert len(un_search) == 1 and un_search[0]["title"] == "Beta Secret"
+
+            # Overlapping collection scope + All Vaults toggle
+            col = api("POST", "collections", {"name": "Daily Pair", "icon": "star", "vaultUuids": [v1_uuid, v2_uuid]}, expected=201, ctx=gen)
+            col_id = col["id"]
+            gen = api("POST", "scope", {"type": "collection", "targetId": col_id, "activeVaultUuid": v1_uuid}, ctx=gen)["context"]
+
+            scoped = api("GET", "entries", ctx=gen)["entries"]
+            assert {e["vaultUuid"] for e in scoped} <= {v1_uuid, v2_uuid} and len(scoped) == 2
+
+            # Multi-target cross-vault bulk action
+            bulk_res = api("POST", "entries/bulk", {
+                "action": "favorite",
+                "targets": [{"vaultUuid": v1_uuid, "id": e1["id"]}, {"vaultUuid": v2_uuid, "id": e2["id"]}],
+            }, ctx=gen)
+            assert bulk_res["affected"] == 2
+            favs = api("GET", "entries?q=is:favorite", ctx=gen)["entries"]
+            assert len(favs) == 2
+
+            # Fault-injected cross-vault move v1 -> v3, crash at step 3, verify non-destruction + resume
+            crash = api("POST", "entries/transfer", {
+                "kind": "move",
+                "srcVaultUuid": v1_uuid,
+                "dstVaultUuid": v3_uuid,
+                "itemIds": [e1["id"]],
+                "faultStopStep": 3,
+            }, expected=500, ctx=gen)
+            assert crash["interruptedByFault"] is True and crash.get("opId")
+            op_id = crash["opId"]
+            still_in_v1 = api("GET", f"entries?vaultUuid={v1_uuid}", ctx=gen)["entries"]
+            assert any(e["id"] == e1["id"] for e in still_in_v1)
+
+            jlist = api("GET", "journal")["journal"]
+            assert len(jlist) == 1 and jlist[0]["opId"] == op_id
+
+            resumed = api("POST", f"journal/{op_id}/resume", {}, ctx=gen)
+            assert resumed["ok"] is True and resumed["deletedSourceItems"] == 1
+            assert len(api("GET", "journal")["journal"]) == 0
+            assert len(api("GET", f"entries?vaultUuid={v1_uuid}", ctx=gen)["entries"]) == 0
+            assert len(api("GET", f"entries?vaultUuid={v3_uuid}", ctx=gen)["entries"]) == 1
+
+        # Restart web/server.ts on a new port while keeping registry/agent intact -> scope persists!
+        with socket.socket() as l2:
+            l2.bind(("127.0.0.1", 0))
+            port2 = l2.getsockname()[1]
+        with child([bun, "web/server.ts", "--port", str(port2), "--proxy-port", "0", "--idle-exit", "0", "--http-idle", "0"], env) as s2:
+            api2 = make_api(port2)
+            st_re = wait_server(s2, api2)
+            assert st_re["selection"]["type"] == "collection" and st_re["selection"]["targetId"] == col_id
+            assert len(st_re["collections"]) == 1
+            gen2 = api2("POST", "vaults/unlock", {"vaultUuid": v2_uuid, "password": pw2}, ctx=st_re["context"])["context"]
+            scoped_after = api2("GET", "entries", ctx=gen2)["entries"]
+            assert len(scoped_after) == 1 and scoped_after[0]["title"] == "Beta Secret"
+            # A CLI registry edit fences stale HTTP requests and survives worker reload.
+            changed = subprocess.run([str(ROOT / "lockfast"), "namespace", "rename", ns_work["id"],
+                                      "Work Renamed Externally", "--json"], env=env, cwd=ROOT,
+                                     capture_output=True, timeout=30)
+            assert changed.returncode == 0
+            api2("GET", f"entries?vaultUuid={v2_uuid}", expected=409, ctx=gen2)
+            st_changed = api2("GET", "status")
+            assert any(n["name"] == "Work Renamed Externally" for n in st_changed["namespaces"])
+
+        # Listing cached vaults at capacity must not evict or alias result sessions.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port3 = listener.getsockname()[1]
+        limited_env = dict(env, LOCKFAST_MAX_OPEN_VAULTS="2")
+        with child([bun, "web/server.ts", "--port", str(port3), "--proxy-port", "0",
+                    "--idle-exit", "0", "--http-idle", "0"], limited_env) as limited:
+            api3 = make_api(port3)
+            gen3 = wait_server(limited, api3)["context"]
+            for vault, password in [(v1_uuid, pw1), (v2_uuid, pw2), (v3_uuid, pw3)]:
+                gen3 = api3("POST", "vaults/unlock", {"vaultUuid": vault, "password": password}, ctx=gen3)["context"]
+            gen3 = api3("POST", "scope", {"type": "all", "activeVaultUuid": v3_uuid}, ctx=gen3)["context"]
+            for _ in range(2):
+                descriptors = api3("GET", "vaults")
+                assert descriptors["slotsUsed"] <= 2 and descriptors["slotCapacity"] == 2
+                assert sum(v["unlocked"] for v in descriptors["vaults"]) <= 2
+                results = api3("GET", "entries", ctx=gen3)["entries"]
+                assert len({(e["vaultUuid"], e["id"]) for e in results}) == len(results)
+                assert {e["title"] for e in results} == {"Alpha Login", "Beta Secret"}
+
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="lf-web-test-") as directory:
         workflows(Path(directory))
     with tempfile.TemporaryDirectory(prefix="lf-web-sec-test-") as sec_dir:
         workflows_security_policies(Path(sec_dir))
-    print("PASS: web save rollback, item revisions, vault switching, lock and P2 security policies")
+    with tempfile.TemporaryDirectory(prefix="lf-web-mv-test-") as mv_dir:
+        workflows_multi_vault(Path(mv_dir))
+    print("PASS: web save rollback, item revisions, vault switching, lock, P2 security policies, and P4 multi-vault")
